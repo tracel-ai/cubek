@@ -8,7 +8,7 @@ use super::PlainTensor;
 
 /// Where a tensor lies, as a problem reads it: the alignment its layout gives a line, and the bytes
 /// it starts past its buffer's own start, which together bound the width a launch binds it at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Placement {
     pub elem_alignment: ElemAlignment,
     pub start_bytes: u64,

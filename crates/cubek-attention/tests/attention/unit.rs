@@ -9,7 +9,7 @@ use crate::attention::{
     PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use core::num::NonZeroUsize;
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
 /// The unit routine's lead on every prompt and decode case.
 #[test]
@@ -49,16 +49,16 @@ fn the_unit_routine_matches_sliding_windows() {
     let windowed_last = AttentionCase {
         seq_q: 19,
         seq_kv: 137,
-        visibility: AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(29).unwrap(),
-            queries: QueryPlacement::Last,
+        visibility: AttentionVisibility::Window {
+            window_count: NonZeroUsize::new(29).unwrap(),
+            anchor: QueryPlacement::Last,
         },
         ..PROMPT
     };
     let windowed_first = AttentionCase {
-        visibility: AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(29).unwrap(),
-            queries: QueryPlacement::First,
+        visibility: AttentionVisibility::Window {
+            window_count: NonZeroUsize::new(29).unwrap(),
+            anchor: QueryPlacement::First,
         },
         ..windowed_last
     };

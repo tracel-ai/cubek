@@ -4,18 +4,18 @@ use super::{
     ATTENTION_CACHE_UNPAGED, ATTENTION_PAGES_OVER_LISTED_KEYS, ATTENTION_PAGES_UNREAD,
     AdmittedKeys, AdmittedQueries, AttentionTensors,
 };
+use crate::kernels::setting_launcher::AttentionSettingLauncher;
 use crate::kernels::{
     ATTENTION_ELEMENT_UNVERIFIED, ATTENTION_GROUP_UNEVEN, ATTENTION_LENGTHS_UNREAD,
     ATTENTION_OUTPUT_OVERLAPS, ATTENTION_OUTPUT_UNWRITTEN, ATTENTION_QUERIES_UNCOUNTED,
     ATTENTION_QUERIES_UNREAD, AttentionCache, AttentionQueries, AttentionRoutineProblem,
     AttentionScoring, BlockPageReader, KvSource, PackedAttentionCache, QueryDimension, QueryLayout,
-    UnitConvertQueryAttentionRoutine,
 };
 use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::AttentionOperands;
+use cubek_compose::settings::DualContractOperands;
 use cubek_std::tensor::PlainTensor;
 
 /// Admits the operands of an attention on one client into its tensors, every check made before
@@ -65,7 +65,7 @@ impl AttentionAdmitter {
         if query.shape().rank() != 4 {
             return Err(ATTENTION_QUERIES_UNREAD);
         }
-        let distinct_query_count = UnitConvertQueryAttentionRoutine::distinct_element_count(&query);
+        let distinct_query_count = AttentionSettingLauncher::distinct_element_count(&query);
         if u32::try_from(distinct_query_count).is_err() {
             return Err(ATTENTION_QUERIES_UNCOUNTED);
         }
@@ -426,22 +426,22 @@ impl AttentionAdmitter {
             head_dim_count: head,
             value_dim_count: value,
             visibility,
-            elements: AttentionOperands {
-                query: query_elem,
-                key: key_elem,
-                value: value_elem,
+            elements: DualContractOperands {
+                lhs: query_elem,
+                rhs0: key_elem,
+                rhs1: value_elem,
                 out: out_view.elem(),
             },
-            elem_alignments: AttentionOperands {
-                query: query.elem_alignment(),
-                key: key_alignment,
-                value: value_alignment,
+            elem_alignments: DualContractOperands {
+                lhs: query.elem_alignment(),
+                rhs0: key_alignment,
+                rhs1: value_alignment,
                 out: out_view.elem_alignment(),
             },
-            start_bytes: AttentionOperands {
-                query: start(query),
-                key: key_start,
-                value: value_start,
+            start_bytes: DualContractOperands {
+                lhs: start(query),
+                rhs0: key_start,
+                rhs1: value_start,
                 out: start(out_view),
             },
             cache: kv.layout(),

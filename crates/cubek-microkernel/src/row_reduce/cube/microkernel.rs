@@ -4,8 +4,8 @@ use crate::row_store::{CubeStage, CubeStore, RunShare};
 use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// One cube's row: each of `cube`'s `planes` planes reduces its run of the row through `plane`,
-/// writes its partial to its shared-memory slot, synchronizes, combines all slots under
+/// One cube's row: each of `cube`'s `plane_count` planes reduces its run of the row through
+/// `plane`, writes its partial to its shared-memory slot, synchronizes, combines all slots under
 /// `plane.program().monoid`, synchronizes again before slot reuse, and writes through `CubeStore`.
 #[cube]
 pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
@@ -13,16 +13,16 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     input: &Tile,
     aux: &ComptimeOption<Tile>,
     out: &Tile,
-    scalar0: f32,
+    scalar0: ComptimeOption<f32>,
     #[comptime] plane: PlaneRowReduceMicrokernel,
-    #[comptime] planes: usize,
+    #[comptime] plane_count: usize,
     #[comptime] stage: CubeStage,
 ) {
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
     let width = N::value();
     let run_lines = comptime!(RunShare::lines_of(plane.run_element_count(), width));
     let monoid = plane.program().monoid;
-    let dim = plane.run_element_count() * planes;
+    let dim_count = plane.run_element_count() * plane_count;
     let owner = plane.runtime();
 
     for run in cube {
@@ -30,7 +30,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
         let mut row = owner.hold::<E, N>();
         let run_partial = owner.reduce_run::<E, N>(&mut row, &input.at(&run));
 
-        let mut slots = Shared::<[f32]>::new_slice(planes);
+        let mut slots = Shared::<[f32]>::new_slice(plane_count);
         if lane == 0 {
             slots[slot] = run_partial;
         }
@@ -39,7 +39,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
 
         let mut reduced = Monoid::identity::<f32>(monoid);
         #[unroll]
-        for p in 0..planes {
+        for p in 0..plane_count {
             reduced = monoid.combine::<f32>(reduced, slots[p]);
         }
 
@@ -47,7 +47,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
 
         let mut run_out = store.owner(&run, slot * run_lines);
         let aux_run = window_optional(aux, &run);
-        owner.write::<E, N>(&row, &aux_run, &mut run_out, reduced, scalar0, dim);
+        owner.write::<E, N>(&row, &aux_run, &mut run_out, reduced, scalar0, dim_count);
     }
 
     store.finish();

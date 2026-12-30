@@ -31,7 +31,7 @@ const MX_BLOCK: usize = 32;
 /// # Assumptions
 ///
 /// `spec.m`, `spec.n`, and `spec.k` are positive. NVFP4 formats require `spec.k` to be a multiple
-/// of 16, and MX / FP8 per-row formats require `spec.k` to be a multiple of 32.
+/// of 16, and MX, Q8 and FP8 per-row formats require `spec.k` to be a multiple of 32.
 ///
 /// # Panics
 ///
@@ -69,7 +69,8 @@ fn validate_spec(spec: &TiledMatmulSpec) -> Result<(), String> {
         | TiledMatmulFormat::Mxfp4WeightOnly
         | TiledMatmulFormat::Mxfp4Both
         | TiledMatmulFormat::Mxfp8WeightOnly
-        | TiledMatmulFormat::Mxfp8Both => MX_BLOCK,
+        | TiledMatmulFormat::Mxfp8Both
+        | TiledMatmulFormat::Q8Both => MX_BLOCK,
     };
     if !spec.k.is_multiple_of(required_k) {
         return Err(format!(
@@ -125,16 +126,17 @@ fn nvfp4_matrix(client: &Client, rows: usize, k: usize, across: Dimension) -> St
     )
 }
 
-fn mx_matrix(
+fn block_scaled_matrix(
     client: &Client,
     rows: usize,
     k: usize,
     across: Dimension,
     value: QuantValue,
+    scale: ScaleDtype,
 ) -> StoredTensor {
     let scheme = QuantScheme::default()
         .with_value(value)
-        .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+        .with_levels([BlockScale::per_block([32], scale)])
         .with_store(QuantStore::PackedU32(0));
     let u32_elem = ElemType::UInt(UIntKind::U32);
     let words = PlainTensor::from_handle(TensorHandle::zeros(
@@ -149,7 +151,7 @@ fn mx_matrix(
     let scales = PlainTensor::from_handle(TensorHandle::zeros(
         client,
         Shape::new([rows, k / block]),
-        ElemType::from_scale_dtype(ScaleDtype::UE8M0),
+        ElemType::from_scale_dtype(scale),
     ));
     StoredTensor::new(
         words,
@@ -270,7 +272,14 @@ impl Benchmark for TiledMatmulBench {
             ),
             TiledMatmulFormat::Fp8PerRow => (
                 fp8_per_row_matrix(&self.client, s.m, s.k),
-                mx_matrix(&self.client, s.n, s.k, N, QuantValue::E4M3),
+                block_scaled_matrix(
+                    &self.client,
+                    s.n,
+                    s.k,
+                    N,
+                    QuantValue::E4M3,
+                    ScaleDtype::UE8M0,
+                ),
             ),
             TiledMatmulFormat::Nvfp4WeightOnly => (
                 plain_uniform(&self.client, [s.m, s.k], bf16, 0),
@@ -282,19 +291,65 @@ impl Benchmark for TiledMatmulBench {
             ),
             TiledMatmulFormat::Mxfp4WeightOnly => (
                 plain_uniform(&self.client, [s.m, s.k], bf16, 0),
-                mx_matrix(&self.client, s.n, s.k, N, QuantValue::E2M1),
+                block_scaled_matrix(
+                    &self.client,
+                    s.n,
+                    s.k,
+                    N,
+                    QuantValue::E2M1,
+                    ScaleDtype::UE8M0,
+                ),
             ),
             TiledMatmulFormat::Mxfp4Both => (
-                mx_matrix(&self.client, s.m, s.k, M, QuantValue::E2M1),
-                mx_matrix(&self.client, s.n, s.k, N, QuantValue::E2M1),
+                block_scaled_matrix(
+                    &self.client,
+                    s.m,
+                    s.k,
+                    M,
+                    QuantValue::E2M1,
+                    ScaleDtype::UE8M0,
+                ),
+                block_scaled_matrix(
+                    &self.client,
+                    s.n,
+                    s.k,
+                    N,
+                    QuantValue::E2M1,
+                    ScaleDtype::UE8M0,
+                ),
             ),
             TiledMatmulFormat::Mxfp8WeightOnly => (
                 plain_uniform(&self.client, [s.m, s.k], bf16, 0),
-                mx_matrix(&self.client, s.n, s.k, N, QuantValue::E4M3),
+                block_scaled_matrix(
+                    &self.client,
+                    s.n,
+                    s.k,
+                    N,
+                    QuantValue::E4M3,
+                    ScaleDtype::UE8M0,
+                ),
             ),
             TiledMatmulFormat::Mxfp8Both => (
-                mx_matrix(&self.client, s.m, s.k, M, QuantValue::E4M3),
-                mx_matrix(&self.client, s.n, s.k, N, QuantValue::E4M3),
+                block_scaled_matrix(
+                    &self.client,
+                    s.m,
+                    s.k,
+                    M,
+                    QuantValue::E4M3,
+                    ScaleDtype::UE8M0,
+                ),
+                block_scaled_matrix(
+                    &self.client,
+                    s.n,
+                    s.k,
+                    N,
+                    QuantValue::E4M3,
+                    ScaleDtype::UE8M0,
+                ),
+            ),
+            TiledMatmulFormat::Q8Both => (
+                block_scaled_matrix(&self.client, s.m, s.k, M, QuantValue::Q8S, ScaleDtype::F16),
+                block_scaled_matrix(&self.client, s.n, s.k, N, QuantValue::Q8S, ScaleDtype::F16),
             ),
             TiledMatmulFormat::C32 => unreachable!("handled above"),
         };

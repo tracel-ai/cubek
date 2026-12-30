@@ -8,6 +8,7 @@
 
 mod base;
 pub mod cube;
+mod epilogue;
 pub mod hypercube;
 pub mod plane;
 pub mod unit;
@@ -15,7 +16,8 @@ pub mod unit;
 pub use base::{
     MATMUL_PACKED_READS_SPLIT, MATMUL_READS_UNCLOSED, MatmulBlocks, MatmulBuffers,
     MatmulDestination, MatmulDim, MatmulDimensions, MatmulDimensionsKind, MatmulLayout,
-    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite, MatmulRead, MatmulReading,
-    MatmulRows, MatmulRowsKind, MatmulStage, MatmulStagingCount, MatmulStatement, MatmulStoredTile,
-    MatmulWorkItem,
+    MatmulLines, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite, MatmulRead,
+    MatmulReading, MatmulRows, MatmulRowsKind, MatmulStage, MatmulStagingCount, MatmulStatement,
+    MatmulStoredTile, MatmulWorkItem,
 };
+pub use epilogue::{BiasEpilogue, ContractEpilogue};

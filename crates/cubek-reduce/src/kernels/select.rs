@@ -1,17 +1,16 @@
-//! Heuristic routine selection when no autotune measurement is available ([`ReduceSelector`]).
+//! Heuristic schedule selection when no autotune measurement is available ([`ReduceSelector`]).
 
 use crate::kernels::{
-    BATCH, CubeStagedReduceRoutine, HypercubeLastArrivalReduceRoutine,
-    HypercubeLastArrivalReduceSettings, PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceExecutor,
-    ReduceKernel, ReduceRoutine, ReduceRoutineProblem, ReduceSplitExtents, ReduceTensors,
-    UnitDirectReduceRoutine,
+    BATCH, ReduceBinder, ReduceCandidate, ReduceExecutor, ReduceKernel, ReduceRoutineProblem,
+    ReduceTensors,
 };
 use cubecl::tile::launch::Decline;
+use cubek_compose::PreparedLaunch;
+use cubek_compose::settings::{HypercubeCompositionSettings, ScopeSettings};
 use cubek_microkernel::reduce::ReduceCarrier;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, Routine};
 
-/// Picks and launches a reduce routine by heuristic over the keyed problem and device.
+/// Picks and launches a composable reduce schedule by heuristic over the keyed problem and device.
 pub struct ReduceSelector;
 
 /// Outcome of inspecting one split-cube hypercube setting against the device's fill target.
@@ -22,46 +21,48 @@ enum SplitFit {
     FillsDevice,
     /// Splitting yields `cubes` cubes (`parts >= 2`), short of the fill target.
     Partial { cubes: usize },
-    /// The row fits in one part, so a split routine does not apply.
+    /// The row fits in one part, so a split schedule does not apply.
     SinglePart,
 }
 
 impl ReduceSelector {
-    /// Reduces `tensors` by the first routine in heuristic priority order on `hw` that accepts
+    /// Reduces `tensors` by the first schedule in heuristic priority order on `hw` that accepts
     /// the call:
     ///
-    /// 1. Unit routine when units fill the device and each row is short enough that a unit keeps
+    /// 1. Unit schedule when units fill the device and each row is short enough that a unit keeps
     ///    up with a plane.
-    /// 2. Plane shuffle routine when planes fill the device.
+    /// 2. Plane shuffle schedule when planes fill the device.
     /// 3. Last-arrival hypercube when row boxes alone leave the device idle and splitting fills
     ///    more of it.
-    /// 4. Cube staged routine.
-    /// 5. Unit routine fallback.
+    /// 4. Cube staged schedule.
+    /// 5. Unit schedule fallback.
     ///
     /// # Errors
     ///
-    /// Any [`Decline::Broken`] from a routine that ran or prepared (never masked by fallback),
+    /// Any [`Decline::Broken`] from a schedule that ran or prepared (never masked by fallback),
     /// or the decline from the final unit fallback when the problem is unserved on `hw`.
     pub fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
         let keyed = tensors.problem().keyed();
-        if let Some(served) = filling_the_device::<UnitDirectReduceRoutine>(hw, &keyed)?
-            && unit_keeps_up(hw, &keyed, served.blueprint.lane_count)
-            && try_launch::<UnitDirectReduceRoutine>(hw, tensors, &served.settings)?
-        {
-            return Ok(());
-        }
-        if let Some(served) = filling_the_device::<PlaneShuffleReduceRoutine>(hw, &keyed)?
-            && try_launch::<PlaneShuffleReduceRoutine>(hw, tensors, &served.settings)?
-        {
-            return Ok(());
-        }
-        if let Some(settings) = hypercube_filling_the_device(hw, &keyed)?
-            && try_launch::<HypercubeLastArrivalReduceRoutine>(hw, tensors, &settings)?
-        {
-            return Ok(());
-        }
-        if let Some(served) = first_served::<CubeStagedReduceRoutine>(hw, &keyed)?
-            && try_launch::<CubeStagedReduceRoutine>(hw, tensors, &served.settings)?
+        let unit = filling_the_device(hw, &keyed, ReduceKernel::Unit)?
+            .filter(|(_, prepared)| unit_keeps_up(hw, &keyed, prepared.width()))
+            .map(|(settings, _)| settings);
+        if try_selected(hw, tensors, unit)?
+            || try_selected(
+                hw,
+                tensors,
+                filling_the_device(hw, &keyed, ReduceKernel::PlaneShuffle)?
+                    .map(|(settings, _)| settings),
+            )?
+            || try_selected(
+                hw,
+                tensors,
+                hypercube_filling_the_device(hw, &keyed)?.map(ScopeSettings::Hypercube),
+            )?
+            || try_selected(
+                hw,
+                tensors,
+                first_served(hw, &keyed, ReduceKernel::CubeStaged)?.map(|(settings, _)| settings),
+            )?
         {
             return Ok(());
         }
@@ -80,16 +81,18 @@ fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usiz
         .is_none_or(|lanes| problem.reduced_extent().div_ceil(lane_count) <= lanes as usize)
 }
 
-/// Evaluates whether splitting `problem` with `blueprint` on `hw` fills the device.
+/// Evaluates whether splitting `problem` with `prepared` on `hw` fills the device.
 fn classify_split_fit(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-    blueprint: &ReduceBlueprint<<HypercubeLastArrivalReduceRoutine as Routine>::Microkernel>,
+    prepared: &PreparedLaunch,
 ) -> Option<SplitFit> {
-    let units = blueprint.microkernel.part().units() as u32;
+    let units = prepared.grid().launch.units_per_cube();
     let fill = hw.cubes_to_fill(units)? as usize;
-    let boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
-    let parts = ReduceSplitExtents::new(problem, &blueprint.partitioning).part_count as usize;
+    let boxes = problem.row_box_count_at_lane_count(prepared.width());
+    let parts = problem
+        .reduced_extent()
+        .div_ceil(ReduceBinder::part_len(prepared));
     if boxes >= fill {
         return Some(SplitFit::AlreadyFilled);
     }
@@ -109,75 +112,64 @@ fn classify_split_fit(
 ///
 /// # Errors
 ///
-/// Propagates any [`Decline::Broken`] from `prepare`.
+/// Propagates any [`Decline::Broken`] from preparation.
 fn hypercube_filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Result<Option<HypercubeLastArrivalReduceSettings>, Decline> {
-    if problem.workspace_capacity.is_none() {
-        return Ok(None);
-    }
+) -> Result<Option<HypercubeCompositionSettings>, Decline> {
     let mut most_cubes = None;
     let most_lines_only = matches!(
         problem.operation.carrier(),
         ReduceCarrier::TopK { .. } | ReduceCarrier::TopValues { .. }
     );
-    let settings = HypercubeLastArrivalReduceRoutine::settings(hw)
+    let settings = ReduceCandidate::settings_for(hw, ReduceKernel::HypercubeLastArrival)
         .into_iter()
-        .filter(|settings| {
-            !most_lines_only
-                || settings.unit_line_count
-                    == HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[0]
+        .filter_map(|scope| match scope {
+            ScopeSettings::Hypercube(hc) => Some(hc),
+            _ => None,
+        })
+        .filter(|hc| {
+            !most_lines_only || hc.unit_line_count == ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS[0]
         });
-    for settings in settings {
-        let blueprint = match HypercubeLastArrivalReduceRoutine::prepare(hw, problem, &settings) {
-            Ok((blueprint, _)) => blueprint,
+    for hc in settings {
+        let prepared = match PreparedLaunch::prepare_composable_with_workspace(
+            hw,
+            problem,
+            &ScopeSettings::Hypercube(hc),
+            problem.workspace_policy(),
+        ) {
+            Ok(prepared) => prepared,
             Err(broken @ Decline::Broken { .. }) => return Err(broken),
             Err(_) => continue,
         };
-        match classify_split_fit(hw, problem, &blueprint) {
+        match classify_split_fit(hw, problem, &prepared) {
             None | Some(SplitFit::AlreadyFilled) => return Ok(None),
-            Some(SplitFit::FillsDevice) => return Ok(Some(settings)),
-            Some(SplitFit::Partial { cubes }) => {
-                update_most_cubes(&mut most_cubes, cubes, settings)
+            Some(SplitFit::FillsDevice) => return Ok(Some(hc)),
+            Some(SplitFit::Partial { cubes })
+                if most_cubes.is_none_or(|(most, _)| cubes > most) =>
+            {
+                most_cubes = Some((cubes, hc));
             }
-            Some(SplitFit::SinglePart) => {}
+            Some(SplitFit::Partial { .. } | SplitFit::SinglePart) => {}
         }
     }
-    Ok(most_cubes.map(|(_, settings)| settings))
+    Ok(most_cubes.map(|(_, hc)| hc))
 }
 
-fn update_most_cubes(
-    most_cubes: &mut Option<(usize, HypercubeLastArrivalReduceSettings)>,
-    cubes: usize,
-    settings: HypercubeLastArrivalReduceSettings,
-) {
-    if most_cubes.as_ref().is_none_or(|(most, _)| cubes > *most) {
-        *most_cubes = Some((cubes, settings));
-    }
-}
-
-/// A routine setting that prepared `problem`, along with its blueprint and launch grid.
-struct ServedSetting<R: ReduceRoutine> {
-    pub settings: R::Settings,
-    pub blueprint: ReduceBlueprint<R::Microkernel>,
-    pub grid: Grid,
-}
-
-/// First setting of `R` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
-fn first_served<R: ReduceRoutine>(
+/// First setting of `kernel` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
+fn first_served(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Result<Option<ServedSetting<R>>, Decline> {
-    for settings in R::settings(hw) {
-        match R::prepare(hw, problem, &settings) {
-            Ok((blueprint, grid)) => {
-                return Ok(Some(ServedSetting {
-                    settings,
-                    blueprint,
-                    grid,
-                }));
-            }
+    kernel: ReduceKernel,
+) -> Result<Option<(ScopeSettings, PreparedLaunch)>, Decline> {
+    for settings in ReduceCandidate::settings_for(hw, kernel) {
+        match PreparedLaunch::prepare_composable_with_workspace(
+            hw,
+            problem,
+            &settings,
+            problem.workspace_policy(),
+        ) {
+            Ok(prepared) => return Ok(Some((settings, prepared))),
             Err(broken @ Decline::Broken { .. }) => return Err(broken),
             Err(_) => {}
         }
@@ -186,23 +178,33 @@ fn first_served<R: ReduceRoutine>(
 }
 
 /// [`first_served`]'s entry when its launch grid fills `hw`.
-fn filling_the_device<R: ReduceRoutine>(
+fn filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Result<Option<ServedSetting<R>>, Decline> {
-    Ok(first_served::<R>(hw, problem)?
-        .filter(|served| hw.halvings_short_of_filling(&served.grid.launch) == 0))
+    kernel: ReduceKernel,
+) -> Result<Option<(ScopeSettings, PreparedLaunch)>, Decline> {
+    Ok(first_served(hw, problem, kernel)?
+        .filter(|(_, prepared)| hw.halvings_short_of_filling(&prepared.grid().launch) == 0))
 }
 
-/// Attempts to prepare and launch `R` at `settings` on `tensors`. Returns `Ok(false)` on
-/// non-broken declines so the caller may fall back, and `Err(broken)` on [`Decline::Broken`].
-fn try_launch<R: ReduceRoutine>(
+/// Attempts to prepare and launch `settings` on `tensors` when present. Returns `Ok(false)` when
+/// absent or on non-broken declines so the caller may fall back, and `Err(broken)` on
+/// [`Decline::Broken`].
+fn try_selected(
     hw: &Hardware,
     tensors: &ReduceTensors,
-    settings: &R::Settings,
+    settings: Option<ScopeSettings>,
 ) -> Result<bool, Decline> {
-    let launch = R::prepare(hw, tensors.problem(), settings)
-        .and_then(|(blueprint, grid)| R::launch(tensors, blueprint, grid));
+    let Some(settings) = settings else {
+        return Ok(false);
+    };
+    let launch = PreparedLaunch::prepare_composable_with_workspace(
+        hw,
+        tensors.problem(),
+        &settings,
+        tensors.problem().workspace_policy(),
+    )
+    .and_then(|prepared| ReduceExecutor::execute_prepared(tensors, &prepared));
     match launch {
         Ok(()) => Ok(true),
         Err(broken @ Decline::Broken { .. }) => Err(broken),
@@ -272,13 +274,13 @@ mod tests {
             .expect("the row splits");
         assert_eq!(
             settings.unit_line_count,
-            HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[1]
+            ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS[1]
         );
     }
 
     #[test]
     fn the_hypercube_takes_its_most_cubes_where_none_fills_the_device() {
-        let [_, _, shortest] = HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS;
+        let [_, _, shortest] = ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS;
         let problem = sum_given_scratch(&[1, 8192]);
         let settings = hypercube_filling_the_device(&devices::m2_pro(), &problem)
             .expect("no broken decline")
@@ -297,7 +299,7 @@ mod tests {
             .expect("the row splits");
         assert_eq!(
             settings.unit_line_count,
-            HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[0]
+            ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS[0]
         );
     }
 
@@ -333,10 +335,10 @@ mod tests {
     fn the_first_setting_that_prepares_is_served() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
-        let served = first_served::<UnitDirectReduceRoutine>(&hw, &problem).expect("not broken");
+        let served = first_served(&hw, &problem, ReduceKernel::Unit).expect("not broken");
         assert_eq!(
-            served.map(|served| served.settings),
-            Some(UnitDirectReduceRoutine::settings(&hw)[0])
+            served.map(|(settings, _)| settings),
+            Some(ReduceCandidate::settings_for(&hw, ReduceKernel::Unit)[0])
         );
     }
 
@@ -345,7 +347,7 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
         assert!(
-            first_served::<CubeStagedReduceRoutine>(&hw, &problem)
+            first_served(&hw, &problem, ReduceKernel::CubeStaged)
                 .expect("not broken")
                 .is_none()
         );
@@ -355,104 +357,19 @@ mod tests {
     fn a_unit_a_row_fills_the_device_with_many_rows() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[100_000, 8], 1, ReduceOperation::Sum);
-        let filling =
-            filling_the_device::<UnitDirectReduceRoutine>(&hw, &problem).expect("not broken");
+        let filling = filling_the_device(&hw, &problem, ReduceKernel::Unit).expect("not broken");
         assert_eq!(
-            filling.map(|served| served.settings),
-            Some(UnitDirectReduceRoutine::settings(&hw)[0])
+            filling.map(|(settings, _)| settings),
+            Some(ReduceCandidate::settings_for(&hw, ReduceKernel::Unit)[0])
         );
     }
 
     #[test]
     fn a_unit_a_row_leaves_the_device_idle_with_few_rows() {
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
-        let filling = filling_the_device::<UnitDirectReduceRoutine>(&devices::m2_pro(), &problem)
+        let filling = filling_the_device(&devices::m2_pro(), &problem, ReduceKernel::Unit)
             .expect("not broken");
         assert!(filling.is_none());
-    }
-
-    struct BrokenRoutine;
-
-    impl Routine for BrokenRoutine {
-        type Problem = ReduceRoutineProblem;
-        type Microkernel = cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
-        type Settings = usize;
-        type Blueprint = ReduceBlueprint<Self::Microkernel>;
-        type Partitioning = ();
-
-        fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-            vec![0, 1]
-        }
-
-        fn vectorize(
-            _microkernel: &Self::Microkernel,
-            _partitioning: &(),
-            _vectorization: &mut cubecl::tile::launch::Vectorization<
-                cubek_microkernel::reduce::ReduceOperand,
-            >,
-        ) {
-        }
-
-        fn prepare(
-            _hw: &Hardware,
-            _problem: &ReduceRoutineProblem,
-            _settings: &Self::Settings,
-        ) -> Result<(Self::Blueprint, Grid), Decline> {
-            Err(Decline::Broken {
-                condition: "synthetic broken invariant",
-                cause: None,
-            })
-        }
-
-        fn estimate(
-            _problem: &ReduceRoutineProblem,
-            _blueprint: &Self::Blueprint,
-            _grid: &Grid,
-            _estimate: &mut cubek_std::microkernel::KernelEstimate,
-        ) {
-        }
-    }
-
-    impl ReduceRoutine for BrokenRoutine {
-        const NAME: &'static str = "broken-test";
-        type Out = cubecl::tile::launch::Bound;
-
-        fn out_arg(out: cubecl::tile::launch::Bound) -> Self::Out {
-            out
-        }
-
-        fn dispatch<
-            F: cubek_microkernel::reduce::ReduceCarrierFamily,
-            I: cubecl::tile::launch::TileOperand,
-        >(
-            _problem: &ReduceRoutineProblem,
-            _client: &cubecl::client::Client,
-            _launcher: &cubecl::tile::Launcher,
-            _binding: crate::kernels::ReduceBinding<
-                <I::Arg as cubecl::prelude::LaunchArg>::RuntimeArg,
-                Self::Out,
-            >,
-            _blueprint: ReduceBlueprint<Self::Microkernel>,
-            _grid: Grid,
-        ) -> Result<(), Decline> {
-            unreachable!()
-        }
-    }
-
-    #[test]
-    fn first_served_propagates_broken_without_falling_back() {
-        let hw = devices::m2_pro();
-        let problem = ReduceRoutineProblem::dense(&[4, 16], 1, ReduceOperation::Sum);
-        let result = first_served::<BrokenRoutine>(&hw, &problem);
-        assert!(matches!(result, Err(decline) if decline.is_broken()));
-    }
-
-    #[test]
-    fn try_launch_propagates_broken_without_falling_back() {
-        let hw = devices::m2_pro();
-        let tensors = ReduceTensors::zeros(&[4, 16], 1, ReduceOperation::Sum);
-        let launch_result = try_launch::<BrokenRoutine>(&hw, &tensors, &0);
-        assert!(matches!(launch_result, Err(decline) if decline.is_broken()));
     }
 
     #[test]

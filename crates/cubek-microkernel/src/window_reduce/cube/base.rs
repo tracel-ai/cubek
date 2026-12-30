@@ -29,16 +29,16 @@ impl CubeWindowReduceMicrokernel {
 #[cube]
 impl CubeWindowReduceMicrokernel {
     /// Reduces each output cell of `block` across its gathered window taps of `input` under
-    /// `self.monoid`, writing into `output`: this plane's rows, then this unit's columns and
-    /// channel lines.
+    /// [`monoid`](Self::monoid), writing into `output`: this plane's rows, then this unit's
+    /// columns and channel lines.
     ///
     /// # Assumptions
     ///
     /// - `block` is a block of a cube's walk whose levels below it are a plane's rows and a unit's
     ///   cells, and `output` and `input` are tiles at `block`, `input` spanning the tap dimensions
     ///   `output` omits.
-    /// - Every tap past `input`'s edge is masked with `self.monoid`'s identity, and `input` stores
-    ///   its values unpacked.
+    /// - Every tap past `input`'s edge is masked with [`monoid`](Self::monoid)'s identity, and
+    ///   `input` stores its values unpacked.
     /// - The operands are bound at a width [`vectorize`](Microkernel::vectorize) admits for the
     ///   box the launch's cubes cover.
     ///
@@ -46,13 +46,14 @@ impl CubeWindowReduceMicrokernel {
     ///
     /// - Each unit writes every output cell of its own and reads only its own windows: no two
     ///   units touch one cell of `output`, and it issues no barrier.
-    /// - Every output cell holds the combination of its in-bounds window taps under `self.monoid`,
-    ///   or `self.monoid`'s identity when no tap lies inside the input.
+    /// - Every output cell holds the combination of its in-bounds window taps under
+    ///   [`monoid`](Self::monoid), or [`monoid`](Self::monoid)'s identity when no tap lies inside
+    ///   the input.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the operands do not span what the Assumptions state.
-    pub fn reduce(&self, block: &Region, output: &Tile, input: &Tile) {
+    pub fn window_reduce(&self, block: &Region, output: &Tile, input: &Tile) {
         cube_window_reduce_microkernel(block, output, input, comptime!(self.monoid))
     }
 }

@@ -1,4 +1,4 @@
-//! Unit routines: every unit owns a block of the output, or every row of a run of its columns.
+//! Unit-scope matmul settings.
 
 mod registers;
 mod whole_k;

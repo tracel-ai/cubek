@@ -50,37 +50,70 @@ impl<E: Float, N: Size> HeldRow<E, N> {
         post_scalar: f32,
         #[comptime] program: RowReduceProgram,
     ) {
-        #[comptime]
-        match aux {
-            ComptimeOption::Some(aux_tile) => write_lines_with_aux::<E, N>(
-                &self.lines,
-                aux_tile,
-                out,
-                unit,
-                post_scalar,
-                self.shape,
-                program,
-            ),
-            ComptimeOption::None => write_lines_without_aux::<E, N>(
-                &self.lines,
-                out,
-                unit,
-                post_scalar,
-                self.shape,
-                program,
-            ),
-        }
+        write_lines::<E, N>(
+            &self.lines,
+            aux,
+            out,
+            unit,
+            post_scalar,
+            self.shape,
+            program,
+        );
     }
 }
 
 /// Windows an optional auxiliary tile onto `region` at compile time when present.
 #[cube]
 pub fn window_optional(tile: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
-    #[comptime]
-    match tile {
-        ComptimeOption::Some(aux) => ComptimeOption::new_Some(aux.at(region)),
-        ComptimeOption::None => ComptimeOption::new_None(),
+    tile.as_ref().map(|aux| aux.at(region))
+}
+
+#[cube]
+fn write_lines<E: Float, N: Size>(
+    lines: &Array<Vector<E, N>>,
+    aux: &ComptimeOption<Tile>,
+    out: &mut OwnerLines,
+    unit: usize,
+    post_scalar: f32,
+    #[comptime] shape: RunShare,
+    #[comptime] program: RowReduceProgram,
+) {
+    let width = N::value();
+    let per_unit = comptime!(shape.per_unit_at_width(width));
+    let unrolled = comptime!(shape.unrolled_at_width(width));
+    let aux_flat = aux.as_ref().map(|tile| tile.flat::<E, N>());
+    let post_vec = Vector::<f32, N>::new(post_scalar);
+
+    #[unroll(unrolled)]
+    for i in 0..per_unit {
+        let line = unit + i * shape.units;
+        if run_holds_line::<N>(line, shape) {
+            eval_and_write_line::<E, N>(lines[i], &aux_flat, out, line, post_vec, program.epilogue);
+        }
     }
+}
+
+#[cube]
+fn eval_and_write_line<E: Float, N: Size>(
+    held: Vector<E, N>,
+    aux_flat: &ComptimeOption<Masked<'_, Vector<E, N>, Coords1d>>,
+    out: &mut OwnerLines,
+    line: usize,
+    post_vec: Vector<f32, N>,
+    #[comptime] epilogue: crate::map::MapProgram,
+) {
+    let mut loaded = Sequence::<Vector<f32, N>>::new();
+    loaded.push(Vector::<f32, N>::cast_from(held));
+    loaded.push(post_vec);
+    #[comptime]
+    match aux_flat {
+        ComptimeOption::Some(flat) => {
+            loaded.push(Vector::<f32, N>::cast_from(flat.read(line)));
+        }
+        ComptimeOption::None => {}
+    }
+    let out_f32 = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), epilogue);
+    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
 }
 
 #[cube]
@@ -107,97 +140,10 @@ fn load_lines<E: Float, N: Size>(
         lines[i] = held;
         let mut loaded = Sequence::<Vector<f32, N>>::new();
         loaded.push(Vector::<f32, N>::cast_from(held));
-        let mapped = eval_program_f32::<N>(&loaded, program.prologue);
+        let mapped = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), program.prologue);
         let masked = select(run_holds_line::<N>(line, shape), mapped, identity);
         partial = monoid.combine::<f32>(partial, Monoid::reduce::<f32, N>(masked, width, monoid));
     }
 
     partial
-}
-
-#[cube]
-fn write_lines_with_aux<E: Float, N: Size>(
-    lines: &Array<Vector<E, N>>,
-    aux: &Tile,
-    out: &mut OwnerLines,
-    unit: usize,
-    post_scalar: f32,
-    #[comptime] shape: RunShare,
-    #[comptime] program: RowReduceProgram,
-) {
-    let width = N::value();
-    let per_unit = comptime!(shape.per_unit_at_width(width));
-    let unrolled = comptime!(shape.unrolled_at_width(width));
-    let aux_flat = aux.flat::<E, N>();
-    let post_vec = Vector::<f32, N>::new(post_scalar);
-
-    #[unroll(unrolled)]
-    for i in 0..per_unit {
-        let line = unit + i * shape.units;
-        if run_holds_line::<N>(line, shape) {
-            eval_and_write_with_aux::<E, N>(
-                lines[i],
-                &aux_flat,
-                out,
-                line,
-                post_vec,
-                program.epilogue,
-            );
-        }
-    }
-}
-
-#[cube]
-fn eval_and_write_with_aux<E: Float, N: Size>(
-    held: Vector<E, N>,
-    aux_flat: &Masked<'_, Vector<E, N>, Coords1d>,
-    out: &mut OwnerLines,
-    line: usize,
-    post_vec: Vector<f32, N>,
-    #[comptime] epilogue: crate::map::MapProgram,
-) {
-    let mut loaded = Sequence::<Vector<f32, N>>::new();
-    loaded.push(Vector::<f32, N>::cast_from(held));
-    loaded.push(post_vec);
-    loaded.push(Vector::<f32, N>::cast_from(aux_flat.read(line)));
-    let out_f32 = eval_program_f32::<N>(&loaded, epilogue);
-    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
-}
-
-#[cube]
-fn write_lines_without_aux<E: Float, N: Size>(
-    lines: &Array<Vector<E, N>>,
-    out: &mut OwnerLines,
-    unit: usize,
-    post_scalar: f32,
-    #[comptime] shape: RunShare,
-    #[comptime] program: RowReduceProgram,
-) {
-    let width = N::value();
-    let per_unit = comptime!(shape.per_unit_at_width(width));
-    let unrolled = comptime!(shape.unrolled_at_width(width));
-    let post_vec = Vector::<f32, N>::new(post_scalar);
-
-    #[unroll(unrolled)]
-    for i in 0..per_unit {
-        let line = unit + i * shape.units;
-        if run_holds_line::<N>(line, shape) {
-            eval_and_write_without_aux::<E, N>(lines[i], out, line, post_vec, program.epilogue);
-        }
-    }
-}
-
-#[cube]
-fn eval_and_write_without_aux<E: Float, N: Size>(
-    held: Vector<E, N>,
-    out: &mut OwnerLines,
-    line: usize,
-    post_vec: Vector<f32, N>,
-    #[comptime] epilogue: crate::map::MapProgram,
-) {
-    let mut loaded = Sequence::<Vector<f32, N>>::new();
-    loaded.push(Vector::<f32, N>::cast_from(held));
-    loaded.push(post_vec);
-    let out_f32 = eval_program_f32::<N>(&loaded, epilogue);
-    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
 }

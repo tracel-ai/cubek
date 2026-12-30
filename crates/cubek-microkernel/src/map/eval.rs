@@ -4,12 +4,13 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// Input threshold below which `(-x).exp()` overflows `f32` to `+Inf`, so `silu(x) = 0.0`.
 const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
 
-/// Evaluates `program` over `loaded` `f32` vectors using `Sequence<Vector<f32, N>>` SSA slots and
-/// returns the output step in `f32`.
+/// Evaluates `program` over `loaded` `f32` vectors and optional `scalar0` using
+/// `Sequence<Vector<f32, N>>` SSA slots, returning the output step in `f32`.
 ///
 /// # Assumptions
 ///
 /// - `loaded` holds at least `program.input_count` vectors matching `program`'s input slots.
+/// - `scalar0` is `ComptimeOption::Some` if and only if `program.has_scalar_input` is true.
 ///
 /// # Guarantees
 ///
@@ -18,6 +19,7 @@ const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
 #[cube]
 pub fn eval_program_f32<N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
+    scalar0: ComptimeOption<f32>,
     #[comptime] program: MapProgram,
 ) -> Vector<f32, N> {
     let mut results = Sequence::<Vector<f32, N>>::new();
@@ -28,17 +30,18 @@ pub fn eval_program_f32<N: Size>(
     #[unroll]
     for step_idx in 0..program.step_count {
         let step = comptime!(program.steps[step_idx]);
-        results.push(eval_step::<N>(loaded, &results, step));
+        results.push(eval_step::<N>(loaded, &results, scalar0, step));
     }
-    *results.index(comptime!(program.output_step as usize))
+    *results.index(comptime!(program.output_step_index as usize))
 }
 
-/// Evaluates `program` over `loaded` `f32` vectors using `Sequence<Vector<f32, N>>` SSA slots and
-/// rounds the output step once into `Vector<E, N>`.
+/// Evaluates `program` over `loaded` `f32` vectors and optional `scalar0` using
+/// `Sequence<Vector<f32, N>>` SSA slots and rounds the output step once into `Vector<E, N>`.
 ///
 /// # Assumptions
 ///
 /// - `loaded` holds at least `program.input_count` vectors matching `program`'s input slots.
+/// - `scalar0` is `ComptimeOption::Some` if and only if `program.has_scalar_input` is true.
 ///
 /// # Guarantees
 ///
@@ -46,40 +49,37 @@ pub fn eval_program_f32<N: Size>(
 #[cube]
 pub fn eval_program<E: Float, N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
+    scalar0: ComptimeOption<f32>,
     #[comptime] program: MapProgram,
 ) -> Vector<E, N> {
-    cast_from_f32::<E, N>(eval_program_f32::<N>(loaded, program))
+    Vector::<E, N>::cast_from(eval_program_f32::<N>(loaded, scalar0, program))
 }
 
-/// Evaluates `program` over up to three scalar `f32` inputs using `Sequence<f32>` SSA slots
+/// Evaluates `program` over `(in0, scalar0, in2)` scalar `f32` inputs using `Sequence` SSA slots
 /// (unrolled at compile time, no local arrays).
 ///
 /// # Assumptions
 ///
 /// - Every `MapOperand::Input(i)` in `program` satisfies `i < 3`.
+/// - `scalar0` is `ComptimeOption::Some` if and only if `program` reads input slot `1` or
+///   [`MapOperand::Scalar0`].
 ///
 /// # Guarantees
 ///
 /// - Evaluates every active step in order in `f32` and returns the scalar result of
-///   `program.output_step`.
+///   `program.output_step_index`.
 #[cube]
-pub fn eval_scalar_map(in0: f32, in1: f32, in2: f32, #[comptime] program: MapProgram) -> f32 {
-    let mut loaded = Sequence::<f32>::new();
-    loaded.push(in0);
-    loaded.push(in1);
-    loaded.push(in2);
-
-    let mut results = Sequence::<f32>::new();
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "CubeCL #[unroll] loops require an integer range"
-    )]
-    #[unroll]
-    for step_idx in 0..program.step_count {
-        let step = comptime!(program.steps[step_idx]);
-        results.push(eval_scalar_step(&loaded, &results, step));
-    }
-    *results.index(comptime!(program.output_step as usize))
+pub fn eval_scalar_map(
+    in0: f32,
+    scalar0: ComptimeOption<f32>,
+    in2: f32,
+    #[comptime] program: MapProgram,
+) -> f32 {
+    let mut loaded = Sequence::<Vector<f32, Const<1>>>::new();
+    loaded.push(Vector::<f32, Const<1>>::new(in0));
+    loaded.push(splat_scalar::<Const<1>>(scalar0));
+    loaded.push(Vector::<f32, Const<1>>::new(in2));
+    eval_program_f32::<Const<1>>(&loaded, scalar0, program).extract(0usize)
 }
 
 /// Casts every lane of `input` to `f32`.
@@ -92,46 +92,25 @@ pub fn cast_to_f32<E: Float, N: Size>(input: Vector<E, N>) -> Vector<f32, N> {
     Vector::<f32, N>::cast_from(input)
 }
 
-/// Rounds every lane of `input` once from `f32` to `E`.
-#[cube]
-fn cast_from_f32<E: Float, N: Size>(input: Vector<f32, N>) -> Vector<E, N> {
-    Vector::<E, N>::cast_from(input)
-}
-
 #[cube]
 fn eval_step<N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
     results: &Sequence<Vector<f32, N>>,
+    scalar0: ComptimeOption<f32>,
     #[comptime] step: MapStep,
 ) -> Vector<f32, N> {
+    let lhs = read_operand::<N>(loaded, results, scalar0, step.lhs);
+    let rhs = read_operand::<N>(loaded, results, scalar0, step.rhs);
     match step.op {
-        MapStepOp::Identity => read_operand::<N>(loaded, results, step.lhs),
-        MapStepOp::Add => {
-            read_operand::<N>(loaded, results, step.lhs)
-                + read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Sub => {
-            read_operand::<N>(loaded, results, step.lhs)
-                - read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Mul => {
-            read_operand::<N>(loaded, results, step.lhs)
-                * read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Div => {
-            read_operand::<N>(loaded, results, step.lhs)
-                / read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::RsqrtEps => rsqrt_eps_vec::<N>(
-            read_operand::<N>(loaded, results, step.lhs),
-            read_operand::<N>(loaded, results, step.rhs),
-        ),
-        MapStepOp::Silu => silu_vec::<N>(read_operand::<N>(loaded, results, step.lhs)),
-        MapStepOp::Exp2 => exp2_vec::<N>(read_operand::<N>(loaded, results, step.lhs)),
-        MapStepOp::ReluMul => relu_mul_vec::<N>(
-            read_operand::<N>(loaded, results, step.lhs),
-            read_operand::<N>(loaded, results, step.rhs),
-        ),
+        MapStepOp::Identity => lhs,
+        MapStepOp::Add => lhs + rhs,
+        MapStepOp::Sub => lhs - rhs,
+        MapStepOp::Mul => lhs * rhs,
+        MapStepOp::Div => lhs / rhs,
+        MapStepOp::RsqrtEps => rsqrt_eps_vec::<N>(lhs, rhs),
+        MapStepOp::Silu => silu_vec::<N>(lhs),
+        MapStepOp::Exp2 => exp2_vec::<N>(lhs),
+        MapStepOp::ReluMul => relu_mul_vec::<N>(lhs, rhs),
         MapStepOp::Zero => Vector::<f32, N>::new(0.0f32),
     }
 }
@@ -140,83 +119,20 @@ fn eval_step<N: Size>(
 fn read_operand<N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
     results: &Sequence<Vector<f32, N>>,
+    scalar0: ComptimeOption<f32>,
     #[comptime] operand: MapOperand,
 ) -> Vector<f32, N> {
     match operand {
         MapOperand::Input(idx) => *loaded.index(comptime!(idx as usize)),
         MapOperand::Step(idx) => *results.index(comptime!(idx as usize)),
+        MapOperand::Scalar0 => splat_scalar::<N>(scalar0),
         MapOperand::Unused => Vector::<f32, N>::new(0.0f32),
     }
 }
 
 #[cube]
-fn eval_scalar_step(
-    loaded: &Sequence<f32>,
-    results: &Sequence<f32>,
-    #[comptime] step: MapStep,
-) -> f32 {
-    match step.op {
-        MapStepOp::Identity => read_scalar_operand(loaded, results, step.lhs),
-        MapStepOp::Add => {
-            read_scalar_operand(loaded, results, step.lhs)
-                + read_scalar_operand(loaded, results, step.rhs)
-        }
-        MapStepOp::Sub => {
-            read_scalar_operand(loaded, results, step.lhs)
-                - read_scalar_operand(loaded, results, step.rhs)
-        }
-        MapStepOp::Mul => {
-            read_scalar_operand(loaded, results, step.lhs)
-                * read_scalar_operand(loaded, results, step.rhs)
-        }
-        MapStepOp::Div => {
-            read_scalar_operand(loaded, results, step.lhs)
-                / read_scalar_operand(loaded, results, step.rhs)
-        }
-        MapStepOp::RsqrtEps => rsqrt_eps_scalar(
-            read_scalar_operand(loaded, results, step.lhs),
-            read_scalar_operand(loaded, results, step.rhs),
-        ),
-        MapStepOp::Silu => silu_scalar(read_scalar_operand(loaded, results, step.lhs)),
-        MapStepOp::Exp2 => read_scalar_operand(loaded, results, step.lhs).exp2(),
-        MapStepOp::ReluMul => relu_mul_scalar(
-            read_scalar_operand(loaded, results, step.lhs),
-            read_scalar_operand(loaded, results, step.rhs),
-        ),
-        MapStepOp::Zero => 0.0f32,
-    }
-}
-
-#[cube]
-fn read_scalar_operand(
-    loaded: &Sequence<f32>,
-    results: &Sequence<f32>,
-    #[comptime] operand: MapOperand,
-) -> f32 {
-    match operand {
-        MapOperand::Input(idx) => *loaded.index(comptime!(idx as usize)),
-        MapOperand::Step(idx) => *results.index(comptime!(idx as usize)),
-        MapOperand::Unused => 0.0f32,
-    }
-}
-
-#[cube]
-fn rsqrt_eps_scalar(value: f32, eps: f32) -> f32 {
-    1.0f32 / (value + eps).sqrt()
-}
-
-#[cube]
-fn silu_scalar(value: f32) -> f32 {
-    select(
-        value < SILU_UNDERFLOW_GATE,
-        0.0f32,
-        value / (1.0f32 + (-value).exp()),
-    )
-}
-
-#[cube]
-fn relu_mul_scalar(lhs: f32, rhs: f32) -> f32 {
-    select(lhs > 0.0f32, lhs, 0.0f32) * rhs
+fn splat_scalar<N: Size>(scalar0: ComptimeOption<f32>) -> Vector<f32, N> {
+    Vector::<f32, N>::new(scalar0.unwrap_or(0.0f32))
 }
 
 #[cube]
@@ -226,7 +142,7 @@ fn rsqrt_eps_vec<N: Size>(lhs: Vector<f32, N>, rhs: Vector<f32, N>) -> Vector<f3
     for element in 0..N::value() {
         out.insert(
             element,
-            rsqrt_eps_scalar(lhs.extract(element), rhs.extract(element)),
+            1.0f32 / (lhs.extract(element) + rhs.extract(element)).sqrt(),
         );
     }
     out
@@ -237,7 +153,15 @@ fn silu_vec<N: Size>(x: Vector<f32, N>) -> Vector<f32, N> {
     let mut out = Vector::<f32, N>::empty();
     #[unroll]
     for element in 0..N::value() {
-        out.insert(element, silu_scalar(x.extract(element)));
+        let value = x.extract(element);
+        out.insert(
+            element,
+            select(
+                value < SILU_UNDERFLOW_GATE,
+                0.0f32,
+                value / (1.0f32 + (-value).exp()),
+            ),
+        );
     }
     out
 }
@@ -257,9 +181,10 @@ fn relu_mul_vec<N: Size>(lhs: Vector<f32, N>, rhs: Vector<f32, N>) -> Vector<f32
     let mut out = Vector::<f32, N>::empty();
     #[unroll]
     for element in 0..N::value() {
+        let gate = lhs.extract(element);
         out.insert(
             element,
-            relu_mul_scalar(lhs.extract(element), rhs.extract(element)),
+            select(gate > 0.0f32, gate, 0.0f32) * rhs.extract(element),
         );
     }
     out
@@ -273,7 +198,7 @@ mod tests {
 
     #[cube(harness)]
     fn eval_scalar_harness(in0: f32, in1: f32, in2: f32, #[comptime] program: MapProgram) -> f32 {
-        eval_scalar_map(in0, in1, in2, program)
+        eval_scalar_map(in0, ComptimeOption::new_Some(in1), in2, program)
     }
 
     #[test]
@@ -294,7 +219,8 @@ mod tests {
             inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
             step_count: 2,
             steps,
-            output_step: 1,
+            output_step_index: 1,
+            has_scalar_input: true,
         };
         let sum = 36.0f32;
         let eps = 1e-5f32;

@@ -1,11 +1,12 @@
 //! Shared kernel foundations: hardware properties ([`Hardware`]), routine and microkernel
 //! traits ([`routine`], [`microkernel`]), storage layouts ([`layout`]), launch plans ([`plan`]),
 //! retained arrival counters ([`launch::ArrivalCounters`]), execution scopes ([`scope::Scope`]),
-//! algebras ([`algebra`]), operand metadata and validated operands ([`operand::TensorId`],
-//! [`operand::NodeId`], [`operand::StoredOperand`]), output-sink contracts ([`sink`]), and
-//! autotune key primitives ([`tune_key::KeyedExtent`], [`tune_key::LineAlignment`]).
+//! algebras ([`algebra`]), band visibility ([`band`]), operand metadata and validated operands
+//! ([`operand::TensorId`], [`operand::NodeId`], [`operand::StoredOperand`]), output-sink contracts
+//! ([`sink`]), and autotune key primitives ([`tune_key::KeyedExtent`], [`tune_key::LineAlignment`]).
 
 pub mod algebra;
+pub mod band;
 pub mod config;
 pub mod cube_count;
 #[cfg(feature = "devices")]

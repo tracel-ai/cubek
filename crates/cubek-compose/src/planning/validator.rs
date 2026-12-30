@@ -3,13 +3,13 @@
 
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
-use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{NodeId, OperandSpec, TensorId};
 
 use super::ProblemNode;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::topological::TopologicalOrderer;
-use crate::problem::{DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition};
+use crate::problem::ProblemComposition;
 
 const EMPTY_COMPOSITION: &str = "problem composition must contain at least one node";
 const EMPTY_COMPOSITION_OUTPUTS: &str = "problem composition must declare at least one output";
@@ -43,12 +43,8 @@ impl CompositionValidator {
     ///
     /// Returns [`Decline::Unserved`] on any structural violation.
     pub fn validate(&self, composition: &ProblemComposition) -> Result<(), Decline> {
-        if composition.nodes().is_empty() {
-            return unserved(EMPTY_COMPOSITION);
-        }
-        if composition.outputs().is_empty() {
-            return unserved(EMPTY_COMPOSITION_OUTPUTS);
-        }
+        ensure(!composition.nodes().is_empty(), EMPTY_COMPOSITION)?;
+        ensure(!composition.outputs().is_empty(), EMPTY_COMPOSITION_OUTPUTS)?;
         check_dims_in_space(
             composition.space(),
             composition.dynamic_dims(),
@@ -61,12 +57,19 @@ impl CompositionValidator {
         let inputs: IdSet = composition.inputs().iter().map(TensorId::index).collect();
         let producers = collect_producers(composition, &declared, &inputs)?;
         check_outputs_available(composition.outputs(), &inputs, &producers)?;
-        check_acyclic(composition.nodes(), &producers)
+        ensure(
+            TopologicalOrderer::new().is_acyclic(composition.nodes(), &producers),
+            CYCLE_DETECTED,
+        )
     }
 }
 
-fn unserved(why: &'static str) -> Result<(), Decline> {
-    Err(Decline::Unserved { why })
+fn ensure(condition: bool, why: &'static str) -> Result<(), Decline> {
+    condition.then_some(()).ok_or(Decline::Unserved { why })
+}
+
+fn record_unique(seen: &mut IdSet, index: usize, why: &'static str) -> Result<(), Decline> {
+    ensure(seen.insert(index), why)
 }
 
 fn check_dims_in_space(
@@ -74,68 +77,38 @@ fn check_dims_in_space(
     dims: &[Dimension],
     why: &'static str,
 ) -> Result<(), Decline> {
-    for &dim in dims {
-        if !space.contains(dim) {
-            return unserved(why);
-        }
-    }
-    Ok(())
+    ensure(dims.iter().all(|&dim| space.contains(dim)), why)
 }
 
 fn collect_declared_tensors(space: &Space, operands: &[OperandSpec]) -> Result<IdSet, Decline> {
     let mut declared = IdSet::new();
     for operand in operands {
-        if !declared.insert(operand.id.index()) {
-            return Err(Decline::Unserved {
-                why: DUPLICATE_TENSOR_ID,
-            });
-        }
-        if operand.is_scalar && !operand.dims.is_empty() {
-            return Err(Decline::Unserved {
-                why: SCALAR_HAS_DIMS,
-            });
-        }
+        record_unique(&mut declared, operand.id.index(), DUPLICATE_TENSOR_ID)?;
+        ensure(
+            !operand.is_scalar || operand.dims.is_empty(),
+            SCALAR_HAS_DIMS,
+        )?;
         check_dims_in_space(space, &operand.dims, FOREIGN_OPERAND_DIM)?;
     }
     Ok(declared)
 }
 
 fn check_projection_refs(operands: &[OperandSpec], declared: &IdSet) -> Result<(), Decline> {
-    for operand in operands {
-        if let Some(aux) = projection_tensor_ref(&operand.projection) {
-            check_tensor_declared(aux, declared)?;
-        }
-    }
-    Ok(())
-}
-
-fn projection_tensor_ref(projection: &ProjectionKind) -> Option<TensorId> {
-    match projection {
-        ProjectionKind::Shifted { offset_input } => Some(*offset_input),
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            Some(*table_input)
-        }
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => Some(*page_table_input),
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => None,
-    }
+    operands
+        .iter()
+        .filter_map(|operand| operand.projection.auxiliary_tensor())
+        .try_for_each(|aux| check_tensor_declared(aux, declared))
 }
 
 fn check_tensors_declared(tensors: &[TensorId], declared: &IdSet) -> Result<(), Decline> {
-    for &tensor in tensors {
-        check_tensor_declared(tensor, declared)?;
-    }
-    Ok(())
+    tensors
+        .iter()
+        .copied()
+        .try_for_each(|tensor| check_tensor_declared(tensor, declared))
 }
 
 fn check_tensor_declared(tensor: TensorId, declared: &IdSet) -> Result<(), Decline> {
-    if !declared.contains(tensor.index()) {
-        return unserved(UNKNOWN_TENSOR_ID);
-    }
-    Ok(())
+    ensure(declared.contains(tensor.index()), UNKNOWN_TENSOR_ID)
 }
 
 fn collect_producers(
@@ -166,17 +139,13 @@ fn validate_node(
     node_ids: &mut IdSet,
     producers: &mut IdMap<NodeId>,
 ) -> Result<(), Decline> {
-    if !node_ids.insert(node.id.index()) {
-        return unserved(DUPLICATE_NODE_ID);
-    }
-    if node.outputs.is_empty() {
-        return unserved(EMPTY_NODE_OUTPUTS);
-    }
+    record_unique(node_ids, node.id.index(), DUPLICATE_NODE_ID)?;
+    ensure(!node.outputs.is_empty(), EMPTY_NODE_OUTPUTS)?;
     check_dims_in_space(space, &node.subspace_dims, FOREIGN_NODE_DIM)?;
-    check_problem_dims(&node.problem, space)?;
+    check_dims_in_space(space, node.problem.referenced_dims(), FOREIGN_NODE_DIM)?;
     check_tensors_declared(&node.inputs, declared)?;
     check_tensors_declared(&node.outputs, declared)?;
-    check_problem_aux_tensors(&node.problem, declared)?;
+    check_tensors_declared(node.problem.auxiliary_tensor().as_slice(), declared)?;
     register_node_outputs(node, inputs, producers)
 }
 
@@ -187,52 +156,13 @@ fn register_node_outputs(
 ) -> Result<(), Decline> {
     for &output in &node.outputs {
         let index = output.index();
-        if inputs.contains(index) {
-            return unserved(INPUT_HAS_PRODUCER);
-        }
-        if producers.insert(index, node.id).is_some() {
-            return unserved(MULTIPLE_PRODUCERS);
-        }
+        ensure(!inputs.contains(index), INPUT_HAS_PRODUCER)?;
+        ensure(
+            producers.insert(index, node.id).is_none(),
+            MULTIPLE_PRODUCERS,
+        )?;
     }
     Ok(())
-}
-
-fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), Decline> {
-    match problem {
-        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
-            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
-        }
-        ElementaryProblem::Map(_) => Ok(()),
-        ElementaryProblem::Reduce { dims, .. }
-        | ElementaryProblem::Contract { dims, .. }
-        | ElementaryProblem::Scatter { dims, .. } => {
-            check_dims_in_space(space, dims, FOREIGN_NODE_DIM)
-        }
-        ElementaryProblem::Scan { dim, .. } => {
-            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
-        }
-        ElementaryProblem::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
-            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
-        }
-    }
-}
-
-fn check_problem_aux_tensors(problem: &ElementaryProblem, declared: &IdSet) -> Result<(), Decline> {
-    match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            window_input: Some(tensor),
-            ..
-        })
-        | ElementaryProblem::Reduce {
-            runtime_k_input: Some(tensor),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: tensor,
-            ..
-        } => check_tensor_declared(*tensor, declared),
-        _ => Ok(()),
-    }
 }
 
 fn check_outputs_available(
@@ -240,40 +170,24 @@ fn check_outputs_available(
     inputs: &IdSet,
     producers: &IdMap<NodeId>,
 ) -> Result<(), Decline> {
-    for &output in outputs {
+    let all_available = outputs.iter().all(|output| {
         let index = output.index();
-        if !inputs.contains(index) && !producers.contains_key(index) {
-            return unserved(UNPRODUCED_OUTPUT);
-        }
-    }
-    if !outputs
+        inputs.contains(index) || producers.contains_key(index)
+    });
+    ensure(all_available, UNPRODUCED_OUTPUT)?;
+    let any_produced = outputs
         .iter()
-        .any(|output| producers.contains_key(output.index()))
-    {
-        return unserved(NO_PRODUCED_OUTPUT);
-    }
-    Ok(())
-}
-
-fn check_acyclic(nodes: &[ProblemNode], producers: &IdMap<NodeId>) -> Result<(), Decline> {
-    if nodes.len() == 1 {
-        let node = &nodes[0];
-        if node.inputs.iter().any(|input| node.outputs.contains(input)) {
-            return unserved(CYCLE_DETECTED);
-        }
-        return Ok(());
-    }
-    if !TopologicalOrderer::new().is_acyclic(nodes, producers) {
-        return unserved(CYCLE_DETECTED);
-    }
-    Ok(())
+        .any(|output| producers.contains_key(output.index()));
+    ensure(any_produced, NO_PRODUCED_OUTPUT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::planning::ProblemCompositionParts;
+    use crate::problem::{ElementaryProblem, MapOp};
     use cubek_std::layout::ColumnRoles;
+    use cubek_std::operand::ProjectionKind;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

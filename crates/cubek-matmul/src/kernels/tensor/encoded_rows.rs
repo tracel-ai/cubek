@@ -33,10 +33,13 @@ impl EncodedRows {
     ///
     /// # Assumptions
     ///
-    /// Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
-    /// at least the rows' largest magnitude over the largest value its format holds times the
-    /// largest block scale (6 · 448 for NVFP4): the producer reads it and never writes it
-    /// ([`RowStore::packed`]).
+    /// - `out`'s scales lie in the caller's buffer: block scales in rows that
+    ///   [`StoredTensor::of_quantized`] took start on a `u32` word, dense or pitched by whole
+    ///   words, since it copies others and the producer would write the copy.
+    /// - Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
+    ///   at least the rows' largest magnitude over the largest value its format holds times the
+    ///   largest block scale (6 · 448 for NVFP4): the producer reads it and never writes it
+    ///   ([`RowStore::packed`]).
     ///
     /// # Errors
     ///

@@ -1,9 +1,10 @@
+use crate::problem::DequantizeTiledProblem;
 use crate::quantized_arg;
 use crate::scale::inner_level;
 use cubecl::tile::{
-    Launcher, Partitioning, Projection, Space, TileSpec, TileTensor, TileTensorLaunch,
-    kind::Field,
-    launch::{Decline, Grid},
+    Projection,
+    kind::{Field, Write},
+    launch::{Buffered, Decline},
     layout::PhysicalAxisMap,
 };
 use cubecl::{
@@ -11,6 +12,9 @@ use cubecl::{
     prelude::*,
     quant::scheme::{BlockSize, QuantScheme, QuantStore, ScaleDtype},
 };
+use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
+use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{M, N};
 
 /// A scheme whose values are not stored natively.
@@ -116,22 +120,16 @@ pub fn launch_ref(
         return Err(DEQUANTIZE_TILED_WORD_PAST_LINE);
     }
 
-    // One tile covering every dimension, walked by a single cube: no level cuts it, so there is
-    // nothing to list and the grid is one cube.
-    let space = Space::new(&[(M, rows), (N, cols)]);
-    let plane_size = client.properties().hardware.plane_size_max;
-    let (cube_count, cube_dim) = (CubeCount::Static(1, 1, 1), CubeDim::new_2d(plane_size, 1));
-    let launch = Launcher::new(
-        client,
-        // Static: the decoding copy reads through the values' own dimensions, which it needs the
-        // extents of at expansion, so the kernel is compiled per shape.
-        Partitioning::new(space.clone(), vec![]),
-        &space,
-        Grid::Stated {
-            cube_count: cube_count.clone(),
-            cube_dim,
-        },
-    )?;
+    let hw = Hardware::from_client(client);
+    let problem = DequantizeTiledProblem {
+        row_count: rows,
+        col_count: cols,
+        scheme: *scheme,
+        output_elem: output_dtype,
+    };
+    let settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &settings)?;
+    let launch = prepared.launcher(client)?;
     // One scale for the whole tensor: a scale tile over no dimension of the values.
     let per_tensor = Projection::new(&[M, N], &[PhysicalAxisMap::broadcast()]);
     let values = quantized_arg(
@@ -143,35 +141,22 @@ pub fn launch_ref(
             .arg(scales, u32::elem_type_native())
             .gathered(per_tensor)],
     )?;
-    dequantize::launch(
+    let bound_out = launch
+        .arg(output, output_dtype)
+        .dimensions(&[M, N])
+        .vectorize(per_word)
+        .build()?;
+    prepared.execute::<Buffered>(
         client,
-        cube_count,
-        cube_dim,
-        values,
-        TileTensorLaunch::new(
-            output.into_tensor_arg(),
-            output_dtype,
-            per_word,
-            TileSpec::direct(&[M, N]),
-        ),
-        launch.partitioning_arg(),
-    );
-
-    Ok(())
-}
-
-#[cube(launch)]
-/// The values are fields of the scheme's element read out of `u32` words, served as the output's
-/// element under their scale, which the copy that says so multiplies in.
-///
-/// - `input`: the values, `u32` words of the scheme's fields bound over `[M, N]`, and their one
-///   `f32` scale, broadcast over every value.
-/// - `output`: the dequantized `[M, N]` matrix, in the output's element.
-/// - `space`: the one tile over `[M, N]` the single cube walks.
-pub fn dequantize(input: &TileTensor<'_>, output: &mut TileTensor<'_>, space: Partitioning) {
-    let input = input.tile(&space);
-    let mut output = output.tile_mut(&space);
-    output.dequantize_from(&input);
+        LaunchOperands {
+            partitioning: launch.partitioning_arg(),
+            operands: KernelOperandsLaunch::one_input(values),
+            elements: [output_dtype; 4],
+            output_width_count: per_word,
+        },
+        (bound_out, Write::Replace),
+        None,
+    )
 }
 
 #[cfg(test)]

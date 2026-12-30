@@ -2,7 +2,7 @@
 
 use crate::definition::MatmulElems;
 use crate::kernels::{
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
     MatmulRoutineProblem, MatmulRoutineSettings, OperandKind,
 };
 use cubecl::client::Client;
@@ -65,7 +65,7 @@ impl MatmulReading {
 }
 
 /// Required scratch buffer byte sizes for a workspace-backed matmul launch
-/// (such as [`HypercubeLastArrivalMatmulRoutine`](crate::kernels::HypercubeLastArrivalMatmulRoutine)).
+/// (such as [`HypercubeLastArrivalMatmulRoutineSettings`](crate::kernels::HypercubeLastArrivalMatmulRoutineSettings)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct MatmulWorkspaceBytes {
     /// Minimum bytes required in [`MatmulWorkspace::partials`].
@@ -209,10 +209,10 @@ impl MatmulWorkspace {
     ) -> Option<MatmulWorkspaceBytes> {
         match settings {
             MatmulRoutineSettings::HypercubeLastArrival(s) => {
-                HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)
+                HypercubeLastArrivalMatmulRoutineSettings::workspace_bytes(hw, problem, &s)
             }
             MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
-                HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)
+                HypercubeShuffleLastArrivalMatmulRoutineSettings::workspace_bytes(hw, problem, &s)
             }
             _ => None,
         }

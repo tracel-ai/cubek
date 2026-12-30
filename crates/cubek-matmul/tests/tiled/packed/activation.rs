@@ -2,8 +2,9 @@
 //! one, through the cube staged routines that stage a packed input for a matrix instruction.
 
 use cubek_matmul::kernels::{
-    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -27,10 +28,10 @@ fn a_packed_activation_against_a_float_weight_answers_at_every_setting() {
     .m(64)
     .k(512);
     let products = [projection.clone().n(48), projection.n(44)];
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     let settings = [
-        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine::packed_one_step_settings(),
+        CubeStagedMatmulRoutineSettings::packed_list(staged.hw()),
+        CubeStagedMatmulRoutineSettings::packed_one_step_list(),
     ]
     .concat();
     staged.check(staged.at(settings, &products));
@@ -62,30 +63,27 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
     .collect();
     let products = products.as_slice();
 
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let settings = [
-        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine::block_scaled_settings(staged.hw()),
+    let checker = ByRoutine::new(Declines::AsItStates);
+    let staged_settings = [
+        CubeStagedMatmulRoutineSettings::packed_list(checker.hw()),
+        CubeStagedMatmulRoutineSettings::block_scaled_list(checker.hw()),
         vec![CubeStagedMatmulRoutineSettings::DEFAULT],
     ]
     .concat();
-    staged.check(staged.at(settings, products));
+    checker.check(checker.at(staged_settings, products));
 
-    let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
-    filler.check(filler.at(
-        CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
+    checker.check(checker.at(
+        CubeStagedFillerMatmulRoutineSettings::packed_list(checker.hw()),
         products,
     ));
 
-    let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
-    stored.check(stored.at(
-        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+    checker.check(checker.at(
+        CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(checker.hw()),
         products,
     ));
 
-    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
-    hypercube.check(hypercube.at(
-        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+    checker.check(checker.at(
+        HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(checker.hw()),
         products,
     ));
 }
@@ -105,13 +103,13 @@ fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
             .n(64)
             .k(1024)
     };
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     shuffle.check_some(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
+        PlaneShuffleMatmulRoutineSettings::packed_list(shuffle.hw()),
         &[product(PackedFormat::Q8, PackedFormat::Q4)],
     ));
     shuffle.check(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
+        PlaneShuffleMatmulRoutineSettings::packed_list(shuffle.hw()),
         &[product(PackedFormat::Q4, PackedFormat::Q8)],
     ));
 }
@@ -123,7 +121,6 @@ fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
 /// accumulator step that omitted the scale-block dimension.
 #[test]
 fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_setting() {
-    use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
     use cubek_std::layout::tile_order::TileWords;
 
     let lhs = Stored::PackedInExplicitTiles {
@@ -141,24 +138,18 @@ fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_settin
     let both = PackedProduct::of(lhs, rhs).k(512);
     let products = [both.clone().m(64).n(128), both.m(128).n(256)];
 
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    staged.check(staged.at(
-        CubeStagedMatmulRoutine::block_scaled_settings(staged.hw()),
+    let checker = ByRoutine::new(Declines::AsItStates);
+    checker.check(checker.at(
+        CubeStagedMatmulRoutineSettings::block_scaled_list(checker.hw()),
         &products,
     ));
-
-    let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
-    stored.check(stored.at(
-        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+    checker.check(checker.at(
+        CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(checker.hw()),
         &products,
     ));
-
-    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
-    hypercube.check(hypercube.at(
-        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+    checker.check(checker.at(
+        HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(checker.hw()),
         &products,
     ));
-
-    let unit = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::AsItStates);
-    unit.check(unit.at([UnitRegistersMatmulRoutineSettings::DEFAULT], &products));
+    checker.check(checker.at([UnitRegistersMatmulRoutineSettings::DEFAULT], &products));
 }

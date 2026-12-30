@@ -2,28 +2,27 @@
 //! into one or more [`StagePlan`]s strictly from DAG structure.
 
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::Space;
+use cubecl::tile::{Dimension, Monoid, Space};
 use cubek_std::algebra::Algebra;
-use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, TensorId};
 use cubek_std::routine::ScratchSpec;
 
-use crate::problem::{DomainTransformKind, ElementaryProblem, ProblemComposition};
+use crate::problem::{ElementaryProblem, MapOp, ProblemComposition};
 
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::topological::TopologicalOrderer;
-use super::{ProblemNode, StagePlan, StageProblem};
+use super::{ProblemNode, ReduceProblemRef, StagePlan, StageProblem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StageShape {
     Pointwise,
     Reduction,
-    Selection,
     Contraction,
+    BridgedContraction,
     DualContraction,
-    Scan,
-    Scatter,
-    DomainTransform(DomainTransformKind),
+    ClosedContraction,
+    Standalone,
 }
 
 /// Groups nodes of a [`ProblemComposition`] into fusible single-launch [`StagePlan`]s using only
@@ -45,40 +44,38 @@ impl CompositionFuser {
     ) -> Vec<StagePlan> {
         let parts = composition.into_parts();
         if parts.nodes.len() == 1 {
-            let group = StageGroup {
-                shape: classify_node(&parts.nodes[0].problem),
-                nodes: parts.nodes,
-                has_streaming_bridge: false,
-            };
             let external_set = id_set_from_tensors(&parts.outputs);
             return vec![build_single_stage(
                 parts.space,
-                group,
+                parts.nodes,
                 &external_set,
                 parts.operands,
                 bindings,
+                parts.dynamic_dims,
             )];
         }
         let ordered = topological_nodes(parts.nodes);
-        let groups = group_by_structure(ordered);
+        let groups = group_by_structure(ordered, &parts.operands);
         build_stage_plans(
             parts.space,
             parts.operands,
             &parts.outputs,
             groups,
             bindings,
+            parts.dynamic_dims,
         )
     }
 }
 
-struct StageGroup {
-    shape: StageShape,
-    nodes: Vec<ProblemNode>,
-    has_streaming_bridge: bool,
-}
-
 fn id_set_from_tensors(ids: &[TensorId]) -> IdSet {
     ids.iter().map(TensorId::index).collect()
+}
+
+fn produced_ids(nodes: &[ProblemNode]) -> IdSet {
+    nodes
+        .iter()
+        .flat_map(|node| node.outputs.iter().map(TensorId::index))
+        .collect()
 }
 
 fn find_spec<T>(specs: &[T], id: TensorId, key: impl Fn(&T) -> TensorId) -> Option<&T> {
@@ -99,73 +96,139 @@ fn topological_nodes(nodes: Vec<ProblemNode>) -> Vec<ProblemNode> {
 }
 
 fn classify_node(problem: &ElementaryProblem) -> StageShape {
-    match problem {
-        ElementaryProblem::Map(_) => StageShape::Pointwise,
-        ElementaryProblem::Reduce {
-            algebra: Algebra::TopK | Algebra::ArgTopK,
-            ..
-        } => StageShape::Selection,
-        ElementaryProblem::Reduce { .. } => StageShape::Reduction,
-        ElementaryProblem::Contract { .. } => StageShape::Contraction,
-        ElementaryProblem::Scan { .. } => StageShape::Scan,
-        ElementaryProblem::Scatter { .. } => StageShape::Scatter,
-        ElementaryProblem::DomainTransform(kind) => StageShape::DomainTransform(*kind),
+    if problem.as_map().is_some() {
+        return StageShape::Pointwise;
     }
+    if problem.is_non_selection_reduce() {
+        return StageShape::Reduction;
+    }
+    if problem.as_contract().is_some() {
+        return StageShape::Contraction;
+    }
+    StageShape::Standalone
 }
 
-fn is_streaming_bridge(problem: &ElementaryProblem) -> bool {
-    matches!(
-        problem,
-        ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge()
-    )
+fn sole_static_reduce(node: &ProblemNode) -> Option<(ReduceProblemRef<'_>, TensorId)> {
+    let reduce = node.problem.as_reduce()?;
+    let output = node.sole_output()?;
+    reduce.runtime_k_input.is_none().then_some((reduce, output))
 }
 
-fn group_by_structure(nodes: Vec<ProblemNode>) -> Vec<StageGroup> {
+fn is_full_space_max_abs(node: &ProblemNode, operands: &[OperandSpec]) -> bool {
+    sole_static_reduce(node).is_some_and(|(reduce, output)| {
+        reduce.algebra == Algebra::MaxAbs
+            && !reduce.dims.is_empty()
+            && find_spec(operands, output, |spec| spec.id).is_some_and(|spec| spec.dims.is_empty())
+    })
+}
+
+fn is_grad_row_sum(node: &ProblemNode, nodes: &[ProblemNode]) -> bool {
+    sole_static_reduce(node).is_some_and(|(reduce, sum_out)| {
+        reduce.algebra == Algebra::Monoid(Monoid::Sum)
+            && reduce.dims.len() == 1
+            && nodes.iter().any(|other| {
+                other.problem.as_map() == Some(MapOp::Sub) && other.inputs.contains(&sum_out)
+            })
+    })
+}
+
+fn is_dual_contraction_grad_dag(nodes: &[ProblemNode]) -> bool {
+    let all_allowed = nodes.iter().all(|node| {
+        node.problem.as_contract().is_some()
+            || node.problem.as_map().is_some()
+            || is_grad_row_sum(node, nodes)
+    });
+    if !all_allowed {
+        return false;
+    }
+    let contractions = nodes
+        .iter()
+        .filter(|node| node.problem.as_contract().is_some())
+        .count();
+    let has_exp2 = nodes
+        .iter()
+        .any(|node| node.problem.as_map() == Some(MapOp::Exp2));
+    has_exp2 && contractions >= 3
+}
+
+fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<Vec<ProblemNode>> {
+    if is_dual_contraction_grad_dag(&nodes) {
+        return vec![nodes];
+    }
     let node_count = nodes.len();
-    let mut groups: Vec<StageGroup> = Vec::with_capacity(1);
+    let mut groups: Vec<Vec<ProblemNode>> = Vec::with_capacity(1);
+    let mut current_shape: Option<StageShape> = None;
     for node in nodes {
-        let node_shape = classify_node(&node.problem);
-        let bridge = is_streaming_bridge(&node.problem);
-        if let Some(current) = groups.last_mut()
-            && let Some(merged) = try_merge(current, node_shape, bridge)
-        {
-            current.shape = merged;
-            current.has_streaming_bridge |= bridge;
-            current.nodes.push(node);
-            continue;
-        }
-        let mut stage_nodes = if groups.is_empty() {
-            Vec::with_capacity(node_count)
-        } else {
-            Vec::with_capacity(1)
-        };
-        stage_nodes.push(node);
-        groups.push(StageGroup {
-            shape: node_shape,
-            nodes: stage_nodes,
-            has_streaming_bridge: bridge,
-        });
+        current_shape =
+            append_node_to_groups(&mut groups, current_shape, node, operands, node_count);
     }
     groups
 }
 
+fn append_node_to_groups(
+    groups: &mut Vec<Vec<ProblemNode>>,
+    current_shape: Option<StageShape>,
+    node: ProblemNode,
+    operands: &[OperandSpec],
+    node_count: usize,
+) -> Option<StageShape> {
+    let node_shape = classify_node(&node.problem);
+    let bridge = node.problem.is_streaming_bridge();
+    let full_max_abs = is_full_space_max_abs(&node, operands);
+    let quantize_to = node
+        .problem
+        .as_map()
+        .and_then(MapOp::quantize_target)
+        .is_some();
+    if let Some(merged) = current_shape
+        .and_then(|shape| try_merge(shape, node_shape, bridge, full_max_abs, quantize_to))
+        && let Some(current) = groups.last_mut()
+    {
+        current.push(node);
+        return Some(merged);
+    }
+    let capacity = match groups.is_empty() {
+        true => node_count,
+        false => 1,
+    };
+    let mut stage_nodes = Vec::with_capacity(capacity);
+    stage_nodes.push(node);
+    groups.push(stage_nodes);
+    Some(node_shape)
+}
+
 fn try_merge(
-    current: &StageGroup,
+    current: StageShape,
     incoming: StageShape,
     incoming_streaming_bridge: bool,
+    incoming_full_space_max_abs: bool,
+    incoming_quantize_to: bool,
 ) -> Option<StageShape> {
-    match (current.shape, incoming) {
+    match (current, incoming) {
         (StageShape::Pointwise, StageShape::Pointwise) => Some(StageShape::Pointwise),
         (StageShape::Pointwise, StageShape::Reduction) => Some(StageShape::Reduction),
         (StageShape::Reduction, StageShape::Pointwise) => Some(StageShape::Reduction),
         (StageShape::Contraction, StageShape::Pointwise) => Some(StageShape::Contraction),
-        (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
-        (StageShape::Contraction, StageShape::Reduction)
-            if incoming_streaming_bridge && !current.has_streaming_bridge =>
-        {
-            Some(StageShape::Contraction)
+        (StageShape::BridgedContraction, StageShape::Pointwise) => {
+            Some(StageShape::BridgedContraction)
         }
-        (StageShape::Contraction, StageShape::Contraction) if current.has_streaming_bridge => {
+        (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
+        (StageShape::Contraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::BridgedContraction)
+        }
+        (StageShape::BridgedContraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::BridgedContraction)
+        }
+        (StageShape::DualContraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::DualContraction)
+        }
+        (StageShape::Contraction, StageShape::Reduction) if incoming_full_space_max_abs => {
+            Some(StageShape::ClosedContraction)
+        }
+        (StageShape::ClosedContraction, StageShape::Pointwise) if incoming_quantize_to => {
+            Some(StageShape::ClosedContraction)
+        }
+        (StageShape::BridgedContraction, StageShape::Contraction) => {
             Some(StageShape::DualContraction)
         }
         _ => None,
@@ -176,61 +239,143 @@ fn build_stage_plans(
     space: Space,
     operands: Vec<OperandSpec>,
     external_outputs: &[TensorId],
-    groups: Vec<StageGroup>,
+    groups: Vec<Vec<ProblemNode>>,
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> Vec<StagePlan> {
     let external_set = id_set_from_tensors(external_outputs);
-    match <[StageGroup; 1]>::try_from(groups) {
-        Ok([group]) => vec![build_single_stage(
+    match <[Vec<ProblemNode>; 1]>::try_from(groups) {
+        Ok([nodes]) => vec![build_single_stage(
             space,
-            group,
+            nodes,
             &external_set,
             operands,
             bindings,
+            dynamic_dims,
         )],
-        Err(groups) => {
-            let consumers = collect_later_consumers(&groups);
-            groups
-                .into_iter()
-                .enumerate()
-                .map(|(stage_index, group)| {
-                    build_one_stage(
-                        space.clone(),
-                        group,
-                        stage_index,
-                        &external_set,
-                        &consumers,
-                        &operands,
-                        bindings,
-                    )
-                })
-                .collect()
-        }
+        Err(groups) => build_multi_stage_plans(
+            space,
+            operands,
+            &external_set,
+            groups,
+            bindings,
+            dynamic_dims,
+        ),
     }
+}
+
+fn build_multi_stage_plans(
+    space: Space,
+    operands: Vec<OperandSpec>,
+    external_set: &IdSet,
+    groups: Vec<Vec<ProblemNode>>,
+    bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
+) -> Vec<StagePlan> {
+    let consumers = collect_later_consumers(&groups, &operands);
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(stage_index, nodes)| {
+            build_one_stage(
+                space.clone(),
+                nodes,
+                stage_index,
+                external_set,
+                &consumers,
+                &operands,
+                bindings,
+                dynamic_dims.clone(),
+            )
+        })
+        .collect()
 }
 
 fn build_single_stage(
     space: Space,
-    group: StageGroup,
+    nodes: Vec<ProblemNode>,
     external_outputs: &IdSet,
     mut operands: Vec<OperandSpec>,
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> StagePlan {
-    let produced: IdSet = group
-        .nodes
-        .iter()
-        .flat_map(|node| node.outputs.iter().map(TensorId::index))
-        .collect();
-    let inputs = collect_stage_inputs(&group.nodes, &produced);
-    let outputs = collect_stage_outputs(&group.nodes, external_outputs, None);
-    retain_stage_operands(&group.nodes, &inputs, &outputs, &mut operands);
+    let produced = produced_ids(&nodes);
+    let inputs = collect_stage_inputs(&nodes, &produced, &operands);
+    let outputs = collect_stage_outputs(&nodes, external_outputs, None);
+    retain_stage_operands(&nodes, &inputs, &outputs, &mut operands);
     let stage_bindings = collect_stage_bindings(&operands, bindings);
     StagePlan {
-        problem: StageProblem::new(space, operands, group.nodes, inputs, outputs),
+        problem: StageProblem::new(space, operands, nodes, inputs, outputs, dynamic_dims),
         scratch: Vec::new(),
         bindings: stage_bindings,
         sink_contract: None,
     }
+}
+
+fn expand_projection_aux_once(
+    operands: &[OperandSpec],
+    touched: &mut IdSet,
+    on_aux: &mut impl FnMut(TensorId),
+) -> bool {
+    let mut added = false;
+    for spec in operands {
+        let Some(aux) = spec.projection.auxiliary_tensor() else {
+            continue;
+        };
+        if !touched.contains(spec.id.index()) {
+            continue;
+        }
+        on_aux(aux);
+        added |= touched.insert(aux.index());
+    }
+    added
+}
+
+fn expand_projection_aux(
+    operands: &[OperandSpec],
+    touched: &mut IdSet,
+    mut on_aux: impl FnMut(TensorId),
+) {
+    while expand_projection_aux_once(operands, touched, &mut on_aux) {}
+}
+
+fn mark_one_node_tensors(
+    node: &ProblemNode,
+    touched: &mut IdSet,
+    on_read: &mut impl FnMut(TensorId),
+) {
+    for input in node
+        .inputs
+        .iter()
+        .copied()
+        .chain(node.problem.auxiliary_tensor())
+    {
+        touched.insert(input.index());
+        on_read(input);
+    }
+    touched.extend(node.outputs.iter().map(TensorId::index));
+}
+
+fn mark_node_tensors(
+    nodes: &[ProblemNode],
+    touched: &mut IdSet,
+    mut on_read: impl FnMut(TensorId),
+) {
+    for node in nodes {
+        mark_one_node_tensors(node, touched, &mut on_read);
+    }
+}
+
+fn stage_used_ids(
+    nodes: &[ProblemNode],
+    inputs: &[TensorId],
+    outputs: &[TensorId],
+    operands: &[OperandSpec],
+) -> IdSet {
+    let mut used: IdSet = inputs.iter().chain(outputs).map(TensorId::index).collect();
+    mark_node_tensors(nodes, &mut used, |_| {});
+    expand_projection_aux(operands, &mut used, |_| {});
+    used
 }
 
 fn retain_stage_operands(
@@ -239,43 +384,26 @@ fn retain_stage_operands(
     outputs: &[TensorId],
     operands: &mut Vec<OperandSpec>,
 ) {
-    let mut used = IdSet::new();
-    for &id in inputs.iter().chain(outputs.iter()) {
-        used.insert(id.index());
-    }
-    for node in nodes {
-        for &id in node.inputs.iter().chain(node.outputs.iter()) {
-            used.insert(id.index());
-        }
-        if let Some(aux) = problem_auxiliary_id(&node.problem) {
-            used.insert(aux.index());
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for spec in operands.iter() {
-            if used.contains(spec.id.index())
-                && let Some(aux) = projection_auxiliary_id(&spec.projection)
-                && used.insert(aux.index())
-            {
-                changed = true;
-            }
-        }
-    }
+    let used = stage_used_ids(nodes, inputs, outputs, operands);
     operands.retain(|spec| used.contains(spec.id.index()));
 }
 
-fn collect_later_consumers(groups: &[StageGroup]) -> Vec<IdSet> {
+fn stage_reads(nodes: &[ProblemNode], operands: &[OperandSpec]) -> IdSet {
+    let mut reads = IdSet::new();
+    let mut touched = IdSet::new();
+    mark_node_tensors(nodes, &mut touched, |id| {
+        reads.insert(id.index());
+    });
+    expand_projection_aux(operands, &mut touched, |aux| {
+        reads.insert(aux.index());
+    });
+    reads
+}
+
+fn collect_later_consumers(groups: &[Vec<ProblemNode>], operands: &[OperandSpec]) -> Vec<IdSet> {
     let mut read_by_stage: Vec<IdSet> = groups
         .iter()
-        .map(|group| {
-            group
-                .nodes
-                .iter()
-                .flat_map(|node| node.inputs.iter().map(TensorId::index))
-                .collect()
-        })
+        .map(|nodes| stage_reads(nodes, operands))
         .collect();
     for index in (0..read_by_stage.len().saturating_sub(1)).rev() {
         let (head, tail) = read_by_stage.split_at_mut(index + 1);
@@ -284,39 +412,40 @@ fn collect_later_consumers(groups: &[StageGroup]) -> Vec<IdSet> {
     read_by_stage
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-stage builder taking shared space, nodes, boundary sets, operands, bindings, and dynamic dims"
+)]
 fn build_one_stage(
     space: Space,
-    group: StageGroup,
+    nodes: Vec<ProblemNode>,
     stage_index: usize,
     external_outputs: &IdSet,
     later_reads: &[IdSet],
     operands: &[OperandSpec],
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> StagePlan {
-    let produced: IdSet = group
-        .nodes
-        .iter()
-        .flat_map(|node| node.outputs.iter().map(TensorId::index))
-        .collect();
-    let inputs = collect_stage_inputs(&group.nodes, &produced);
+    let produced = produced_ids(&nodes);
+    let inputs = collect_stage_inputs(&nodes, &produced, operands);
     let reads_after = later_reads.get(stage_index + 1);
-    let outputs = collect_stage_outputs(&group.nodes, external_outputs, reads_after);
-    let scratch = if reads_after.is_some() {
-        collect_inter_stage_scratch(
-            &space,
-            &inputs,
-            &outputs,
-            external_outputs,
-            operands,
-            bindings,
-        )
-    } else {
-        Vec::new()
-    };
-    let stage_operands = collect_stage_operands(&group.nodes, &inputs, &outputs, operands);
+    let outputs = collect_stage_outputs(&nodes, external_outputs, reads_after);
+    let scratch = reads_after
+        .map(|_| {
+            collect_inter_stage_scratch(
+                &space,
+                &inputs,
+                &outputs,
+                external_outputs,
+                operands,
+                bindings,
+            )
+        })
+        .unwrap_or_default();
+    let stage_operands = collect_stage_operands(&nodes, &inputs, &outputs, operands);
     let stage_bindings = collect_stage_bindings(&stage_operands, bindings);
     StagePlan {
-        problem: StageProblem::new(space, stage_operands, group.nodes, inputs, outputs),
+        problem: StageProblem::new(space, stage_operands, nodes, inputs, outputs, dynamic_dims),
         scratch,
         bindings: stage_bindings,
         sink_contract: None,
@@ -329,86 +458,30 @@ fn collect_stage_operands(
     outputs: &[TensorId],
     operands: &[OperandSpec],
 ) -> Vec<OperandSpec> {
+    let used = stage_used_ids(nodes, inputs, outputs, operands);
+    operands
+        .iter()
+        .filter(|spec| used.contains(spec.id.index()))
+        .cloned()
+        .collect()
+}
+
+fn collect_stage_inputs(
+    nodes: &[ProblemNode],
+    produced: &IdSet,
+    operands: &[OperandSpec],
+) -> Vec<TensorId> {
     let mut seen = IdSet::new();
-    let mut queue: Vec<TensorId> = Vec::with_capacity(operands.len().min(32));
-    for &id in inputs.iter().chain(outputs.iter()) {
-        if seen.insert(id.index()) {
-            queue.push(id);
-        }
-    }
-    for node in nodes {
-        for &id in node.inputs.iter().chain(node.outputs.iter()) {
-            if seen.insert(id.index()) {
-                queue.push(id);
-            }
-        }
-        if let Some(aux) = problem_auxiliary_id(&node.problem)
-            && seen.insert(aux.index())
-        {
-            queue.push(aux);
-        }
-    }
-    let mut collected = Vec::with_capacity(queue.len());
-    let mut index = 0usize;
-    while index < queue.len() {
-        let id = queue[index];
-        index += 1;
-        let Some(spec) = find_spec(operands, id, |spec| spec.id) else {
-            continue;
-        };
-        if let Some(aux) = projection_auxiliary_id(&spec.projection)
-            && seen.insert(aux.index())
-        {
-            queue.push(aux);
-        }
-        collected.push(spec.clone());
-    }
-    collected
-}
-
-fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
-    match problem {
-        ElementaryProblem::Reduce {
-            runtime_k_input: Some(id),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: id, ..
-        } => Some(*id),
-        ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
-            window_input: Some(id),
-            ..
-        }) => Some(*id),
-        _ => None,
-    }
-}
-
-fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
-    match *projection {
-        ProjectionKind::Shifted { offset_input } => Some(offset_input),
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            Some(table_input)
-        }
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => Some(page_table_input),
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => None,
-    }
-}
-
-fn collect_stage_inputs(nodes: &[ProblemNode], produced: &IdSet) -> Vec<TensorId> {
-    let mut seen = IdSet::new();
+    let mut touched = IdSet::new();
     let mut inputs = Vec::new();
-    for node in nodes {
-        for &input in &node.inputs {
-            let index = input.index();
-            if !produced.contains(index) && seen.insert(index) {
-                inputs.push(input);
-            }
+    let mut record_external = |id: TensorId| {
+        let index = id.index();
+        if !produced.contains(index) && seen.insert(index) {
+            inputs.push(id);
         }
-    }
+    };
+    mark_node_tensors(nodes, &mut touched, &mut record_external);
+    expand_projection_aux(operands, &mut touched, record_external);
     inputs
 }
 
@@ -418,18 +491,39 @@ fn collect_stage_outputs(
     reads_after: Option<&IdSet>,
 ) -> Vec<TensorId> {
     let mut seen = IdSet::new();
-    let mut outputs = Vec::new();
-    for node in nodes {
-        for &output in &node.outputs {
+    nodes
+        .iter()
+        .flat_map(|node| node.outputs.iter().copied())
+        .filter(|output| {
             let index = output.index();
-            let exported = external_outputs.contains(index)
-                || reads_after.is_some_and(|set| set.contains(index));
-            if exported && seen.insert(index) {
-                outputs.push(output);
-            }
-        }
+            (external_outputs.contains(index) || reads_after.is_some_and(|set| set.contains(index)))
+                && seen.insert(index)
+        })
+        .collect()
+}
+
+fn inter_stage_scratch_for(
+    space: &Space,
+    output: TensorId,
+    external_outputs: &IdSet,
+    operands: &[OperandSpec],
+    bindings: &[OperandBindingSpec],
+    fallback_elem: ElemType,
+) -> Option<ScratchSpec> {
+    if external_outputs.contains(output.index()) {
+        return None;
     }
-    outputs
+    let spec = find_spec(operands, output, |spec| spec.id)?;
+    let element_count = static_element_count(space, &spec.dims)?;
+    let elem =
+        find_spec(bindings, output, |spec| spec.id).map_or(fallback_elem, |spec| spec.storage_elem);
+    Some(ScratchSpec {
+        elem,
+        element_count,
+        alignment_bytes: elem.size().max(1),
+        zero_initialized: false,
+        is_arrival_counter: false,
+    })
 }
 
 fn collect_inter_stage_scratch(
@@ -444,41 +538,26 @@ fn collect_inter_stage_scratch(
         .iter()
         .find_map(|&id| find_spec(bindings, id, |spec| spec.id).map(|spec| spec.storage_elem))
         .unwrap_or(ElemType::Float(FloatKind::F32));
-    let mut scratch = Vec::new();
-    for &output in outputs {
-        if external_outputs.contains(output.index()) {
-            continue;
-        }
-        let Some(spec) = find_spec(operands, output, |spec| spec.id) else {
-            continue;
-        };
-        if let Some(element_count) = static_element_count(space, &spec.dims) {
-            let elem = find_spec(bindings, output, |spec| spec.id)
-                .map_or(fallback_elem, |spec| spec.storage_elem);
-            scratch.push(ScratchSpec {
-                elem,
-                element_count,
-                alignment_bytes: elem.size().max(1),
-                zero_initialized: false,
-                is_arrival_counter: false,
-            });
-        }
-    }
-    scratch
+    outputs
+        .iter()
+        .copied()
+        .filter_map(|output| {
+            inter_stage_scratch_for(
+                space,
+                output,
+                external_outputs,
+                operands,
+                bindings,
+                fallback_elem,
+            )
+        })
+        .collect()
 }
 
-fn static_element_count(
-    space: &cubecl::tile::Space,
-    dims: &[cubecl::tile::Dimension],
-) -> Option<usize> {
-    let mut count = 1usize;
-    for &dim in dims {
-        if space.is_dynamic(dim) {
-            return None;
-        }
-        count = count.saturating_mul(space.extent(dim));
-    }
-    Some(count)
+fn static_element_count(space: &Space, dims: &[Dimension]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |count, &dim| {
+        (!space.is_dynamic(dim)).then(|| count.saturating_mul(space.extent(dim)))
+    })
 }
 
 fn collect_stage_bindings(
@@ -486,15 +565,11 @@ fn collect_stage_bindings(
     bindings: &[OperandBindingSpec],
 ) -> Vec<OperandBindingSpec> {
     let mut seen = IdSet::new();
-    let mut stage_bindings = Vec::with_capacity(bindings.len().min(stage_operands.len()));
-    for operand in stage_operands {
-        if seen.insert(operand.id.index())
-            && let Some(spec) = find_spec(bindings, operand.id, |spec| spec.id)
-        {
-            stage_bindings.push(spec.clone());
-        }
-    }
-    stage_bindings
+    stage_operands
+        .iter()
+        .filter(|operand| seen.insert(operand.id.index()))
+        .filter_map(|operand| find_spec(bindings, operand.id, |spec| spec.id).copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -831,5 +906,114 @@ mod tests {
             .map(|n| n.id.index() as u16)
             .collect();
         assert_eq!(ids, (100..100 + count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fuses_contract_map_chain_into_single_contraction_stage() {
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        comp.output(gated);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(!stages[0].problem.has_reduction());
+        assert!(!stages[0].problem.has_quantize());
+    }
+
+    #[test]
+    fn fuses_contract_map_and_full_space_max_abs_into_single_stage() {
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        let amax = comp.reduce(gated, Algebra::MaxAbs, &[M, N]);
+        comp.output(gated);
+        comp.output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[0].problem.has_reduction());
+        assert_eq!(stages[0].problem.outputs(), &[gated, amax]);
+    }
+
+    #[test]
+    fn fuses_contract_map_and_quantize_to_nvfp4_into_single_stage() {
+        use cubecl::quant::scheme::QuantScheme;
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        let quant = comp.map(
+            MapOp::QuantizeTo {
+                target_scheme: QuantScheme::nvfp4(),
+            },
+            &[gated],
+        );
+        comp.output(quant);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[0].problem.has_quantize());
+    }
+
+    #[test]
+    fn splits_contract_followed_by_non_amax_or_partial_max_abs_reduction() {
+        let mut comp_sum = ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp_sum.input(&[M, K]);
+        let rhs = comp_sum.input(&[K, N]);
+        let prod = comp_sum.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let sum = comp_sum.reduce(prod, Algebra::Monoid(Monoid::Sum), &[M, N]);
+        comp_sum.output(sum);
+        let stages = CompositionFuser::new().fuse(comp_sum, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.has_reduction());
+
+        let mut comp_partial_amax =
+            ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp_partial_amax.input(&[M, K]);
+        let rhs = comp_partial_amax.input(&[K, N]);
+        let prod = comp_partial_amax.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let row_amax = comp_partial_amax.reduce(prod, Algebra::MaxAbs, &[N]);
+        comp_partial_amax.output(row_amax);
+        let stages = CompositionFuser::new().fuse(comp_partial_amax, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.has_reduction());
+    }
+
+    #[test]
+    fn does_not_merge_trailing_ops_after_fused_full_space_max_abs() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, N]);
+        let prod = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let amax = comp.reduce(prod, Algebra::MaxAbs, &[M, N]);
+        let scaled = comp.map(MapOp::Silu, &[amax]);
+        comp.output(scaled);
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.is_pointwise());
     }
 }

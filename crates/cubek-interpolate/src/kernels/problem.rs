@@ -1,19 +1,20 @@
-//! The problem a routine computes.
+//! The forward interpolation problem description ([`InterpolateRoutineProblem`]) and its
+//! composable graph lowering.
 
 use crate::definition::{
-    InterpolateCost, InterpolateForwardProblem, InterpolateProblem, get_transform, mode_properties,
+    InterpolateCost, InterpolateForwardProblem, InterpolateMode, InterpolateProblem, NearestMode,
+    get_transform, mode_properties,
 };
-use crate::kernels::coordinate::Rational;
-use crate::kernels::geometry::TileGeometry;
-use crate::kernels::space::{CHANNEL, InterpolateSpace};
+use crate::kernels::coordinate::rational_of;
+use crate::kernels::space::{BATCH, CHANNEL, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W};
 use cubecl::ir::ElemType;
-use cubecl::tile::Partitioning;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::Monoid;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
-use cubek_microkernel::interpolate::InterpolateOperand;
-use cubek_std::Hardware;
+use cubek_compose::{Composable, CompositionRecorder};
+use cubek_std::operand::{NearestResampleMode, ResampleAxis, ResampleMode, ResampleRational};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::Placement;
 
 /// An NHWC input resampled to the output's height and width, as the host describes it.
 #[derive(Debug, Clone)]
@@ -23,6 +24,8 @@ pub struct InterpolateRoutineProblem {
     pub element: ElemType,
     /// The alignment of the input's and the output's buffers in elements.
     pub elem_alignments: [ElemAlignment; 2],
+    /// Bytes each operand's view starts past its backing buffer's start (`[input, output]`).
+    pub start_bytes: [u64; 2],
 }
 
 impl InterpolateRoutineProblem {
@@ -37,9 +40,9 @@ impl InterpolateRoutineProblem {
     }
 
     /// Where an output row lands among the input rows.
-    pub fn row(&self) -> Rational {
+    pub fn row(&self) -> ResampleRational {
         let forward = &self.forward;
-        Rational::of(get_transform(
+        rational_of(get_transform(
             forward.input_height,
             forward.output_height,
             forward.options,
@@ -47,27 +50,13 @@ impl InterpolateRoutineProblem {
     }
 
     /// Where an output column lands among the input columns.
-    pub fn col(&self) -> Rational {
+    pub fn col(&self) -> ResampleRational {
         let forward = &self.forward;
-        Rational::of(get_transform(
+        rational_of(get_transform(
             forward.input_width,
             forward.output_width,
             forward.options,
         ))
-    }
-
-    /// The space `geometry` cuts on planes of `plane_width` units.
-    pub fn space(&self, geometry: TileGeometry, plane_width: usize) -> InterpolateSpace {
-        let forward = &self.forward;
-        InterpolateSpace {
-            batch: forward.batch,
-            height: forward.output_height,
-            width: forward.output_width,
-            channels: forward.channels,
-            plane_size: plane_width,
-            taps: self.taps(),
-            geometry,
-        }
     }
 
     /// Whether every tap of every output position reads inside the input, so the gather's reads
@@ -89,28 +78,56 @@ impl InterpolateRoutineProblem {
             radius,
         )
     }
+}
 
-    /// The width both operands bind at on `hw`: to the requirements the routine enqueued in
-    /// `vectorization`, the binding adds each buffer's alignment, and a single value where the
-    /// channel dimension overhangs, whose masked access counts in lines and would clip wrongly.
-    pub fn width(
-        &self,
-        hw: &Hardware,
-        partitioning: &Partitioning,
-        mut vectorization: Vectorization<InterpolateOperand>,
-    ) -> usize {
-        for (operand, alignment) in [InterpolateOperand::Input, InterpolateOperand::Output]
-            .into_iter()
-            .zip(self.elem_alignments)
-        {
-            vectorization.require(VectorRequirement::Aligned { operand, alignment });
-            if partitioning.overhangs(CHANNEL) {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
-        }
-        vectorization.width(InterpolateOperand::Input, |_| {
-            hw.vector_ceiling(self.element)
-        })
+impl Composable for InterpolateRoutineProblem {
+    #[inline]
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        let forward = &self.forward;
+        let taps = self.taps();
+        let row = self.row();
+        let col = self.col();
+        recorder.dims(&[
+            (BATCH, forward.batch),
+            (OUTPUT_H, forward.output_height),
+            (OUTPUT_W, forward.output_width),
+            (TAP_H, taps),
+            (TAP_W, taps),
+            (CHANNEL, forward.channels),
+        ]);
+        let input = recorder.input(&[BATCH, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W, CHANNEL]);
+        recorder.set_resampled_projection(
+            input,
+            to_resample_mode(forward.options.mode),
+            &[
+                ResampleAxis {
+                    rational: row,
+                    source_extent_count: forward.input_height,
+                },
+                ResampleAxis {
+                    rational: col,
+                    source_extent_count: forward.input_width,
+                },
+            ],
+        );
+        let out = recorder.reduce(input, Monoid::Sum, &[TAP_H, TAP_W]);
+        recorder.output(out).dynamic(&[BATCH]);
+        recorder.bind_placed(
+            input,
+            self.element,
+            Placement {
+                elem_alignment: self.elem_alignments[0],
+                start_bytes: self.start_bytes[0],
+            },
+        );
+        recorder.bind_placed(
+            out,
+            self.element,
+            Placement {
+                elem_alignment: self.elem_alignments[1],
+                start_bytes: self.start_bytes[1],
+            },
+        );
     }
 }
 
@@ -124,8 +141,22 @@ impl EstimatedProblem for InterpolateRoutineProblem {
     }
 }
 
+fn to_resample_mode(mode: InterpolateMode) -> ResampleMode {
+    match mode {
+        InterpolateMode::Nearest(NearestMode::Exact) => {
+            ResampleMode::Nearest(NearestResampleMode::Exact)
+        }
+        InterpolateMode::Nearest(NearestMode::Floor) => {
+            ResampleMode::Nearest(NearestResampleMode::Floor)
+        }
+        InterpolateMode::Bilinear => ResampleMode::Bilinear,
+        InterpolateMode::Bicubic => ResampleMode::Bicubic,
+        InterpolateMode::Lanczos3 => ResampleMode::Lanczos3,
+    }
+}
+
 fn tap_range_in_bounds(
-    source: Rational,
+    source: ResampleRational,
     outputs: usize,
     input: usize,
     taps: usize,

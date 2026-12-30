@@ -76,7 +76,12 @@ impl Hardware {
 
     /// The device `client` runs on, compiling for its target.
     pub fn from_client(client: &Client) -> Self {
-        Self::new(client.properties_shared(), client.target_properties())
+        let target = client.target_properties_shared();
+        Self {
+            properties: client.properties_shared(),
+            accumulator_as_a: target.mma.accumulator_as_a().is_some(),
+            target,
+        }
     }
 
     /// The exact plane width, for a kernel whose correctness depends on one.

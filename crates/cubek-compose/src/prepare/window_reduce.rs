@@ -11,19 +11,17 @@ use cubek_microkernel::window_reduce::{
 };
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::operand::{ProjectionKind, TensorId};
-use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::microkernel::Microkernel;
+use cubek_std::operand::{TensorId, WindowDirection};
+use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
-use crate::blueprint::CompositionBlueprint;
 use crate::planning::{MicrokernelNode, ReduceMicrokernel, StagePlan};
-use crate::prepare::extract::{StageExtractor, StageSinkCheck};
-use crate::prepare::preparer::PreparedStage;
-use crate::problem::ElementaryProblem;
-use crate::settings::{CubeCompositionSettings, ScopeSettings};
+use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::stage::PreparedStage;
+use crate::settings::CubeCompositionSettings;
 
 const DEFAULT_PLANE_COUNTS: [u32; 3] = [4, 8, 16];
 const DEFAULT_ROWS_PER_PLANE_COUNT: usize = 2;
@@ -70,86 +68,64 @@ impl WindowReduceSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_WINDOW_REDUCE)?;
-        let ElementaryProblem::Reduce {
-            algebra: Algebra::Monoid(monoid),
-            dims,
-            runtime_k_input: None,
-        } = &node.problem
+        let reduce = node.problem.as_reduce().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_WINDOW_REDUCE,
+        })?;
+        let (Algebra::Monoid(monoid), None, [tap_h, tap_w]) =
+            (reduce.algebra, reduce.runtime_k_input, reduce.dims)
         else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
-        let ([tap_h, tap_w], [input_id], [out_id]) = (
-            dims.as_slice(),
-            node.inputs.as_slice(),
-            node.outputs.as_slice(),
-        ) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        };
-        let input = extractor.operand(*input_id, UNSUPPORTED_WINDOW_REDUCE)?;
-        let output = extractor.operand(*out_id, UNSUPPORTED_WINDOW_REDUCE)?;
-        let input_binding = extractor.binding(*input_id).ok_or(Decline::Unserved {
+        let (input_id, out_id) = node.unary_io().ok_or(Decline::Unserved {
             why: UNSUPPORTED_WINDOW_REDUCE,
         })?;
-        let output_binding = extractor.binding(*out_id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_WINDOW_REDUCE,
-        })?;
-        let ProjectionKind::Windowed {
-            stride_counts,
-            dilation_counts,
-            padding_counts,
-        } = &input.projection
-        else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        };
-        let valid_window = stride_counts.len() == WINDOW_AXIS_COUNT
-            && dilation_counts.len() == WINDOW_AXIS_COUNT
-            && padding_counts.len() == WINDOW_AXIS_COUNT;
-        if !valid_window || input_binding.storage_elem != output_binding.storage_elem {
+        let input_op = extractor.extract_operand(input_id, UNSUPPORTED_WINDOW_REDUCE)?;
+        let output_op = extractor.extract_operand(out_id, UNSUPPORTED_WINDOW_REDUCE)?;
+        let input_binding = input_op.binding_or(UNSUPPORTED_WINDOW_REDUCE)?;
+        let window = input_op.windowed_projection(UNSUPPORTED_WINDOW_REDUCE)?;
+        let valid_window = window.stride_counts.len() == WINDOW_AXIS_COUNT
+            && window.dilation_counts.len() == WINDOW_AXIS_COUNT
+            && window.padding_counts.len() == WINDOW_AXIS_COUNT
+            && window.direction == WindowDirection::Forward
+            && !window.is_phased;
+        if !valid_window {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         }
-        let ([batch, output_h, output_w, channel], in_dims) =
-            (output.dims.as_slice(), input.dims.as_slice())
-        else {
+        output_op.elem_matching(input_binding.storage_elem, UNSUPPORTED_WINDOW_REDUCE)?;
+        let [batch, output_h, output_w, channel] = *output_op.spec.dims.as_slice() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
-        if in_dims != [*batch, *output_h, *output_w, *tap_h, *tap_w, *channel] {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        }
+        input_op.require_dims(
+            &[batch, output_h, output_w, *tap_h, *tap_w, channel],
+            UNSUPPORTED_WINDOW_REDUCE,
+        )?;
         Ok(Self {
-            monoid: *monoid,
-            batch: *batch,
-            output_h: *output_h,
-            output_w: *output_w,
-            channel: *channel,
+            monoid,
+            batch,
+            output_h,
+            output_w,
+            channel,
             element: input_binding.storage_elem,
-            input_id: *input_id,
-            out_id: *out_id,
+            input_id,
+            out_id,
         })
     }
 
     /// Default cube-scope settings for 2-D windowed reductions.
-    pub fn default_settings() -> Vec<ScopeSettings> {
+    pub fn default_settings() -> Vec<CubeCompositionSettings> {
         DEFAULT_PLANE_COUNTS
             .into_iter()
-            .map(|planes_per_cube_count| {
-                ScopeSettings::Cube(CubeCompositionSettings {
-                    planes_per_cube_count,
-                    rows_per_plane_count: Some(DEFAULT_ROWS_PER_PLANE_COUNT),
-                    cols_per_unit_count: Some(DEFAULT_COLS_PER_UNIT_COUNT),
-                    ..CubeCompositionSettings::DEFAULT
-                })
+            .map(|planes_per_cube_count| CubeCompositionSettings {
+                planes_per_cube_count,
+                rows_per_plane_count: Some(DEFAULT_ROWS_PER_PLANE_COUNT),
+                cols_per_unit_count: Some(DEFAULT_COLS_PER_UNIT_COUNT),
+                ..CubeCompositionSettings::DEFAULT
             })
             .collect()
     }
@@ -225,41 +201,34 @@ impl WindowReducePreparer {
             &cube_space,
             &partitioning,
         );
-        let cube = CubeResources {
-            plane_width: plane_width as u32,
-            shared_memory: 0,
-        };
-        let grid = Grid::new(hw, &partitioning, cube)?;
-        let element_count = space
+        let output_element_count = space
             .extent(specs.batch)
             .saturating_mul(space.extent(specs.output_h))
             .saturating_mul(space.extent(specs.output_w))
             .saturating_mul(channels);
-        let output_shape = StageSinkCheck::row_major(
-            Scope::Cube,
-            width,
-            element_count,
-            specs.element.size().max(1),
-            false,
-        )
-        .validate(hw, &grid, contract)?;
-        let estimate = include_estimate.then(|| {
-            let mut est = KernelEstimate::from(&grid);
-            microkernel.estimate(&item, &cube_space, grid.planes(), &mut est);
-            est
-        });
-        let blueprint = CompositionBlueprint::single(
-            Scope::Cube,
-            partitioning,
+        extractor.finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            StageLaunch {
+                scope: Scope::Cube,
+                partitioning,
+                resources: CubeResources {
+                    plane_width: plane_width as u32,
+                    shared_memory: 0,
+                },
+                lane_count: width,
+                output_element_count,
+                out_elem_size_bytes: specs.element.size().max(1),
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[specs.batch, specs.output_h, specs.output_w],
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel)),
-        );
-        Ok(PreparedStage {
-            blueprint,
-            grid,
-            output_shape,
-            workspace_bytes: extractor.workspace_bytes(),
-            estimate,
-        })
+            |grid, estimate| {
+                microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
+            },
+        )
     }
 }
 
@@ -274,39 +243,19 @@ fn settled_width(
     let mut vectorization = Vectorization::new();
     microkernel.vectorize(cube_space, &mut vectorization);
     let elem_bytes = specs.element.size().max(1);
+    let overhangs_channel = partitioning.overhangs(specs.channel);
     for (operand, id) in [
         (WindowReduceOperand::Input, specs.input_id),
         (WindowReduceOperand::Output, specs.out_id),
     ] {
-        require_optional_binding(&mut vectorization, operand, &extractor, id, elem_bytes);
-        require_overhang_elementwise(&mut vectorization, operand, partitioning, specs.channel);
+        extractor.apply_optional_binding_alignment(&mut vectorization, operand, id, elem_bytes);
+        if overhangs_channel {
+            vectorization.require(VectorRequirement::Elementwise { operand });
+        }
     }
     vectorization.width(WindowReduceOperand::Input, |_| {
         hw.vector_ceiling(specs.element)
     })
-}
-
-fn require_optional_binding(
-    vectorization: &mut Vectorization<WindowReduceOperand>,
-    operand: WindowReduceOperand,
-    extractor: &StageExtractor<'_>,
-    id: TensorId,
-    elem_bytes: usize,
-) {
-    if let Some(binding) = extractor.binding(id) {
-        StageExtractor::apply_single_binding_alignment(vectorization, operand, binding, elem_bytes);
-    }
-}
-
-fn require_overhang_elementwise(
-    vectorization: &mut Vectorization<WindowReduceOperand>,
-    operand: WindowReduceOperand,
-    partitioning: &Partitioning,
-    channel: Dimension,
-) {
-    if partitioning.overhangs(channel) {
-        vectorization.require(VectorRequirement::Elementwise { operand });
-    }
 }
 
 fn unit_split(channels: usize, units: usize) -> (usize, usize, usize) {
@@ -335,8 +284,8 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
-    use crate::prepare::cube::CubeLaunchPreparer;
-    use crate::prepare::preparer::LaunchPreparer;
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
     use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
@@ -351,11 +300,11 @@ mod tests {
     fn gathered_window_min_and_sum_prepare_to_cube_window_reduce() {
         let h100 = devices::h100();
         let f32_elem = ElemType::Float(FloatKind::F32);
-        for monoid in [Monoid::Min, Monoid::Sum] {
+        let build = |monoid: Monoid, batch: usize, oh: usize, ow: usize| {
             let mut pc = ProblemComposition::new(Space::new(&[
-                (BATCH, 2),
-                (OH, 8),
-                (OW, 8),
+                (BATCH, batch),
+                (OH, oh),
+                (OW, ow),
                 (KH, 3),
                 (KW, 3),
                 (CH, 32),
@@ -363,31 +312,38 @@ mod tests {
             let input = pc.input(&[BATCH, OH, OW, KH, KW, CH]);
             pc.set_projection(
                 input,
-                ProjectionKind::Windowed {
-                    stride_counts: vec![2, 2],
-                    dilation_counts: vec![1, 1],
-                    padding_counts: vec![1, 1],
-                },
+                ProjectionKind::windowed(vec![2, 2], vec![1, 1], vec![1, 1]),
             );
             let out = pc.reduce(input, monoid, &[KH, KW]);
             pc.output(out);
-
             let bindings = [
                 OperandBindingSpec::plain(input, f32_elem),
                 OperandBindingSpec::plain(out, f32_elem),
             ];
-            let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("window reduce compiles");
-            assert_eq!(plan.stages().len(), 1);
-            let stage = &plan.stages()[0];
+            ExecutionPlan::plan(&h100, pc, &bindings)
+                .expect("window reduce compiles")
+                .stages()[0]
+                .clone()
+        };
 
-            let prep = CubeLaunchPreparer::new();
-            assert!(!prep.prepare_settings(&h100, stage).is_empty());
-            let prepared = prep
+        let preparer = StagePreparer::new();
+        let cube_default = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        for monoid in [Monoid::Min, Monoid::Sum] {
+            let stage = build(monoid, 2, 8, 8);
+            assert!(
+                preparer
+                    .all_settings(&h100, &stage)
+                    .iter()
+                    .any(|s| matches!(s, ScopeSettings::Cube(_)))
+            );
+            let prepared = preparer
                 .prepare(
                     &h100,
-                    stage,
-                    &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                    &stage,
+                    &cube_default,
+                    WorkspacePolicy::Absent,
                     None,
+                    true,
                 )
                 .expect("window reduce prepares");
             let Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel))) =
@@ -396,6 +352,32 @@ mod tests {
                 panic!("expected ReduceMicrokernel::CubeWindow");
             };
             assert_eq!(microkernel.monoid(), monoid);
+            assert!(prepared.estimate.is_some());
         }
+
+        let small = build(Monoid::Max, 1, 8, 8);
+        let large = build(Monoid::Max, 4, 16, 24);
+        let p_small = preparer
+            .prepare(
+                &h100,
+                &small,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("small window reduce prepares");
+        let p_large = preparer
+            .prepare(
+                &h100,
+                &large,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("large window reduce prepares");
+        assert_eq!(p_small.blueprint, p_large.blueprint);
+        assert_ne!(p_small.grid.cubes(), p_large.grid.cubes());
     }
 }

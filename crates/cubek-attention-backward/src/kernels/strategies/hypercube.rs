@@ -1,35 +1,34 @@
-//! [`HypercubeAttentionBackward`]: the delta routine, the hypercube walk, and the casts out of the
-//! sums it added into.
+//! [`HypercubeAttentionBackward`]: the delta stage, the hypercube joint walk, and the casts out
+//! of the sums it added into.
 
+use crate::kernels::binder::AttentionBackwardBinder;
+use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
 use crate::kernels::{
-    AttentionBackwardLaunch, AttentionBackwardProblem, AttentionBackwardTensors,
-    CastKeyGradientRoutine, CastQueryGradientBlueprint, CastQueryGradientRoutine,
-    HypercubeGradientSumRoutine, HypercubeKeyGradientQuerySumRoutine, HypercubeKeyWalkBlueprint,
-    HypercubeKeyWalkSettings, KeyGradientSums, KeyHeads, KeyHeadsBlueprint, PlaneDeltaBlueprint,
-    PlaneDeltaRoutine, PlaneDeltaRoutineSettings, QueryGradientSum, fragments_ahead,
+    AttentionBackwardCopyCastProblem, AttentionBackwardDeltaProblem,
+    AttentionBackwardJointGradProblem, AttentionBackwardLaunch, AttentionBackwardProblem,
+    AttentionBackwardTensors, KeyHeads, KeyHeadsBlueprint, QueryGradientSum,
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention::plane::ScoreHolder;
-use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernelSettings;
-use cubek_microkernel::attention_backward::key_gradient::hypercube::{
-    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
+use cubek_compose::PreparedLaunch;
+use cubek_compose::settings::{
+    HypercubeColGradMicrokernelSettings, HypercubeDualContractGradSettings,
+    PlaneRowDotMicrokernelSettings, ScoreHolder,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::KernelEstimate;
 
-/// The backward pass that walks the tiles once, owned by the keys: [`PlaneDeltaRoutine`], then
-/// [`HypercubeKeyGradientQuerySumRoutine`] with the heads of a group together, or
-/// [`HypercubeGradientSumRoutine`] and [`CastKeyGradientRoutine`] with them apart, then
-/// [`CastQueryGradientRoutine`] under the delta routine's planes. A device without `f32` atomic
-/// adds declines it.
+/// The backward pass that walks the tiles once, owned by the keys: standalone plane row-dot
+/// (`delta`), then hypercube joint gradient (`dK`, `dV`, atomic `dQ`) with group heads together or
+/// apart (followed by a paired key/value copy-cast when apart), then a plane copy-cast draining
+/// the query gradient sum. A device without `f32` atomic adds declines it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HypercubeAttentionBackward;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeAttentionBackwardSettings {
-    pub delta: PlaneDeltaMicrokernelSettings,
-    pub key_gradient: HypercubeKeyGradientMicrokernelSettings,
+    pub delta: PlaneRowDotMicrokernelSettings,
+    pub key_gradient: HypercubeColGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
     /// How the key walk's cubes take the heads of a group.
@@ -38,8 +37,8 @@ pub struct HypercubeAttentionBackwardSettings {
 
 impl HypercubeAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
-        delta: PlaneDeltaMicrokernelSettings::DEFAULT,
-        key_gradient: HypercubeKeyGradientMicrokernelSettings::DEFAULT,
+        delta: PlaneRowDotMicrokernelSettings::DEFAULT,
+        key_gradient: HypercubeColGradMicrokernelSettings::DEFAULT,
         pipelining: Pipelining::SINGLE,
         key_heads: KeyHeads::Together,
     };
@@ -55,59 +54,58 @@ impl core::fmt::Display for HypercubeAttentionBackwardSettings {
     }
 }
 
-/// What [`HypercubeAttentionBackward`] launches, in order: three routines with the key walk's
-/// heads together, four with them apart.
+/// What [`HypercubeAttentionBackward`] launches, in order: three stages with the key walk's heads
+/// together, four with them apart.
 #[derive(Debug, Clone)]
 pub struct HypercubeAttentionBackwardBlueprint {
-    pub delta: PlaneDeltaBlueprint,
-    pub keys: KeyHeadsBlueprint<HypercubeKeyWalkBlueprint>,
-    pub cast_queries: CastQueryGradientBlueprint,
+    pub delta: PreparedLaunch,
+    pub keys: KeyHeadsBlueprint<PreparedLaunch>,
+    pub cast_queries: PreparedLaunch,
 }
 
 impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     type Settings = HypercubeAttentionBackwardSettings;
     type Blueprint = HypercubeAttentionBackwardBlueprint;
 
-    /// The key walk's microkernel's settings at the default ring, then two stages in flight, then each key walk holding its score on them, then some of those with the key walk's
-    /// heads apart.
+    /// The key walk's microkernel's settings at the default ring, then two stages in flight, then
+    /// each key walk holding its score on them, then some of those with the key walk's heads
+    /// apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = HypercubeAttentionBackwardSettings::DEFAULT;
-        let keys = HypercubeKeyGradientMicrokernel::settings(hw)
-            .into_iter()
-            .skip(1)
-            .map(|key_gradient| Self::Settings {
+        let keys = AttentionBackwardScheduleMapper::non_lead(
+            HypercubeDualContractGradSettings::listed_microkernels(hw),
+            |key_gradient| Self::Settings {
                 key_gradient,
                 ..lead
-            });
+            },
+        );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
-            Self::Settings { pipelining, ..lead }
-        });
+        let ahead = AttentionBackwardScheduleMapper::fragments_ahead(
+            [lead.pipelining, Pipelining::DOUBLE],
+            |pipelining| Self::Settings { pipelining, ..lead },
+        );
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in flight.
-        let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)
+        let score_holding: Vec<_> = HypercubeDualContractGradSettings::listed_microkernels(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
-            .flat_map(|key_gradient| {
-                [Pipelining::DOUBLE].map(|pipelining| Self::Settings {
-                    key_gradient,
-                    pipelining,
-                    ..lead
-                })
+            .map(|key_gradient| Self::Settings {
+                key_gradient,
+                pipelining: Pipelining::DOUBLE,
+                ..lead
             })
-            .collect::<Vec<_>>();
+            .collect();
         // The key walk's heads apart, on the score-holding settings with two stages in flight: a
         // launch of few cubes, each holding a whole group, leaves most of the device idle while
         // the last ones run.
-        let apart = score_holding
+        let apart: Vec<_> = score_holding
             .iter()
-            .filter(|settings| settings.pipelining == Pipelining::DOUBLE)
             .map(|settings| Self::Settings {
                 key_heads: KeyHeads::Apart,
                 ..*settings
             })
-            .collect::<Vec<_>>();
+            .collect();
         core::iter::once(lead)
             .chain(keys)
             .chain(rings)
@@ -120,37 +118,43 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     /// # Errors
     ///
     /// [`ATTENTION_BACKWARD_NO_ATOMIC_ADD`](crate::kernels::ATTENTION_BACKWARD_NO_ATOMIC_ADD) on a
-    /// device without `f32` atomic adds, and what any routine declines.
+    /// device without `f32` atomic adds, and what any stage declines.
     fn prepare(
         &self,
         hw: &Hardware,
         problem: &AttentionBackwardProblem,
         settings: &Self::Settings,
     ) -> Result<Self::Blueprint, Decline> {
-        let keys = HypercubeKeyWalkSettings {
-            microkernel: settings.key_gradient,
-            pipelining: settings.pipelining,
-        };
         // The key walk first: it is what declines a device without atomic adds.
-        let keys = match settings.key_heads {
-            KeyHeads::Together => KeyHeadsBlueprint::Together(
-                HypercubeKeyGradientQuerySumRoutine.prepare(hw, problem, &keys)?,
+        let keys_launch = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &AttentionBackwardJointGradProblem::from_problem(problem),
+            &AttentionBackwardScheduleMapper::map_hypercube_joint(
+                settings.key_gradient,
+                settings.pipelining,
+                settings.key_heads,
             ),
-            KeyHeads::Apart => {
-                KeyHeadsBlueprint::apart(HypercubeGradientSumRoutine.prepare(hw, problem, &keys)?)
-            }
-        };
-        let delta = PlaneDeltaRoutine.prepare(
+        )?;
+        let keys = AttentionBackwardBinder::prepare_key_heads(
             hw,
             problem,
-            &PlaneDeltaRoutineSettings {
-                microkernel: settings.delta,
-            },
+            settings.key_heads,
+            keys_launch,
+        )?;
+        let delta = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &AttentionBackwardDeltaProblem::from_problem(problem),
+            &AttentionBackwardScheduleMapper::map_delta(settings.delta),
+        )?;
+        let cast_queries = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &AttentionBackwardCopyCastProblem::query_gradient(problem),
+            &AttentionBackwardScheduleMapper::map_copy_cast(),
         )?;
         Ok(HypercubeAttentionBackwardBlueprint {
-            cast_queries: CastQueryGradientRoutine.prepare(hw, &delta),
             delta,
             keys,
+            cast_queries,
         })
     }
 
@@ -160,39 +164,30 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
         blueprint: Self::Blueprint,
     ) -> Result<(), Decline> {
         let query_sum = QueryGradientSum::zeros(tensors);
-        PlaneDeltaRoutine.dispatch(tensors, &blueprint.delta)?;
-        match &blueprint.keys {
-            KeyHeadsBlueprint::Together(walk) => {
-                HypercubeKeyGradientQuerySumRoutine.dispatch(tensors, walk, &query_sum)?
-            }
-            KeyHeadsBlueprint::Apart { sums: walk, cast } => {
-                let sums = KeyGradientSums::zeros(tensors);
-                HypercubeGradientSumRoutine.dispatch(tensors, walk, &sums, &query_sum)?;
-                CastKeyGradientRoutine.dispatch(tensors, cast, &sums)?;
-            }
-        }
-        CastQueryGradientRoutine.dispatch(tensors, &blueprint.cast_queries, &query_sum)?;
-        Ok(())
+        AttentionBackwardBinder::bind_and_launch_delta(tensors, &blueprint.delta)?;
+        AttentionBackwardBinder::dispatch_key_heads(&blueprint.keys, tensors, |walk, sums| {
+            AttentionBackwardBinder::bind_and_launch_joint_grad(tensors, walk, sums, &query_sum)
+        })?;
+        AttentionBackwardBinder::bind_and_launch_cast_query(
+            tensors,
+            &blueprint.cast_queries,
+            &query_sum,
+        )
     }
 
     fn estimates(
-        problem: &AttentionBackwardProblem,
+        _problem: &AttentionBackwardProblem,
         blueprint: &Self::Blueprint,
     ) -> Vec<KernelEstimate> {
-        let delta = PlaneDeltaRoutine.estimate(problem, &blueprint.delta);
-        let cast_queries = CastQueryGradientRoutine.estimate(problem, &blueprint.cast_queries);
-        match &blueprint.keys {
-            KeyHeadsBlueprint::Together(walk) => vec![
-                delta,
-                HypercubeKeyGradientQuerySumRoutine.estimate(problem, walk),
-                cast_queries,
-            ],
-            KeyHeadsBlueprint::Apart { sums: walk, cast } => vec![
-                delta,
-                HypercubeGradientSumRoutine.estimate(problem, walk),
-                CastKeyGradientRoutine.estimate(problem, cast),
-                cast_queries,
-            ],
-        }
+        core::iter::once(AttentionBackwardBinder::estimate_stage(&blueprint.delta))
+            .chain(
+                AttentionBackwardBinder::key_heads_estimates(&blueprint.keys)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain([AttentionBackwardBinder::estimate_stage(
+                &blueprint.cast_queries,
+            )])
+            .collect()
     }
 }

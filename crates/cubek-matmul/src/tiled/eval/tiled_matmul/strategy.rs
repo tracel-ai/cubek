@@ -6,6 +6,11 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
     vec![
         CatalogEntry::new("heuristic", "Heuristic", MatmulStrategy::Heuristic),
         CatalogEntry::new(
+            "unit_registers",
+            "UnitRegisters",
+            MatmulKernel::UnitRegisters.into(),
+        ),
+        CatalogEntry::new(
             "plane_shuffle",
             "PlaneShuffle",
             MatmulKernel::PlaneShuffle.into(),
@@ -30,6 +35,16 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
             "cube_staged_wgmma",
             "CubeStagedWgmma",
             MatmulKernel::CubeStagedWgmma.into(),
+        ),
+        CatalogEntry::new(
+            "cube_staged_registers",
+            "CubeStagedRegisters",
+            MatmulKernel::CubeStagedRegisters.into(),
+        ),
+        CatalogEntry::new(
+            "cube_staged_integer",
+            "CubeStagedInteger",
+            MatmulKernel::CubeStagedInteger.into(),
         ),
         CatalogEntry::new(
             "hypercube_last_arrival",

@@ -3,7 +3,7 @@
 
 use core::num::NonZeroUsize;
 use cubek_attention::AttentionKernel;
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
@@ -88,7 +88,7 @@ fn every_setting_matches_the_host_with_every_key_attended() {
     let cases = [(32, 64), (21, 73)].map(|(seq_q, seq_kv)| AttentionCase {
         seq_q,
         seq_kv,
-        visibility: AttentionVisibility::Attended,
+        visibility: AttentionVisibility::All,
         ..PROMPT
     });
     forward.check(forward.at_every_setting(&cases));
@@ -102,9 +102,9 @@ fn a_window_matches_the_host() {
     let case = AttentionCase {
         seq_q: 37,
         seq_kv: 97,
-        visibility: AttentionVisibility::Windowed {
-            queries: QueryPlacement::Last,
-            window: NonZeroUsize::new(29).unwrap(),
+        visibility: AttentionVisibility::Window {
+            anchor: QueryPlacement::Last,
+            window_count: NonZeroUsize::new(29).unwrap(),
         },
         ..PROMPT
     };

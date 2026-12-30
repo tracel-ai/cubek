@@ -207,6 +207,8 @@ impl UnitWork {
 pub enum ArithmeticInstruction {
     /// Vector fused multiply-adds, one unit at a time.
     Vector,
+    /// Packed dot products of 8-bit integers, one unit at a time.
+    PackedDot,
     /// A matrix instruction a plane issues together.
     Matrix,
 }

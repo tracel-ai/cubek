@@ -7,6 +7,10 @@ use super::{
 
 /// Settings selecting one of the four composition execution scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ScopeSettings is Copy for zero-allocation cache lookups and is passed by reference"
+)]
 pub enum ScopeSettings {
     /// Unit-scope settings.
     Unit(UnitCompositionSettings),
@@ -30,22 +34,21 @@ mod tests {
     fn scope_settings_wrap_each_scope_struct() {
         let cube = CubeCompositionSettings {
             planes_per_cube_count: 4,
-            reduction_unroll_count: 2,
             ..CubeCompositionSettings::DEFAULT
         };
         let variants = [
             ScopeSettings::Unit(UnitCompositionSettings {
                 units_per_cube_count: 128,
-                reduction_unroll_count: 1,
+                ..UnitCompositionSettings::DEFAULT
             }),
             ScopeSettings::Plane(PlaneCompositionSettings {
                 planes_per_cube_count: 4,
-                reduction_unroll_count: 2,
+                ..PlaneCompositionSettings::DEFAULT
             }),
             ScopeSettings::Cube(cube),
             ScopeSettings::Hypercube(HypercubeCompositionSettings {
-                split_count: 4,
-                cube,
+                planes_per_cube_count: 4,
+                unit_line_count: 8,
                 ..HypercubeCompositionSettings::DEFAULT
             }),
         ];

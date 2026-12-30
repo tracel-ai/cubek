@@ -110,7 +110,7 @@ fn a_table_of_no_entry_reads_as_itself() {
     .paged(no_sequence());
 
     let read = BlockPageReader::new(&client)
-        .read(kv, AttentionVisibility::Attended)
+        .read(kv, AttentionVisibility::All)
         .expect("a table of no entry should read");
 
     let pages = read
@@ -200,7 +200,7 @@ fn listed_blocks_read_as_their_keys_gathered() {
             }),
         })
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     for kernel in AttentionKernel::ALL {
         let strategy = AttentionStrategy::Specific(kernel);
         let run = |kv: KvSource| written(&client, strategy, queries(), kv, scoring);
