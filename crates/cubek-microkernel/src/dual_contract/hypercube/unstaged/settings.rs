@@ -43,7 +43,7 @@ impl HypercubeUnstagedDualContractMicrokernelSettings {
                 keys_in_flight: count(keys_in_flight),
             };
         let mut layouts = Vec::new();
-        for (rows, planes_along_keys) in [(2, 1), (4, 1), (8, 1), (2, 4), (4, 4), (4, 8)] {
+        for (rows, planes_along_keys) in [(2, 1), (4, 1), (8, 1), (2, 4), (4, 2), (4, 4), (4, 8)] {
             for units_per_key in [8, 16] {
                 for keys_in_flight in [2, 4] {
                     layouts.push((

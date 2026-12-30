@@ -28,7 +28,7 @@ pub fn plane_shuffle_dual_contract_microkernel<
     #[comptime] microkernel: PlaneShuffleDualContractMicrokernel,
 ) {
     let walk = rows.walk().range(steps.first_step, steps.step_count);
-    let mut plane = PlaneShuffleDualContract::<EA, N>::open::<E>(
+    let mut plane = PlaneShuffleDualContract::<EA, N>::open::<E, K::Element>(
         &walk,
         query,
         scale,

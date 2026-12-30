@@ -25,7 +25,7 @@ matmul = []
 # Online-softmax partial-state merge across planes and cubes.
 online-softmax-merge = ["arrival"]
 # Bridged dual-contraction microkernels (streaming online-softmax dual contraction).
-dual-contract = ["matmul", "codebook", "online-softmax-merge"]
+dual-contract = ["matmul", "codebook", "online-softmax-merge", "dep:half"]
 # Recomputed-probability adjoint dual-contraction microkernels.
 dual-contract-grad = ["dual-contract"]
 reduce = ["arrival"]

@@ -1,10 +1,76 @@
 use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel;
 use crate::dual_contract::{D, G, Q, S, StepRange, StepSpan, VisibleSteps};
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
+use half::f16 as F16;
+
+/// Scale factor compensating for [`decode_unscaled_elem`]'s `2^-8` exponent bias shift when
+/// unpacking `e4m3` through `f16` bits into `f32`.
+const E4M3_F16_UNSCALE: f64 = 256.0;
+
+#[cube]
+fn uses_e4m3_f16_repack<EA: Float, E: Float, N: Size>() -> comptime_type!(bool) {
+    let e = elem_type_of::<E>();
+    let ea = elem_type_of::<EA>();
+    let n = N::value();
+    comptime!(
+        e == ElemType::Float(FloatKind::E4M3)
+            && ea == ElemType::Float(FloatKind::F32)
+            && n >= 4
+            && n.is_multiple_of(4)
+    )
+}
+
+/// Decodes a vector of `E` into `EA`. When `E` is `e4m3`, `EA` is `f32`, and `N` is a multiple of
+/// 4, performs a branchless 32-bit SWAR repack of each 4-byte word into two `f16x2` words scaled
+/// by `2^-8` (exact for normals, subnormals, signed zeros, and quiet NaNs — `0x7F80`/`0xFF80` are
+/// qNaN in `f16` since bits `9..7` are non-zero), then widens to normal `f32`. The caller folds
+/// [`E4M3_F16_UNSCALE`] once into its scale factor outside the loop.
+#[cube]
+fn decode_unscaled_elem<EA: Float, E: Float, N: Size>(values: Vector<E, N>) -> Vector<EA, N> {
+    let repack = uses_e4m3_f16_repack::<EA, E, N>();
+    if repack {
+        let n = N::value();
+        let nw = comptime!(n / 4);
+        let nh = comptime!(n / 2);
+        let size!(NW) = nw;
+        let size!(NH) = nh;
+        let words = Vector::<u32, NW>::reinterpret(values);
+        let mut half_words = Vector::<u32, NH>::empty();
+        #[unroll]
+        for w in 0..nw {
+            let u = words.extract(w);
+            // Even bytes (b2, b0) -> [f16(b2), f16(b0)].
+            let even_abs = u & 0x007F_007Fu32;
+            let even_nan = (even_abs + 0x0001_0001u32) & 0x0080_0080u32;
+            let even_f16 = ((u & 0x0080_0080u32) << 8u32) | ((even_abs | even_nan) << 7u32);
+            // Odd bytes (b3, b1) -> [f16(b3), f16(b1)].
+            let odd_abs = u & 0x7F00_7F00u32;
+            let odd_nan = (odd_abs + 0x0100_0100u32) & 0x8000_8000u32;
+            let odd_f16 = (u & 0x8000_8000u32) | ((odd_abs | odd_nan) >> 1u32);
+            half_words.insert(2 * w, even_f16);
+            half_words.insert(2 * w + 1, odd_f16);
+        }
+        let halves = Vector::<F16, N>::reinterpret(half_words);
+        let mut out = Vector::<EA, N>::empty();
+        #[unroll]
+        for w in 0..nw {
+            let base = 4 * w;
+            // Re-interleave (b0, b2, b1, b3) back to (b0, b1, b2, b3).
+            out.insert(base, EA::cast_from(halves.extract(base)));
+            out.insert(base + 1, EA::cast_from(halves.extract(base + 2)));
+            out.insert(base + 2, EA::cast_from(halves.extract(base + 1)));
+            out.insert(base + 3, EA::cast_from(halves.extract(base + 3)));
+        }
+        out
+    } else {
+        Vector::<EA, N>::cast_from(values)
+    }
+}
 
 /// One plane's rows in its units' registers while it walks the keys: each unit's lines of every
 /// row's query and unnormalized output, and its team's running max and sum of every row.
@@ -14,9 +80,13 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[derive(CubeType)]
 pub struct PlaneShuffleDualContract<EA: Float, N: Size> {
     query: Array<Vector<EA, N>>,
+    query_f16: Array<Vector<F16, N>>,
+    query_scale: EA,
     sum: Array<Vector<EA, N>>,
     max: Array<EA>,
     total: Array<EA>,
+    #[cube(comptime)]
+    use_f16_qk: bool,
     #[cube(comptime)]
     microkernel: PlaneShuffleDualContractMicrokernel,
     /// Elements of a line, the operands' one width.
@@ -28,6 +98,40 @@ pub struct PlaneShuffleDualContract<EA: Float, N: Size> {
     /// Lines of a row of the output.
     #[cube(comptime)]
     value_lines: usize,
+}
+
+#[cube]
+fn uses_f16_qk<EA: Float, E: Float, KE: Float, N: Size>() -> comptime_type!(bool) {
+    let e = elem_type_of::<E>();
+    let key_repack = uses_e4m3_f16_repack::<EA, KE, N>();
+    comptime!(e == ElemType::Float(FloatKind::F16) && key_repack)
+}
+
+/// Branchless 32-bit SWAR repack of `e4m3` bytes into `f16` scaled by `2^-8` in interleaved
+/// `(b0, b2, b1, b3)` order within each 4-byte group, avoiding any re-interleave when paired with
+/// a query loaded in the same order.
+#[cube]
+fn decode_e4m3_to_f16_interleaved<E: Float, N: Size>(values: Vector<E, N>) -> Vector<F16, N> {
+    let n = N::value();
+    let nw = comptime!(n / 4);
+    let nh = comptime!(n / 2);
+    let size!(NW) = nw;
+    let size!(NH) = nh;
+    let words = Vector::<u32, NW>::reinterpret(values);
+    let mut half_words = Vector::<u32, NH>::empty();
+    #[unroll]
+    for w in 0..nw {
+        let u = words.extract(w);
+        let even_abs = u & 0x007F_007Fu32;
+        let even_nan = (even_abs + 0x0001_0001u32) & 0x0080_0080u32;
+        let even_f16 = ((u & 0x0080_0080u32) << 8u32) | ((even_abs | even_nan) << 7u32);
+        let odd_abs = u & 0x7F00_7F00u32;
+        let odd_nan = (odd_abs + 0x0100_0100u32) & 0x8000_8000u32;
+        let odd_f16 = (u & 0x8000_8000u32) | ((odd_abs | odd_nan) >> 1u32);
+        half_words.insert(2 * w, even_f16);
+        half_words.insert(2 * w + 1, odd_f16);
+    }
+    Vector::<F16, N>::reinterpret(half_words)
 }
 
 #[cube]
@@ -48,7 +152,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     ///
     /// - Starts every row with empty softmax state and zero output, with each plane's `query` rows
     ///   loaded and pre-scaled in registers (lanes past the head dimension zeroed).
-    pub fn open<E: Float>(
+    pub fn open<E: Float, KE: Float>(
         walk: &Walk,
         query: &Tile,
         scale: EA,
@@ -56,7 +160,14 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         #[comptime] val_dim: usize,
         #[comptime] microkernel: PlaneShuffleDualContractMicrokernel,
     ) -> Self {
-        let score_scale = scale * EA::cast_from(key_scale) * EA::new(core::f64::consts::LOG2_E);
+        let key_repack = uses_e4m3_f16_repack::<EA, KE, N>();
+        let key_unscale = if key_repack {
+            EA::new(E4M3_F16_UNSCALE)
+        } else {
+            EA::from_int(1)
+        };
+        let score_scale =
+            scale * EA::cast_from(key_scale) * key_unscale * EA::new(core::f64::consts::LOG2_E);
         let width = query.vector_size();
         let head_lines = comptime!(query.space().extent(D) / width);
         let value_lines = comptime!(val_dim / width);
@@ -79,11 +190,17 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             total[r] = EA::from_int(0);
         }
 
+        let use_f16_qk = uses_f16_qk::<EA, E, KE, N>();
+        let query_ea_len = comptime!(if use_f16_qk { 0 } else { rows * per_head });
+        let query_f16_len = comptime!(if use_f16_qk { rows * per_head } else { 0 });
         let mut shuffle = PlaneShuffleDualContract::<EA, N> {
-            query: Array::<Vector<EA, N>>::new(rows * per_head),
+            query: Array::<Vector<EA, N>>::new(query_ea_len),
+            query_f16: Array::<Vector<F16, N>>::new(query_f16_len),
+            query_scale: score_scale,
             sum,
             max,
             total,
+            use_f16_qk,
             microkernel,
             width,
             head_lines,
@@ -151,7 +268,13 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
         let key_reads = keys.read_step(plane, &walk, head_lines, checked);
         let value_reads = values.read_step(plane, &walk, value_lines, checked);
-        let value_scale = EA::cast_from(values.per_tensor_scale());
+        let value_repack = uses_e4m3_f16_repack::<EA, L::Element, N>();
+        let value_unscale = if value_repack {
+            EA::new(E4M3_F16_UNSCALE)
+        } else {
+            EA::from_int(1)
+        };
+        let value_scale = EA::cast_from(values.per_tensor_scale()) * value_unscale;
 
         // The scores of the step's keys against each row, taken into the row's running max and
         // sum: a key's dot is each unit's lines summed in its team.
@@ -163,26 +286,74 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
         let mut weights = Array::<EA>::new(rows * in_flight);
         let mut corrections = Array::<EA>::new(rows);
+        let mut all_scores = Array::<EA>::new(rows * in_flight);
+
+        // Decode each key vector once and reuse across all query rows in the plane.
+        let use_f16_qk = comptime!(self.use_f16_qk);
+        #[unroll]
+        for c in 0..in_flight {
+            let mut partials = Array::<EA>::new(rows);
+            #[unroll]
+            for r in 0..rows {
+                partials[r] = EA::from_int(0);
+            }
+            if use_f16_qk {
+                let n = N::value();
+                let nh = comptime!(n / 2);
+                let size!(NH) = nh;
+                let size!(N2) = 2usize;
+                #[unroll]
+                for p in 0..per_head {
+                    let k_half =
+                        decode_e4m3_to_f16_interleaved::<K::Element, N>(key_reads[c * per_head + p]);
+                    #[unroll]
+                    for r in 0..rows {
+                        let prod = self.query_f16[r * per_head + p] * k_half;
+                        let pairs = Vector::<u32, NH>::reinterpret(prod);
+                        let mut acc = Vector::<F16, N2>::reinterpret(pairs.extract(0usize));
+                        #[unroll]
+                        for pair in 1..nh {
+                            acc += Vector::<F16, N2>::reinterpret(pairs.extract(pair));
+                        }
+                        let dot_half = acc.extract(0usize) + acc.extract(1usize);
+                        partials[r] += EA::cast_from(dot_half);
+                    }
+                }
+            } else {
+                #[unroll]
+                for p in 0..per_head {
+                    let k_ea =
+                        decode_unscaled_elem::<EA, K::Element, N>(key_reads[c * per_head + p]);
+                    #[unroll]
+                    for r in 0..rows {
+                        partials[r] += Monoid::reduce::<EA, N>(
+                            self.query[r * per_head + p] * k_ea,
+                            width,
+                            Monoid::Sum,
+                        );
+                    }
+                }
+            }
+            #[unroll]
+            for r in 0..rows {
+                let reduced = team_share
+                    .reduce::<Vector<EA, W1>>(Vector::cast_from(partials[r]), Monoid::Sum)
+                    .extract(0usize);
+                all_scores[r * in_flight + c] = if use_f16_qk {
+                    reduced * self.query_scale
+                } else {
+                    reduced
+                };
+            }
+        }
+
         #[unroll]
         for r in 0..rows {
             let query = (first_query + r) as u32;
             let mut scores = Array::<EA>::new(in_flight);
             #[unroll]
             for c in 0..in_flight {
-                let mut partial = EA::from_int(0);
-                #[unroll]
-                for p in 0..per_head {
-                    partial += Monoid::reduce::<EA, N>(
-                        self.query[r * per_head + p]
-                            * Vector::cast_from(key_reads[c * per_head + p]),
-                        width,
-                        Monoid::Sum,
-                    );
-                }
-
-                scores[c] = team_share
-                    .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
-                    .extract(0usize);
+                scores[c] = all_scores[r * in_flight + c];
             }
 
             let biased = visible.is_distance_biased();
@@ -222,19 +393,26 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             corrections[r] = correction;
         }
 
-        // The values the step's keys weigh, added into each row's lines of the output.
+        // Rescale accumulators once per row, then decode each value vector once across all rows.
         #[unroll]
         for r in 0..rows {
+            let corr = Vector::cast_from(corrections[r]);
             #[unroll]
             for p in 0..per_value {
-                let mut line = self.sum[r * per_value + p] * Vector::cast_from(corrections[r]);
+                self.sum[r * per_value + p] = self.sum[r * per_value + p] * corr;
+            }
+        }
+        #[unroll]
+        for c in 0..in_flight {
+            #[unroll]
+            for p in 0..per_value {
+                let v_ea =
+                    decode_unscaled_elem::<EA, L::Element, N>(value_reads[c * per_value + p]);
                 #[unroll]
-                for c in 0..in_flight {
-                    line += Vector::<EA, N>::cast_from(value_reads[c * per_value + p])
-                        * Vector::cast_from(weights[r * in_flight + c]);
+                for r in 0..rows {
+                    self.sum[r * per_value + p] +=
+                        v_ea * Vector::cast_from(weights[r * in_flight + c]);
                 }
-
-                self.sum[r * per_value + p] = line;
             }
         }
     }
@@ -313,6 +491,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         let head_lines = comptime!(self.head_lines);
         let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
+        let use_f16_qk = comptime!(self.use_f16_qk);
 
         let lane = UNIT_POS_PLANE as usize % units_per_key;
         let read = query.flat::<E, N>();
@@ -323,12 +502,31 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             #[unroll]
             for p in 0..per_head {
                 let line = lane + p * units_per_key;
-                let mut held = Vector::<EA, N>::cast_from(0u32);
-                if line < head_lines {
-                    held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line)) * scale_vec;
+                if use_f16_qk {
+                    let mut held = Vector::<F16, N>::cast_from(0u32);
+                    if line < head_lines {
+                        let raw = Vector::<F16, N>::reinterpret(read.read(r * head_lines + line));
+                        let n = N::value();
+                        let nw = comptime!(n / 4);
+                        #[unroll]
+                        for w in 0..nw {
+                            let base = 4 * w;
+                            // Match interleaved (b0, b2, b1, b3) order from SWAR e4m3 decode.
+                            held.insert(base, raw.extract(base));
+                            held.insert(base + 1, raw.extract(base + 2));
+                            held.insert(base + 2, raw.extract(base + 1));
+                            held.insert(base + 3, raw.extract(base + 3));
+                        }
+                    }
+                    self.query_f16[r * per_head + p] = held;
+                } else {
+                    let mut held = Vector::<EA, N>::cast_from(0u32);
+                    if line < head_lines {
+                        held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line))
+                            * scale_vec;
+                    }
+                    self.query[r * per_head + p] = held;
                 }
-
-                self.query[r * per_head + p] = held;
             }
         }
     }

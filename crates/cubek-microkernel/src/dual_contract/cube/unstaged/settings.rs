@@ -42,6 +42,14 @@ impl CubeUnstagedDualContractMicrokernelSettings {
             seq_q: count(8),
             ..plane
         });
+        let units_8 = with(PlaneShuffleDualContractMicrokernelSettings {
+            units_per_key: count(8),
+            ..plane
+        });
+        let units_8_wide = Self {
+            planes_along_keys: count(8),
+            ..units_8
+        };
         let units = with(PlaneShuffleDualContractMicrokernelSettings {
             units_per_key: count(32),
             ..plane
@@ -61,7 +69,7 @@ impl CubeUnstagedDualContractMicrokernelSettings {
         [lead]
             .into_iter()
             .chain(along_keys)
-            .chain([rows, units, in_flight, heads, split])
+            .chain([rows, units_8, units_8_wide, units, in_flight, heads, split])
             .collect()
     }
 }
