@@ -171,13 +171,14 @@ impl HypercubeStagedDualContractMicrokernel {
     /// # Assumptions
     ///
     /// - As [`dual_contract_last_arrival`](Self::dual_contract_last_arrival), with `partitioning`
-    ///   having one outer cube level `[B, KV, G]` above the `[Q, S]` walk and `run_queries` equal
-    ///   to the current sequence's query count.
+    ///   having one outer cube level `[B, KV, G]` above the `[Q, S]` walk, `out` (and `logsumexp`
+    ///   where given) already sliced to the current sequence's packed run, and `run_queries` equal
+    ///   to the current sequence's query count (`run_queries <= slot_max.shape(3)`).
     ///
     /// # Guarantees
     ///
-    /// - Never reads or writes output/logsumexp rows at or past `run_queries` within the sequence's
-    ///   run; resets the box's arrival counter to zero once all active cubes complete.
+    /// - As [`dual_contract_last_arrival`](Self::dual_contract_last_arrival), and never reads or
+    ///   writes output or logsumexp rows at or past `run_queries` within the sequence's run.
     #[allow(clippy::too_many_arguments)]
     pub fn dual_contract_last_arrival_in_run<EA: Float, EV: Float, E: Float, N: Size>(
         &self,

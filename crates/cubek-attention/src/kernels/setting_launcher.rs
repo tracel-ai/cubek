@@ -1804,7 +1804,8 @@ mod tests {
         let slots = carve_slots_if_needed(&binder, meta)
             .expect("slots")
             .expect("slots required");
-        let arrivals = carve_arrivals_if_needed(&binder, tensors.problem(), meta).expect("arrivals");
+        let arrivals =
+            carve_arrivals_if_needed(&binder, tensors.problem(), meta).expect("arrivals");
         let binding = binder
             .bind_for_grid(main, &bind_grid, meta, &AttentionQueryArg::AsStored)
             .expect("binds");

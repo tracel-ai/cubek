@@ -130,24 +130,21 @@ impl HypercubeStagedDualContractMicrokernelSettings {
                 ..cube
             },
         });
-        let multi_query_held = [
-            (2, 2, 4, 1),
-            (2, 2, 2, 2),
-            (2, 4, 4, 1),
-        ]
-        .map(|(seq_q, seq_kv, heads, planes_along_queries)| Self {
-            cube: CubeStagedDualContractMicrokernelSettings {
-                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(seq_q, seq_kv)
-                    .querying(LhsHolder::Registers)
-                    .along(CacheLines::AsStored),
-                heads: count(heads),
-                planes_along_queries: count(planes_along_queries),
-                planes_along_values: count(1),
-                pipelining: Pipelining::SINGLE,
-                layout: StageLayout::SwizzledBlocks,
-                ..cube
+        let multi_query_held = [(2, 2, 4, 1), (2, 2, 2, 2), (2, 4, 4, 1)].map(
+            |(seq_q, seq_kv, heads, planes_along_queries)| Self {
+                cube: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(seq_q, seq_kv)
+                        .querying(LhsHolder::Registers)
+                        .along(CacheLines::AsStored),
+                    heads: count(heads),
+                    planes_along_queries: count(planes_along_queries),
+                    planes_along_values: count(1),
+                    pipelining: Pipelining::SINGLE,
+                    layout: StageLayout::SwizzledBlocks,
+                    ..cube
+                },
             },
-        });
+        );
         [lead]
             .into_iter()
             .chain(held_query)

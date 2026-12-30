@@ -1665,7 +1665,10 @@ mod tests {
             ));
             // `split_steps_packed_rows` places `[Q, S]` inside an outer `[B, KV, G]` cube level.
             let cubecl::CubeCount::Static(cx, cy, cz) = prepared.grid.launch.cube_count else {
-                panic!("expected static cube count, got {:?}", prepared.grid.launch.cube_count);
+                panic!(
+                    "expected static cube count, got {:?}",
+                    prepared.grid.launch.cube_count
+                );
             };
             assert!(cx > 0 && cy > 0);
             assert_eq!(cz as usize, batch * 2 * 4);

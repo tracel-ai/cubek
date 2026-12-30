@@ -393,10 +393,16 @@ fn multi_query_last_arrival_and_single_buffered_held_query_match_host() {
         })
         .collect();
     assert!(!last_arrival_settings.is_empty());
-    last_arrival.check(last_arrival.at(last_arrival_settings.iter().copied(), &[CAUSAL_PAGED_FP8_D64]));
+    last_arrival.check(last_arrival.at(
+        last_arrival_settings.iter().copied(),
+        &[CAUSAL_PAGED_FP8_D64],
+    ));
 
     let reused = Forward::on_one_workspace(AttentionKernel::HypercubeLastArrivalFragment, 2);
-    reused.check(reused.at(last_arrival_settings.into_iter().take(1), &[CAUSAL_PAGED_FP8_D64]));
+    reused.check(reused.at(
+        last_arrival_settings.into_iter().take(1),
+        &[CAUSAL_PAGED_FP8_D64],
+    ));
 }
 
 /// `HypercubeLastArrivalFragment` over `AttentionQueries::Packed` (`QueryLayout::EndToEnd`) with
@@ -412,8 +418,7 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
     use cubecl::zspace::Shape;
     use cubek_attention::{
         Attention, AttentionCache, AttentionCandidate, AttentionQueries, AttentionScoring,
-        AttentionStrategy, AttentionTensors, AttentionWorkspace, CacheScales, KvSource,
-        ScoreScale,
+        AttentionStrategy, AttentionTensors, AttentionWorkspace, CacheScales, KvSource, ScoreScale,
     };
     use cubek_std::Hardware;
     use cubek_std::band::BandAnchor;
@@ -442,9 +447,8 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
     };
     let upload_f16 = |data: &[f32], s: &[usize]| upload(data.to_vec(), s, F16);
     let upload_e4m3 = |data: &[f32], s: &[usize]| upload(data.to_vec(), s, E4M3);
-    let upload_u32 = |vals: &[u32], s: &[usize]| {
-        upload(vals.iter().map(|&v| v as f32).collect(), s, U32)
-    };
+    let upload_u32 =
+        |vals: &[u32], s: &[usize]| upload(vals.iter().map(|&v| v as f32).collect(), s, U32);
     let empty_plain = |s: &[usize], elem: ElemType| -> (TensorHandle, PlainTensor) {
         PlainTensor::empty_contiguous(&client, s.into(), elem)
     };
@@ -461,44 +465,42 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
             .collect()
     };
 
-    let build_paged_kv = |k_data: &[f32],
-                          v_data: &[f32],
-                          batch: usize,
-                          seq_kv: usize|
-     -> KvSource {
-        let pages_per_seq = seq_kv.div_ceil(PAGE_SIZE);
-        let total_pages = batch * pages_per_seq;
-        let mut k_pool = vec![0f32; total_pages * KV_HEADS * PAGE_SIZE * HEAD_DIM];
-        let mut v_pool = vec![0f32; total_pages * KV_HEADS * PAGE_SIZE * HEAD_DIM];
-        let mut table = vec![0u32; batch * pages_per_seq];
-        for b in 0..batch {
-            for p in 0..pages_per_seq {
-                // Shuffle logical -> physical page mapping to catch indexing bugs.
-                let phys = (b * pages_per_seq + p + 1) % total_pages;
-                table[b * pages_per_seq + p] = phys as u32;
-                for kv in 0..KV_HEADS {
-                    for off in 0..PAGE_SIZE {
-                        let s = p * PAGE_SIZE + off;
-                        if s < seq_kv {
-                            for d in 0..HEAD_DIM {
-                                let src = ((b * KV_HEADS + kv) * seq_kv + s) * HEAD_DIM + d;
-                                let dst = ((phys * KV_HEADS + kv) * PAGE_SIZE + off) * HEAD_DIM + d;
-                                k_pool[dst] = k_data[src];
-                                v_pool[dst] = v_data[src];
+    let build_paged_kv =
+        |k_data: &[f32], v_data: &[f32], batch: usize, seq_kv: usize| -> KvSource {
+            let pages_per_seq = seq_kv.div_ceil(PAGE_SIZE);
+            let total_pages = batch * pages_per_seq;
+            let mut k_pool = vec![0f32; total_pages * KV_HEADS * PAGE_SIZE * HEAD_DIM];
+            let mut v_pool = vec![0f32; total_pages * KV_HEADS * PAGE_SIZE * HEAD_DIM];
+            let mut table = vec![0u32; batch * pages_per_seq];
+            for b in 0..batch {
+                for p in 0..pages_per_seq {
+                    // Shuffle logical -> physical page mapping to catch indexing bugs.
+                    let phys = (b * pages_per_seq + p + 1) % total_pages;
+                    table[b * pages_per_seq + p] = phys as u32;
+                    for kv in 0..KV_HEADS {
+                        for off in 0..PAGE_SIZE {
+                            let s = p * PAGE_SIZE + off;
+                            if s < seq_kv {
+                                for d in 0..HEAD_DIM {
+                                    let src = ((b * KV_HEADS + kv) * seq_kv + s) * HEAD_DIM + d;
+                                    let dst =
+                                        ((phys * KV_HEADS + kv) * PAGE_SIZE + off) * HEAD_DIM + d;
+                                    k_pool[dst] = k_data[src];
+                                    v_pool[dst] = v_data[src];
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        KvSource::new(AttentionCache::Float {
-            key: upload_e4m3(&k_pool, &[total_pages, KV_HEADS, PAGE_SIZE, HEAD_DIM]),
-            value: upload_e4m3(&v_pool, &[total_pages, KV_HEADS, PAGE_SIZE, HEAD_DIM]),
-            scales: CacheScales::default(),
-            blocks: None,
-        })
-        .paged(upload_u32(&table, &[batch, pages_per_seq]))
-    };
+            KvSource::new(AttentionCache::Float {
+                key: upload_e4m3(&k_pool, &[total_pages, KV_HEADS, PAGE_SIZE, HEAD_DIM]),
+                value: upload_e4m3(&v_pool, &[total_pages, KV_HEADS, PAGE_SIZE, HEAD_DIM]),
+                scales: CacheScales::default(),
+                blocks: None,
+            })
+            .paged(upload_u32(&table, &[batch, pages_per_seq]))
+        };
 
     let candidate_settings: Vec<AttentionRoutineSettings> = AttentionCandidate::list(&hw)
         .into_iter()
@@ -601,8 +603,16 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
         };
 
         let q_data = fill_pseudo(total_q * HEADS * HEAD_DIM, 11 + ci as u32 * 97, 0.8);
-        let k_data = fill_pseudo(batch * KV_HEADS * case.seq_kv * HEAD_DIM, 29 + ci as u32 * 53, 0.8);
-        let v_data = fill_pseudo(batch * KV_HEADS * case.seq_kv * HEAD_DIM, 47 + ci as u32 * 31, 0.8);
+        let k_data = fill_pseudo(
+            batch * KV_HEADS * case.seq_kv * HEAD_DIM,
+            29 + ci as u32 * 53,
+            0.8,
+        );
+        let v_data = fill_pseudo(
+            batch * KV_HEADS * case.seq_kv * HEAD_DIM,
+            47 + ci as u32 * 31,
+            0.8,
+        );
         let ends: Vec<u32> = case
             .queries
             .iter()
@@ -661,18 +671,14 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
                 .execute(&tensors.with_workspace(ws))
                 .expect("dense CubeStaged ref runs");
             let out_host = HostData::from_tensor_handle(&client, out_h, HostDataType::F32);
-            let lse_host = lse_h.map(|h| HostData::from_tensor_handle(&client, h, HostDataType::F32));
+            let lse_host =
+                lse_h.map(|h| HostData::from_tensor_handle(&client, h, HostDataType::F32));
             ref_outs.push(Some((out_host, lse_host)));
             q_start += qc;
         }
 
         // Test each matching HypercubeLastArrivalFragment setting on packed EndToEnd queries.
         for setting in &candidate_settings {
-            let AttentionRoutineSettings::HypercubeLastArrivalFragment(cfg) = *setting else {
-                unreachable!();
-            };
-            // Skip pv=2 on multi-sequence batches unless we want it too — test everything!
-            let _ = cfg;
             let attn = Attention::new(AttentionStrategy::Configured(*setting));
             let mut ws_opt: Option<AttentionWorkspace> = None;
 
@@ -728,14 +734,20 @@ fn end_to_end_last_arrival_fragment_matches_dense_and_host() {
                                 check_close(
                                     got_out.get_f32(&[run_start + q, h, d]),
                                     want_out.get_f32(&[0, q, h, d]),
-                                    &format!("{} launch={launch} {setting} out b={b} q={q} h={h} d={d}", case.name),
+                                    &format!(
+                                        "{} launch={launch} {setting} out b={b} q={q} h={h} d={d}",
+                                        case.name
+                                    ),
                                 );
                             }
                             if let (Some(gl), Some(wl)) = (&got_lse, want_lse) {
                                 check_close(
                                     gl.get_f32(&[run_start + q, h]),
                                     wl.get_f32(&[0, h, q]),
-                                    &format!("{} launch={launch} {setting} lse b={b} q={q} h={h}", case.name),
+                                    &format!(
+                                        "{} launch={launch} {setting} lse b={b} q={q} h={h}",
+                                        case.name
+                                    ),
                                 );
                             }
                         }
