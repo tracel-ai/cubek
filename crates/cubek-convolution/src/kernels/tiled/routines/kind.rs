@@ -20,7 +20,8 @@ pub enum ConvRoutineKind {
     /// `FlattenElsewhere` there, so it is never chosen.
     CubeStaged(Option<CubeStagedConvSettings>),
     /// The units' registers out of shared memory, at the setting named or at the first of its own
-    /// that serves the convolution.
+    /// that serves the convolution, the batch and the output positions flattened where they can
+    /// be.
     CubeUnits(Option<CubeUnitsConvSettings>),
     /// `PlaneWindowConvRoutine` at the first of its settings that serves the convolution.
     PlaneWindow,

@@ -39,12 +39,12 @@ impl ViewOrder {
 
 impl ViewOrder {
     /// `values`, one per dim of a buffer, in the order of its view.
-    pub fn view(
+    pub fn view<T: Copy>(
         self,
         spatial_dims: SpatialDimCount,
         grouping: ConvGrouping,
-        values: &[usize],
-    ) -> Vec<usize> {
+        values: &[T],
+    ) -> Vec<T> {
         let buffer_dims = self.buffer_dims(spatial_dims, grouping);
         buffer_dims.into_iter().map(|dim| values[dim]).collect()
     }

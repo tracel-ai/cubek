@@ -24,11 +24,11 @@ pub fn launch_ref<const N_SPATIAL: usize>(
     args: ConvolutionArgs<N_SPATIAL>,
     dtypes: MatmulElems,
 ) -> Result<(), ConvSetupError> {
-    let hw = Hardware::from_client(client);
+    let hw = || Hardware::from_client(client);
     let tensors = |inputs| ConvTensors::of(client, inputs, &args.windows(), dtypes.clone());
     match strategy {
-        Strategy::Tile(routine) => Ok(routine.launch_on(&hw, tensors(inputs)?)?),
-        Strategy::SplitTile(split) => Ok(split.launch_on(&hw, tensors(inputs)?)?),
+        Strategy::Tile(routine) => Ok(routine.launch_on(&hw(), tensors(inputs)?)?),
+        Strategy::SplitTile(split) => Ok(split.launch_on(&hw(), tensors(inputs)?)?),
         Strategy::Unit(strategy) => unit::launch(*strategy, client, inputs, args, dtypes),
     }
 }

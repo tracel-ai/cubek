@@ -26,6 +26,14 @@ pub struct SplitWeightGrad {
 }
 
 impl SplitWeightGrad {
+    /// The split on `routine` at the part size the listed ones have.
+    pub fn on(routine: ConvRoutineKind) -> Self {
+        Self {
+            routine,
+            part_position_count: LISTED_PART_POSITION_COUNT,
+        }
+    }
+
     /// Every split worth measuring on `hw`: on its matrix instruction where it offers one, then in
     /// the units' registers.
     pub fn list(hw: &Hardware) -> Vec<Self> {
@@ -37,13 +45,7 @@ impl SplitWeightGrad {
         let units = CubeUnitsConvSettings::list(hw)
             .into_iter()
             .map(|settings| ConvRoutineKind::CubeUnits(Some(settings)));
-        staged
-            .chain(units)
-            .map(|routine| Self {
-                routine,
-                part_position_count: LISTED_PART_POSITION_COUNT,
-            })
-            .collect()
+        staged.chain(units).map(Self::on).collect()
     }
 
     /// `tensors` launched on `hw`, cut where that keeps more cubes busy.

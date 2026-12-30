@@ -1,7 +1,6 @@
 use super::axes::Axis;
 use super::{ConvOperands, ConvTensors};
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::ConvGrouping;
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::TensorBinding;
@@ -16,7 +15,7 @@ const MAX_PART_COUNT: usize = 64;
 const MAX_PARTIAL_BYTES: usize = 128 * 1024 * 1024;
 
 /// The element the parts are summed in, whatever the operands'.
-const PARTIAL: ElemType = ElemType::Float(FloatKind::F32);
+const PARTIAL_ELEMENT: ElemType = ElemType::Float(FloatKind::F32);
 
 /// What a sum of the parts that `cubek-reduce` refuses to state is declined with.
 const PARTS_NOT_SUMMED: Decline = Decline::Unserved {
@@ -41,39 +40,41 @@ impl BatchParts {
     /// that is a single one, where the parts would be summed in less precision than the gradient
     /// holds, or where the tensors are no weight gradient of one group in plain layouts.
     pub fn of(tensors: &ConvTensors, position_count: NonZeroUsize) -> Option<Self> {
-        let operands = tensors.operands();
-        if tensors.operation() != (ConvolutionOperation::BackwardWeight, ConvGrouping::Whole)
-            || tensors.output_element().size() > PARTIAL.size()
-            || operands.input.tiling.is_tiled()
-            || operands.rhs.tiling.is_tiled()
+        let (operands, problem) = (tensors.operands(), tensors.problem());
+        let element = problem.elements.out;
+        if problem.operation != ConvolutionOperation::BackwardWeight
+            || problem.group_count > 1
+            || element.size() > PARTIAL_ELEMENT.size()
         {
             return None;
         }
-        let weight_grad = filters_first(operands.out.clone());
+        let weight_grad = filters_first(operands.out.clone()).ok()?;
         let elements: usize = weight_grad.shape.iter().product();
         let positions: usize = (operands.rhs.shape.iter().rev().skip(1)).product();
         let count = part_count(
             operands.rhs.shape[0],
             positions / position_count,
-            elements * PARTIAL.size(),
+            elements * PARTIAL_ELEMENT.size(),
         );
         if count == 1 {
             return None;
         }
 
+        let input = grouped_before_channels(operands.input.clone(), count).ok()?;
+        let rhs = grouped_first(operands.rhs.clone(), count).ok()?;
         let shape = [&[count], &weight_grad.shape[1..]].concat();
-        let partials = TensorHandle::empty(&operands.client, shape, PARTIAL).binding();
+        let partials = TensorHandle::empty(&operands.client, shape, PARTIAL_ELEMENT).binding();
         let grouped = ConvOperands {
-            input: grouped_before_channels(operands.input.clone(), count),
-            rhs: grouped_first(operands.rhs.clone(), count),
-            out: filters_last(partials.clone()),
+            input,
+            rhs,
+            out: filters_last(partials.clone()).ok()?,
             ..operands.clone()
         };
         Some(Self {
-            tensors: tensors.regrouped(count, grouped, PARTIAL),
+            tensors: tensors.regrouped(count, grouped, PARTIAL_ELEMENT),
             partials,
             weight_grad,
-            element: tensors.output_element(),
+            element,
         })
     }
 
@@ -89,8 +90,8 @@ impl BatchParts {
     /// Why the reduction declines the sum.
     pub fn sum(self) -> Result<(), Decline> {
         let elements = ReduceElements {
-            input: PARTIAL,
-            accumulator: PARTIAL,
+            input: PARTIAL_ELEMENT,
+            accumulator: PARTIAL_ELEMENT,
             out: self.element,
         };
         let client = self.tensors.client();
@@ -113,7 +114,7 @@ fn part_count(batch: usize, wanted: usize, part_bytes: usize) -> usize {
 }
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[batch, outs.., group, channels]`.
-fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding {
+fn grouped_before_channels(tensor: TensorBinding, count: usize) -> Result<TensorBinding, Decline> {
     Axis::rewrite(tensor, |axes| {
         let [group, batch] = axes[0].cut(count);
         axes[0] = batch;
@@ -122,14 +123,14 @@ fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding
 }
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[group, batch, outs.., channels]`.
-fn grouped_first(tensor: TensorBinding, count: usize) -> TensorBinding {
+fn grouped_first(tensor: TensorBinding, count: usize) -> Result<TensorBinding, Decline> {
     Axis::rewrite(tensor, |axes| {
         axes.splice(0..1, axes[0].cut(count));
     })
 }
 
 /// A `[taps.., co, ci]` view of a gradient as `[1, co, taps.., ci]`.
-fn filters_first(tensor: TensorBinding) -> TensorBinding {
+fn filters_first(tensor: TensorBinding) -> Result<TensorBinding, Decline> {
     Axis::rewrite(tensor, |axes| {
         let taps_and_filters = axes.len() - 1;
         axes[..taps_and_filters].rotate_right(1);
@@ -146,10 +147,10 @@ fn filters_first(tensor: TensorBinding) -> TensorBinding {
 
 /// The `[parts, co, taps.., ci]` gradients as the `[parts, taps.., co, ci]` a grouped weight
 /// gradient writes.
-fn filters_last(tensor: TensorBinding) -> TensorBinding {
+fn filters_last(tensor: TensorBinding) -> Result<TensorBinding, Decline> {
     Axis::rewrite(tensor, |axes| {
         let channels_in = axes.len() - 1;
-        axes[1..channels_in].rotate_left(1)
+        axes[1..channels_in].rotate_left(1);
     })
 }
 
