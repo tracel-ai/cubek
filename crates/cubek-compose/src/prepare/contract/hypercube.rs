@@ -219,7 +219,11 @@ impl HypercubeContractPreparer {
             &dimensions,
             target,
         );
-        partitioning.check_packed_walk_k(item.blocks.is_some())?;
+        partitioning.check_staged_walk_k(
+            problem,
+            item.blocks.as_ref(),
+            resolved.microkernel.cube(),
+        )?;
         CubeStagedContractPreparer::check_decoded_widths(
             resolved.microkernel.cube(),
             problem,

@@ -121,7 +121,8 @@ pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::Unserved {
     why: "a storage-tiled packed input overhangs an addressed dimension inside a contiguous storage tile",
 };
 
-/// Declined when a packed walk overhangs `KB` or `KI`.
+/// Declined when a packed walk overhangs `KB` or `KI` unmasked: of the walks, only staged ones over
+/// an NVFP4 pair in rows whose planes store their own fragments mask it.
 pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
     why: "a packed contraction walk cannot overhang K blocks",
 };

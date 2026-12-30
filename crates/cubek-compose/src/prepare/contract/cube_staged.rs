@@ -598,7 +598,7 @@ impl CubeStagedContractPreparer {
             cube_order,
         );
         partitioning.check_groups_boxed(&inside)?;
-        partitioning.check_packed_walk_k(placed.item.blocks.is_some())?;
+        partitioning.check_staged_walk_k(&read, placed.item.blocks.as_ref(), &microkernel)?;
         let storage = placed.resolved.storage;
         Self::check_decoded_widths(&microkernel, &read, &placed.item, &storage)?;
         let resources = CubeResources {

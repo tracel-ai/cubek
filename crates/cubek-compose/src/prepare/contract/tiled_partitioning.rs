@@ -6,10 +6,14 @@ use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space};
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::matmul::cube::MatmulCubeSpace;
+use cubek_microkernel::matmul::cube::{
+    CubeStagedMatmulMicrokernel, CubeStagedStore, MatmulCubeSpace,
+};
+use cubek_microkernel::matmul::plane::PlaneFragmentInstruction;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDimensionsKind, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
 };
+use cubek_std::NVFP4_FORM;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::{self, TileOrder};
@@ -224,6 +228,24 @@ impl TiledPartitioning {
         }
     }
 
+    /// [`check_packed_walk_k`](Self::check_packed_walk_k) for stages `microkernel` fills from
+    /// `problem`, block-split by `blocks`, which may mask their reads past `K`.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_PACKED_WALK_PAST_K`].
+    pub fn check_staged_walk_k(
+        &self,
+        problem: &TiledContractProblem,
+        blocks: Option<&MatmulBlocks>,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> Result<(), Decline> {
+        match self.masks_past_k(problem, microkernel) {
+            true => Ok(()),
+            false => self.check_packed_walk_k(blocks.is_some()),
+        }
+    }
+
     /// Builds the compiled [`Partitioning`] for `problem` and `blocks`.
     pub fn compiled_for(
         &self,
@@ -331,6 +353,30 @@ impl TiledPartitioning {
             }
         }
         Ok(())
+    }
+}
+
+impl TiledPartitioning {
+    /// Whether `microkernel`'s stages read zeros past the end of `K`: an NVFP4 pair in rows, whose
+    /// `K` ends on a whole word of block scales, so a mask over the blocks alone never cuts a
+    /// line. A box drained whole for the TMA engine or a destination to take is not masked, and
+    /// the TMA engine lands a weight in tiles alone.
+    fn masks_past_k(
+        &self,
+        problem: &TiledContractProblem,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> bool {
+        let in_rows = |operand: MatmulOperand| {
+            problem
+                .input_packing(operand)
+                .is_some_and(|packing| packing.operand.tile_order().is_none())
+        };
+        let scale_word = PlaneFragmentInstruction::scale_word_values(NVFP4_FORM);
+        microkernel.plane().instruction().form() == Some(NVFP4_FORM)
+            && microkernel.store() == CubeStagedStore::Fragments
+            && MatmulOperand::INPUTS.into_iter().all(in_rows)
+            && problem.k.is_multiple_of(scale_word)
+            && !self.overhangs(KI)
     }
 }
 
