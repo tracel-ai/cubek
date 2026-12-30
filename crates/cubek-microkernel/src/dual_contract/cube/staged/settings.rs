@@ -327,13 +327,15 @@ impl CubeStagedDualContractMicrokernelSettings {
         // is 1.15 to 1.22 times as fast again: 96.3 to 84.0 µs over 2048 keys, 342.0 to 284.7 over
         // 8192 and 1324 to 1085 over 32768, timed in one run.
         let pipelined = [
-            (2, Pipelining::TRIPLE),
-            (2, Pipelining::DOUBLE),
-            (4, Pipelining::TRIPLE),
+            (2, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (4, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (4, Pipelining::DOUBLE, StageLayout::PaddedBlocks),
         ]
-        .map(|(heads, pipelining)| Self {
+        .map(|(heads, pipelining, layout)| Self {
             heads: count(heads),
             pipelining,
+            layout,
             ..four_planes_split
         });
         // Four planes a cube, each a one-by-one box over stages in padded rows, as two heads by two
