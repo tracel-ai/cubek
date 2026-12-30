@@ -359,12 +359,10 @@ fn parts_of(element: ElemType, position_count: usize) -> Option<BatchParts> {
 #[test]
 fn a_weight_gradient_is_cut_into_groups_writing_f32() {
     let parts = parts_of(F16, 512).expect("the batch is cut");
-    let expected = (
-        ConvolutionOperation::BackwardWeight,
-        ConvGrouping::Grouped(4),
-    );
-    assert_eq!(parts.tensors().operation(), expected);
-    assert_eq!(parts.tensors().output_element(), F32);
+    let problem = parts.tensors().problem();
+    assert_eq!(problem.operation, ConvolutionOperation::BackwardWeight);
+    assert_eq!(problem.group_count, 4);
+    assert_eq!(problem.elements.out, F32);
 }
 
 #[test]

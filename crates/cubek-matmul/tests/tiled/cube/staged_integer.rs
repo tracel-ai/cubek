@@ -49,7 +49,7 @@ fn every_setting_matches_the_dequantized_product() {
 }
 
 /// A weight a framework hands as the transposed view of the matrix that stores it, as a tied
-/// embedding is, beside inputs of two scale elements.
+/// embedding is, its rows of words dense or padded, beside inputs of two scale elements.
 #[test]
 fn the_lead_reads_a_transposed_view_and_scales_of_two_elements() {
     let staged = ByRoutine::new(Declines::AsItStates);
@@ -64,6 +64,16 @@ fn the_lead_reads_a_transposed_view_and_scales_of_two_elements() {
                 format: HALF_SCALES,
                 seed: 5,
                 scale_pitch_bytes: None,
+                word_pitch: None,
+            },
+        ),
+        PackedProduct::of(
+            lhs,
+            Stored::PackedViewedTransposed {
+                format: HALF_SCALES,
+                seed: 5,
+                scale_pitch_bytes: None,
+                word_pitch: Some(32),
             },
         ),
         PackedProduct::of(

@@ -338,6 +338,67 @@ fn a_distance_bias_over_listed_keys_declines() {
     assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
 }
 
+/// The counts of a lookahead over `shape`, all zero.
+fn counts(shape: &[usize]) -> PlainTensor {
+    zeros(shape, u32::elem_type_native())
+}
+
+#[test]
+fn a_lookahead_over_the_queries_is_keyed_apart() {
+    let looking = attend_causal()
+        .with_lookahead(counts(&[1, 3]))
+        .expect("a count a query");
+
+    assert_ne!(looking.key_at_depth(12), attend_causal().key_at_depth(12));
+}
+
+#[test]
+fn a_lookahead_for_one_query_is_not_bound() {
+    let decode = || attend(&[1, 4, 1, 8], &VALUE, one_length()).expect("an attention");
+
+    let looking = decode()
+        .with_lookahead(counts(&[1, 1]))
+        .expect("a count a query");
+
+    assert_eq!(looking.key_at_depth(12), decode().key_at_depth(12));
+}
+
+#[test]
+fn a_lookahead_of_floats_declines() {
+    let floats = zeros(&[1, 3], f32::elem_type_native());
+
+    let declined = attend_causal().with_lookahead(floats).err();
+
+    assert_eq!(declined, Some(ATTENTION_LOOKAHEAD_UNREAD));
+}
+
+#[test]
+fn a_lookahead_of_other_queries_declines() {
+    let declined = attend_causal().with_lookahead(counts(&[1, 2])).err();
+
+    assert_eq!(declined, Some(ATTENTION_LOOKAHEAD_UNREAD));
+}
+
+#[test]
+fn a_lookahead_over_queries_seeing_every_key_declines() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let shape = [QUERY[0], QUERY[2]];
+
+    let declined = tensors.with_lookahead(counts(&shape)).err();
+
+    assert_eq!(declined, Some(ATTENTION_LOOKAHEAD_UNPLACED));
+}
+
+#[test]
+fn a_lookahead_over_listed_keys_declines() {
+    let declined = attend_causal()
+        .with_keys_listed()
+        .with_lookahead(counts(&[1, 3]))
+        .err();
+
+    assert_eq!(declined, Some(ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS));
+}
+
 /// Two sequences' two queries end to end, over their float keys and values.
 fn attend_packed_queries(
     ends: PlainTensor,

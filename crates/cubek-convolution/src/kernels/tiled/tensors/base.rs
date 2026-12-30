@@ -169,16 +169,6 @@ impl ConvTensors {
         &self.operands
     }
 
-    /// The operation these tensors are of, and how their channels are split.
-    pub(crate) fn operation(&self) -> (ConvolutionOperation, ConvGrouping) {
-        (self.operation, self.grouping)
-    }
-
-    /// The element of the output.
-    pub(crate) fn output_element(&self) -> ElemType {
-        self.dtypes.acc_global
-    }
-
     /// This convolution as `group_count` groups over `operands`, viewed as a grouped one's are,
     /// summed and written in `sum`.
     pub(crate) fn regrouped(

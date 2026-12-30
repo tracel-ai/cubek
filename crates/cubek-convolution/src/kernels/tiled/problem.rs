@@ -291,7 +291,7 @@ impl ConvProblem {
             MatmulOperands {
                 lhs: ElemAlignment::from(&operands.input),
                 rhs: ElemAlignment::from(&operands.rhs),
-                out: Self::alignment_along(&operands.out, &roles.out_axes(), roles.inner.out),
+                out: ElemAlignment::from(&operands.out),
             },
             MatmulOperands {
                 lhs: start(&operands.input),
@@ -345,9 +345,9 @@ impl ConvProblem {
         self
     }
 
-    /// This problem with its batch and output positions flattened wherever it is
-    /// [`flattenable`](Self::flattenable).
-    pub fn flattened_where_it_can(self) -> Self {
+    /// This problem with its batch and output positions flattened where it is
+    /// [`flattenable`](Self::flattenable), as it is elsewhere.
+    pub fn flattened_if_flattenable(self) -> Self {
         let flatten = match self.flattenable() {
             true => ConvFlatten::Flattened,
             false => ConvFlatten::Unflattened,
@@ -556,7 +556,7 @@ impl ConvProblem {
         Projection::new(&roles.rhs, &maps)
     }
 
-    /// The input gradient of a phased data backward over [`ConvRoles::free`], whose spatial axes
+    /// The input gradient of a phased data backward over [`ConvRoles::out`], whose spatial axes
     /// are each addressed by an out dimension and a phase dimension where the dim is strided.
     pub fn phased_output_projection(&self) -> Projection {
         let roles = self.roles();
@@ -573,7 +573,7 @@ impl ConvProblem {
             .chain(spatial)
             .chain([PhysicalAxisMap::of(CI)])
             .collect();
-        Projection::new(&roles.free.in_order().collect::<Vec<_>>(), &maps)
+        Projection::new(&roles.out, &maps)
     }
 
     /// The value of each tap map's launch coefficient ([`SpatialDim::phased_tap_map`]), the stride
@@ -609,26 +609,6 @@ impl ConvProblem {
             ),
             _ => ConvGrouping::from_group_count(self.group_count),
         }
-    }
-
-    /// The alignment of `tensor`, viewed over `axes`, to lines along `inner`: a weight gradient is
-    /// viewed filters last, and its lines run along the input channels before them.
-    fn alignment_along(
-        tensor: &TensorBinding,
-        axes: &[Dimension],
-        inner: Dimension,
-    ) -> ElemAlignment {
-        if tensor.tiling.is_tiled() {
-            return ElemAlignment::from(tensor);
-        }
-        let along = |&axis: &usize| axes[axis] == inner;
-        let order = (0..axes.len())
-            .filter(|axis| !along(axis))
-            .chain((0..axes.len()).filter(along));
-        let (shape, strides): (Vec<_>, Vec<_>) = order
-            .map(|axis| (tensor.shape[axis], tensor.strides[axis]))
-            .unzip();
-        ElemAlignment::new(&shape, &strides)
     }
 
     /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows

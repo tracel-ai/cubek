@@ -80,10 +80,6 @@ pub struct CubeStagedContractNode {
 pub struct CubeUnitsContractNode {
     /// The microkernel every unit of a cube runs.
     pub microkernel: CubeUnitsMatmulMicrokernel,
-    /// Whether it multiplies the transposed problem, `cᵗ = bᵗ · aᵗ`, so an input whose lines run
-    /// along the rows is read as the factor stored in lines of the output. The launch then binds
-    /// the output transposed, its columns before its rows.
-    pub is_transposed: bool,
     /// Post-contraction epilogue applied after the units drain.
     pub epilogue: ContractEpilogue,
     /// Dimensions spanned by the procedural bias broadcast tile when bias is present.

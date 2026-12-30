@@ -64,11 +64,12 @@ const SHORTEST_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
         BASE_FRAGMENTS.along_n.get(),
         1,
     );
+/// The smallest box a plane holds, of a gradient too small for several.
 const ONE_FRAGMENT: PlaneFragmentMatmulMicrokernelSettings =
     PlaneFragmentMatmulMicrokernelSettings::grid(1, 1, 1);
 
-/// Planes across the parts of a weight gradient too small to fill a cube.
-const PLANES_ACROSS_PARTS: usize = 2;
+/// Planes across the taps of a weight gradient whose channels are too few to fill a cube.
+const PLANES_ACROSS_TAPS: usize = 2;
 
 /// Instruction steps of a middling stage: a longer stage of wide boxes can take so much shared
 /// memory that a processor holds only one cube.
@@ -144,7 +145,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
 
     /// The settings measured fastest for some weight gradient cut into parts, those the device
     /// holds of its largest instruction: the flattened base, its shortest boxes, [`WIDE_FRAGMENTS`]
-    /// with middling stages, and two planes across the parts for the smallest gradients.
+    /// with middling stages, and two planes across the taps for the smallest gradients.
     pub fn list_of_parts(&self) -> Vec<CubeStagedConvSettings> {
         let Some(largest) = self.instruction_shapes().next() else {
             return Vec::new();
@@ -157,7 +158,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
             boxed(BASE_FRAGMENTS),
             boxed(SHORTEST_FRAGMENTS),
             Self::narrow(&largest, WIDE_FRAGMENTS, BASE_PLANES),
-            across.across(PLANES_ACROSS_PARTS),
+            across.across(PLANES_ACROSS_TAPS),
         ]
         .into_iter()
         .filter(|settings| self.fits(&largest, settings))

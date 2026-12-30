@@ -2,8 +2,8 @@ use super::microkernel::unit_registers_microkernel;
 use super::plan::UnitRegistersPlan;
 use crate::matmul::unit::{UnitRegistersBlock, UnitRegistersMatmulMicrokernelSettings};
 use crate::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows, MatmulStatement,
-    MatmulWorkItem,
+    MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows,
+    MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -14,6 +14,10 @@ use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
 };
 use cubek_std::{Hardware, UNIT_REGISTERS};
+
+/// The most partials a unit keeps, half its registers: past that too few are left to read its
+/// operands in.
+const MAX_PARTIAL_COUNT: u32 = UNIT_REGISTERS.div_ceil(2);
 
 /// A block of the output one unit owns, summed in registers while it walks `K`, as its settings
 /// size it. It asks nothing of the hardware, so it is its block and the order it reads the rhs
@@ -66,6 +70,11 @@ impl UnitRegistersMatmulMicrokernel {
         self.plan.block
     }
 
+    /// The dimensions its block lies along.
+    pub fn dimensions(&self) -> MatmulDimensions {
+        self.plan.dimensions
+    }
+
     /// 32-bit registers one unit keeps its block in: its accumulator, and one step's rows of the
     /// lhs and columns of the rhs.
     ///
@@ -93,6 +102,21 @@ impl UnitRegistersMatmulMicrokernel {
     ///   before, as an attention score is by its softmax, opens on `software_matmul`.
     pub fn drained_software_matmul(&self) -> SoftwareMatmul {
         Self::register_budget().partials()
+    }
+
+    /// [`drained_software_matmul`](Self::drained_software_matmul) while its partials leave the unit
+    /// registers to read its operands in, [`software_matmul`](Self::software_matmul) past that.
+    ///
+    /// # Assumptions
+    ///
+    /// - `drained_software_matmul`'s.
+    pub fn widest_software_matmul(&self) -> SoftwareMatmul {
+        let block = self.block();
+        let partials = block.rows.get() * block.columns.get() * block.depth.get();
+        match partials <= MAX_PARTIAL_COUNT as usize {
+            true => self.drained_software_matmul(),
+            false => self.software_matmul(),
+        }
     }
 
     /// The block alone, `rows × columns` of the output with every contracted axis left whole, for
@@ -237,7 +261,7 @@ fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading};
+    use crate::matmul::{MatmulDestination, MatmulReading};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::matmul_dimensions::{KI, MI, NI};

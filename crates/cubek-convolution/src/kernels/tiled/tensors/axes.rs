@@ -16,13 +16,17 @@ pub struct Axis {
 impl Axis {
     /// `tensor` with its axes rewritten by `rewrite`.
     ///
-    /// # Assumptions
+    /// # Errors
     ///
-    /// `tensor` is not tiled.
+    /// [`ConvDecline::PermutedTiled`], where `tensor` is tiled: its shape and strides alone do not
+    /// state its axes.
     pub fn rewrite(
         mut tensor: TensorBinding,
         rewrite: impl FnOnce(&mut Vec<Axis>),
-    ) -> TensorBinding {
+    ) -> Result<TensorBinding, Decline> {
+        if tensor.tiling.is_tiled() {
+            return Err(ConvDecline::PermutedTiled.into());
+        }
         let mut axes: Vec<_> = (tensor.shape.iter())
             .zip(tensor.strides.iter())
             .map(|(&extent, &stride)| Self { extent, stride })
@@ -32,19 +36,7 @@ impl Axis {
             axes.iter().map(|axis| (axis.extent, axis.stride)).unzip();
         tensor.shape = Shape::from(shape);
         tensor.strides = Strides::new(&strides);
-        tensor
-    }
-
-    /// Refuses a tiled `tensor`, whose axes shape and strides alone do not state.
-    ///
-    /// # Errors
-    ///
-    /// [`ConvDecline::PermutedTiled`], where `tensor` is tiled.
-    pub fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
-        match tensor.tiling.is_tiled() {
-            true => Err(ConvDecline::PermutedTiled.into()),
-            false => Ok(()),
-        }
+        Ok(tensor)
     }
 
     /// This axis cut into `count` groups: the groups' axis, then one group's.
@@ -80,14 +72,13 @@ pub fn split_channels(
     let ConvGrouping::Grouped(groups) = grouping else {
         return Ok(tensor);
     };
-    Axis::refuse_tiled(&tensor)?;
     let axis = match axis {
         ChannelAxis::First => 0,
         ChannelAxis::Last => tensor.shape.len() - 1,
     };
-    Ok(Axis::rewrite(tensor, |axes| {
+    Axis::rewrite(tensor, |axes| {
         axes.splice(axis..=axis, axes[axis].cut(groups));
-    }))
+    })
 }
 
 /// `tensor` with its dims listed in the order of `order`.
@@ -97,7 +88,7 @@ pub fn split_channels(
 /// [`ConvDecline::PermutedTiled`], where the dims move and `tensor` is tiled.
 fn permute(
     order: ViewOrder,
-    mut tensor: TensorBinding,
+    tensor: TensorBinding,
     spatial_dims: SpatialDimCount,
     grouping: ConvGrouping,
 ) -> Result<TensorBinding, Decline> {
@@ -105,10 +96,9 @@ fn permute(
     if buffer_dims.iter().copied().eq(0..tensor.shape.len()) {
         return Ok(tensor);
     }
-    Axis::refuse_tiled(&tensor)?;
-    tensor.shape = Shape::from(order.view(spatial_dims, grouping, &tensor.shape));
-    tensor.strides = Strides::new(&order.view(spatial_dims, grouping, &tensor.strides));
-    Ok(tensor)
+    Axis::rewrite(tensor, |axes| {
+        *axes = order.view(spatial_dims, grouping, axes);
+    })
 }
 
 /// `tensor`, the `operand` of the operation in its own layout, with its channels split by group
@@ -135,7 +125,7 @@ pub fn rhs_view(roles: &ConvRoles, rhs: TensorBinding) -> Result<TensorBinding, 
 }
 
 /// `out`, a tensor of the operation's output in its own layout, with its dims listed in the order
-/// of [`ConvRoles::free`].
+/// of [`ConvRoles::out`].
 ///
 /// # Errors
 ///

@@ -787,19 +787,13 @@ mod cube_units {
         conv_3d_stride_2: conv32(2, (16, 12), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
     }
 
-    /// Every setting the device lists, over boxes the output does not
-    /// fill.
+    /// Every setting the device lists, over boxes the output does not fill.
     fn every_listed_setting(pass: Pass) {
-        let client = client();
+        let settings = CubeUnitsConvSettings::list(&Hardware::from_client(&client()));
+        let strategies = (settings.into_iter())
+            .map(|settings| Strategy::Tile(ConvRoutineKind::CubeUnits(Some(settings))));
         let conv = conv32(2, (20, 24), [9, 11], [3, 3], SAME);
-        let mut served = 0;
-        for settings in CubeUnitsConvSettings::list(&Hardware::from_client(&client)) {
-            let strategy = Strategy::Tile(ConvRoutineKind::CubeUnits(Some(settings)));
-            let scope = Convolves::new(ByStrategy(strategy), Declines::AsItStates);
-            let attempt = scope.attempt(&client, &ConvCase { conv, pass });
-            served += usize::from(attempt.map(|outcome| outcome.enforce()).is_ok());
-        }
-        assert!(served > 0, "no listed setting serves {pass:?}");
+        check_every(strategies, ConvCase { conv, pass });
     }
 
     #[test]
@@ -864,22 +858,13 @@ mod split_weight_grad {
     /// of channels that fill the widest lines.
     #[test]
     fn every_listed_split_matches_in_half_precision() {
-        let client = client();
+        let splits = SplitWeightGrad::list(&Hardware::from_client(&client()));
         let conv = conv(8, (64, 32), [16, 18], [3, 3], SAME).values(Values::SixtyFourths);
-        let mut served = 0;
-        for split in SplitWeightGrad::list(&Hardware::from_client(&client)) {
-            let strategy = ByStrategy(Strategy::SplitTile(split));
-            let scope = Convolves::new(strategy, Declines::AsItStates);
-            let attempt = scope.attempt(
-                &client,
-                &ConvCase {
-                    conv,
-                    pass: BackwardWeight,
-                },
-            );
-            served += usize::from(attempt.map(|outcome| outcome.enforce()).is_ok());
-        }
-        assert!(served > 0, "no listed split serves the weight gradient");
+        let case = ConvCase {
+            conv,
+            pass: BackwardWeight,
+        };
+        check_every(splits.into_iter().map(Strategy::SplitTile), case);
     }
 
     #[test]
@@ -891,6 +876,19 @@ mod split_weight_grad {
             conv,
         );
     }
+}
+
+/// Holds `case` to the reference through each of `strategies` that serves it, one at least.
+fn check_every<const N: usize>(strategies: impl Iterator<Item = Strategy>, case: ConvCase<N>) {
+    let client = client();
+    let served = strategies
+        .filter(|strategy| {
+            let scope = Convolves::new(ByStrategy(strategy.clone()), Declines::AsItStates);
+            let attempt = scope.attempt(&client, &case);
+            attempt.map(|outcome| outcome.enforce()).is_ok()
+        })
+        .count();
+    assert!(served > 0, "no listed strategy serves the convolution");
 }
 
 fn client() -> Client {

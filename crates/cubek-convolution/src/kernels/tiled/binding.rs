@@ -1,6 +1,6 @@
 use super::tensors::ConvOperands;
 use super::tensors::axes::Axis;
-use super::{ConvPhasing, ConvProblem, ConvTensors};
+use super::{ConvPhasing, ConvProblem, ConvRoles, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::{Boundary, Write};
@@ -71,24 +71,49 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
         .collect()
 }
 
-/// `operand` and the `labels` of its axes, its last axis moved to `axis`.
-///
-/// # Assumptions
-///
-/// - `operand` has one axis a label, and `axis` is one of them.
-///
-/// # Errors
-///
-/// [`ConvDecline::PermutedTiled`](super::ConvDecline::PermutedTiled), where `operand` is tiled.
-fn last_axis_at(
-    axis: usize,
-    operand: TensorBinding,
-    mut labels: Vec<Dimension>,
-) -> Result<(TensorBinding, Vec<Dimension>), Decline> {
-    Axis::refuse_tiled(&operand)?;
-    labels[axis..].rotate_right(1);
-    let operand = Axis::rewrite(operand, |axes| axes[axis..].rotate_right(1));
-    Ok((operand, labels))
+/// The output's buffer and the labels of its axes, in the order a kernel walks them.
+struct OutputView {
+    pub buffer: TensorBinding,
+    /// The dimension of each axis, a flattened one's named once a piece: an Arrival Usage.
+    pub axes: Vec<Dimension>,
+    /// The dimensions the axes address, each once: an Arrival Usage.
+    pub coordinates: Vec<Dimension>,
+}
+
+impl OutputView {
+    /// `buffer`, stored as `roles` list it, viewed with `last` as its last axis: as stored, or its
+    /// last two axes exchanged.
+    ///
+    /// # Assumptions
+    ///
+    /// `last` is one of the last two dimensions of [`ConvRoles::out`].
+    fn ending_with(
+        last: Dimension,
+        buffer: TensorBinding,
+        roles: &ConvRoles,
+    ) -> Result<Self, Decline> {
+        let mut axes = roles.out_axes();
+        let mut coordinates: Vec<_> = roles.out_coordinates().collect();
+        if axes.last() == Some(&last) {
+            return Ok(Self {
+                buffer,
+                axes,
+                coordinates,
+            });
+        }
+        exchange_last_two(&mut axes);
+        exchange_last_two(&mut coordinates);
+        Ok(Self {
+            buffer: Axis::rewrite(buffer, |axes| exchange_last_two(axes))?,
+            axes,
+            coordinates,
+        })
+    }
+}
+
+fn exchange_last_two<T>(axes: &mut [T]) {
+    let last = axes.len() - 1;
+    axes.swap(last - 1, last);
 }
 
 impl ConvBinding {
@@ -156,8 +181,7 @@ impl ConvBinding {
     ///
     /// # Errors
     ///
-    /// A width the binding cannot serve one of the operands at, or a tiled output `prepared` writes
-    /// transposed.
+    /// A width the binding cannot serve one of the operands at.
     pub fn bind(
         launcher: Launcher,
         operands: ConvOperands,
@@ -195,11 +219,7 @@ impl ConvBinding {
             false => input.with_boundaries(&problem.input_edges())?,
         };
         let phased = roles.phasing != ConvPhasing::Whole;
-        let (rhs_axes, out_axes) = (roles.rhs_axes(), roles.out_axes());
-        let (out_buffer, out_axes) = match Self::is_transposed(prepared) {
-            true => last_axis_at(out_axes.len() - 2, operands.out, out_axes)?,
-            false => (operands.out, out_axes),
-        };
+        let rhs_axes = roles.rhs_axes();
         let weight = launcher.arg(operands.rhs, rhs.bound());
         let weight = match phased {
             true => weight.gathered(problem.phased_weight_projection()),
@@ -211,15 +231,19 @@ impl ConvBinding {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
-        let out = launcher.arg(out_buffer, problem.elements.out);
+        let columns = roles.dimensions().n;
+        let last = prepared.output_lined_along().unwrap_or(columns);
+        let view = OutputView::ending_with(last, operands.out, &roles)?;
+        let out = launcher.arg(view.buffer, problem.elements.out);
         let mut out = match phased {
             true => out.gathered(problem.phased_output_projection()),
-            false => out.dimensions(&out_axes),
+            false => out.dimensions(&view.axes),
         }
         .vectorize(out_width)
         .build()?;
-        let masked: Vec<_> = roles
-            .out_coordinates()
+        let masked: Vec<_> = view
+            .coordinates
+            .into_iter()
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
         out = match prepared.masks_out() && !out.spec().is_checked() {
@@ -246,18 +270,5 @@ impl ConvBinding {
             out,
             bias: bias.map(|bias| bias.arg()),
         })
-    }
-}
-
-impl ConvBinding {
-    /// Whether `prepared`'s kernel multiplies the transposed problem, so it writes the output
-    /// transposed.
-    fn is_transposed(prepared: &PreparedLaunch) -> bool {
-        match prepared.blueprint().node_at(0) {
-            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node))) => {
-                node.is_transposed
-            }
-            _ => false,
-        }
     }
 }

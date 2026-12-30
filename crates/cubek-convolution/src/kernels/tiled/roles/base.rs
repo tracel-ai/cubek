@@ -43,6 +43,8 @@ pub struct ConvRoles {
     /// The dimensions the rhs is bound by, in the order the instruction reads them. A phase
     /// dimension is not an axis of its buffer: a tap axis is addressed by a phase and a tap.
     pub rhs: Vec<Dimension>,
+    /// The free dimensions in the order the output is stored in, its contiguous one last.
+    pub out: Vec<Dimension>,
     /// The order the rhs's view lists the dims of its buffer in, as split by group.
     pub rhs_order: ViewOrder,
     /// The order the output's view lists the dims of its buffer in.
@@ -141,6 +143,7 @@ impl ConvRoles {
         self.space = flatten(&self.space);
         self.lhs = flatten(&self.lhs);
         self.rhs = flatten(&self.rhs);
+        self.out = flatten(&self.out);
         self.flatten = ConvFlatten::Flattened;
         self
     }
@@ -166,16 +169,16 @@ impl ConvRoles {
         })
     }
 
-    /// The dimensions the output is addressed by: [`Self::free`] without the phases, [`P`] once
+    /// The dimensions the output is addressed by: [`Self::out`] without the phases, [`P`] once
     /// where it flattens the output axes.
     pub fn out_coordinates(&self) -> impl Iterator<Item = Dimension> + '_ {
-        self.without_phases(self.free.in_order())
+        self.without_phases(self.out.iter().copied())
     }
 
-    /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases, [`P`]
+    /// The dimensions of the output buffer's own axes: [`Self::out`] without the phases, [`P`]
     /// once for each output axis it flattens, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {
-        self.pieces(self.without_phases(self.free.in_order()))
+        self.pieces(self.without_phases(self.out.iter().copied()))
     }
 
     /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
@@ -312,6 +315,7 @@ impl ConvRoles {
             contracted: ConvContractedDimensions::split(&contracted),
             lhs: [groups, &[B], &spatial.outs, &spatial.taps, &[CI]].concat(),
             rhs: [groups, &[CO], &spatial.taps, &[CI]].concat(),
+            out: free,
             rhs_order: ViewOrder::Stored,
             out_order: ViewOrder::GroupsFirst,
             inner: MatmulOperands {
@@ -353,6 +357,7 @@ impl ConvRoles {
             contracted: ConvContractedDimensions::split(&contracted),
             lhs: [&[B][..], &spatial.outs, &spatial.taps, &[G]].concat(),
             rhs: [&spatial.taps[..], &[G]].concat(),
+            out: free,
             rhs_order: ViewOrder::FiltersLast,
             out_order: ViewOrder::Stored,
             inner: MatmulOperands {
@@ -393,8 +398,9 @@ impl ConvRoles {
             contracted: ConvContractedDimensions::split(&contracted),
             lhs: [groups, &spatial.taps, &[B], &spatial.outs, &[CI]].concat(),
             rhs: [groups, &[B], &spatial.outs, &[CO]].concat(),
+            out: [groups, &spatial.taps, &[CO, CI]].concat(),
             rhs_order: ViewOrder::GroupsFirst,
-            out_order: ViewOrder::ChannelsOutLast,
+            out_order: ViewOrder::ChannelsOutAfterTaps,
             inner: MatmulOperands {
                 lhs: CI,
                 rhs: CO,
@@ -406,7 +412,7 @@ impl ConvRoles {
                 groups: spatial.groups(),
                 gathered: spatial.run(Lhs, 1),
                 channels_in: spatial.channels(Lhs),
-                channels_out: spatial.channels(Out),
+                channels_out: ViewDim::at(Out, split + spatial.spatial_dims.0),
                 kernel: spatial.run(Out, split),
                 out: spatial.run(Rhs, 1 + split),
             },
@@ -433,6 +439,7 @@ impl ConvRoles {
             contracted: ConvContractedDimensions::split(&contracted),
             lhs: [groups, &[B], &spatial.outs, &spatial.taps, &[CO]].concat(),
             rhs: [groups, &phases, &spatial.taps, &[CO, CI]].concat(),
+            out: free,
             rhs_order: ViewOrder::ChannelsOutAfterTaps,
             out_order: ViewOrder::GroupsFirst,
             inner: MatmulOperands {
@@ -657,13 +664,14 @@ mod tests {
         assert_eq!(weight.space, [B, oh, ow, rh, rw, CI, CO]);
         assert_eq!(weight.lhs, [rh, rw, B, oh, ow, CI]);
         assert_eq!(weight.rhs, [B, oh, ow, CO]);
+        assert_eq!(weight.out, [rh, rw, CO, CI]);
         assert_eq!(
             weight.rhs_order.buffer_dims(SpatialDimCount(2), whole),
             [0, 1, 2, 3]
         );
         assert_eq!(
             weight.out_order.buffer_dims(SpatialDimCount(2), whole),
-            [1, 2, 3, 0]
+            [1, 2, 0, 3]
         );
         assert_eq!(
             weight.inner,
@@ -745,7 +753,8 @@ mod tests {
         );
         assert_eq!(weight.rhs, [G, B, oh, ow, CO]);
         assert_eq!(weight.rhs_order.buffer_dims(dims, grouped), [3, 0, 1, 2, 4]);
-        assert_eq!(weight.out_order.buffer_dims(dims, grouped), [0, 2, 3, 4, 1]);
+        assert_eq!(weight.out, [G, rh, rw, CO, CI]);
+        assert_eq!(weight.out_order.buffer_dims(dims, grouped), [0, 2, 3, 1, 4]);
 
         let data = roles(BackwardData);
         assert_eq!(data.free.in_order().collect::<Vec<_>>(), [G, B, oh, ow, CI]);

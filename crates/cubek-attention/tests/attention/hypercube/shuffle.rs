@@ -8,6 +8,7 @@ use crate::attention::{
     DECODE, DECODE_WINDOWED, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
     DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
     DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
+    LOOKAHEADS,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -109,4 +110,18 @@ fn the_last_arrival_routine_adds_a_distance_bias() {
     forward.check(forward.at_its_lead(&DECODES_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_partial_routine_merged_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_last_arrival_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
 }

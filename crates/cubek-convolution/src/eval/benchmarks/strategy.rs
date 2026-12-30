@@ -3,11 +3,12 @@ use cubek_test_utils::CatalogEntry;
 use super::settings;
 use crate::{
     Strategy,
-    kernels::tiled::{ConvRoutineKind, CubeStagedConvSettings},
+    kernels::tiled::{ConvRoutineKind, CubeStagedConvSettings, SplitWeightGrad},
 };
 
 const PLANE_WINDOW_LABEL: &str = "Plane window, at the device's settings";
-const UNITS_LABEL: &str = "Cube units / first listed setting";
+const CUBE_UNITS_LABEL: &str = "Cube units / first listed setting that serves";
+const SPLIT_LABEL: &str = "Weight gradient split along its batch, on cube units";
 const FIRST_SERVED_LABEL: &str = "Cube staged / first listed setting that serves";
 
 /// The settings pinned, beside the row at the first setting that serves: the base setting at both
@@ -47,15 +48,26 @@ fn plane_window() -> CatalogEntry<Strategy> {
     CatalogEntry::new(strategy.to_string(), PLANE_WINDOW_LABEL, strategy)
 }
 
-/// The units' registers at the first of their settings that serves the convolution, which a device
-/// with no matrix instruction runs.
+/// The units' registers out of shared memory, at the first setting the device lists that serves.
 fn cube_units() -> CatalogEntry<Strategy> {
     let strategy = Strategy::Tile(ConvRoutineKind::CubeUnits(None));
-    CatalogEntry::new(strategy.to_string(), UNITS_LABEL, strategy)
+    CatalogEntry::new(strategy.to_string(), CUBE_UNITS_LABEL, strategy)
+}
+
+/// [`cube_units`], a weight gradient cut along its batch.
+fn split_on_cube_units() -> CatalogEntry<Strategy> {
+    let split = SplitWeightGrad::on(ConvRoutineKind::CubeUnits(None));
+    let strategy = Strategy::SplitTile(split);
+    CatalogEntry::new(strategy.to_string(), SPLIT_LABEL, strategy)
 }
 
 pub fn strategies() -> Vec<CatalogEntry<Strategy>> {
-    let mut strategies = vec![cube_staged(None), plane_window(), cube_units()];
+    let mut strategies = vec![
+        cube_staged(None),
+        cube_units(),
+        split_on_cube_units(),
+        plane_window(),
+    ];
     strategies.extend(
         PINNED
             .into_iter()

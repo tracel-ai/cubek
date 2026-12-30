@@ -636,7 +636,7 @@ mod tests {
         use crate::settings::{
             CubeContractSettings, CubeFillEngineKind, CubeShuffleStoreKind,
             CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
-            CubeUnitsContractSettings, CubeWindowedContractSettings, HypercubeCompositionSettings,
+            CubeWindowedContractSettings, HypercubeCompositionSettings,
             HypercubeTiledContractSettings, PlaneContractSettings, PlaneShuffleContractSettings,
             PlaneStageSettings, PlaneTileCastSettings, UnitCompositionSettings,
             UnitContractSettings,
@@ -646,7 +646,7 @@ mod tests {
         use cubek_microkernel::map::TranscendentalForm;
         use cubek_microkernel::matmul::cube::{
             CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
-            MatmulPlaneLayout, MatmulUnitLayout,
+            CubeUnitsMatmulMicrokernelSettings, MatmulPlaneLayout, MatmulUnitLayout,
         };
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
@@ -738,8 +738,8 @@ mod tests {
         let units_contract = |stage_step_count| {
             ScopeSettings::Cube(CubeCompositionSettings {
                 contract: Some(CubeWindowedContractSettings::Units(
-                    CubeUnitsContractSettings {
-                        block: UnitRegistersMatmulMicrokernelSettings::DOUBLE_ROWS,
+                    CubeUnitsMatmulMicrokernelSettings {
+                        unit: UnitRegistersMatmulMicrokernelSettings::DOUBLE_ROWS,
                         units: MatmulUnitLayout::new(8, 4),
                         planes: MatmulPlaneLayout::new(1, 2),
                         stage_step_count: NonZeroUsize::new(stage_step_count).unwrap(),

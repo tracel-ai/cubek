@@ -25,4 +25,4 @@ pub use staged_registers::{
     CubeStagedRegistersMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernelSettings,
     CubeStagedRegistersMatmulResolution, CubeStagedRegistersMatmulResolved, MatmulUnitLayout,
 };
-pub use units::CubeUnitsMatmulMicrokernel;
+pub use units::{CubeUnitsMatmulMicrokernel, CubeUnitsMatmulMicrokernelSettings};

@@ -84,7 +84,7 @@ pub fn cube_composition_kernel<
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
     let node_count = blueprint.step_count();
-    let storage = comptime!(blueprint.storage().clone());
+    let storage = blueprint.storage().clone();
 
     #[unroll]
     for node_index in 0..node_count {
@@ -325,22 +325,16 @@ fn run_cube_units<EA: Numeric, E: Numeric, D: ServedDestination>(
     #[comptime] storage: StageStorage,
 ) {
     let define!(EO) = elem_type_of::<E>();
-    let a = match node.is_transposed {
-        true => operands.input1_tile(partitioning),
-        false => operands.input0_tile(partitioning),
-    };
-    let b = match node.is_transposed {
-        true => operands.input0_tile(partitioning),
-        false => operands.input1_tile(partitioning),
-    };
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
     let bias = serve_bias_tile::<EO>(operands, partitioning, node.epilogue, node.bias_dims);
 
     for cube in partitioning {
         node.microkernel.runtime().matmul::<EA, D>(
             cube.walk(),
-            &a.at(&cube),
-            &b.at(&cube),
+            &input.at(&cube),
+            &rhs.at(&cube),
             served,
             &cube,
             storage.clone(),
