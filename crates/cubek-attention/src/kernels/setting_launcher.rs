@@ -2174,6 +2174,7 @@ mod tests {
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
                 binding.query_ends.map(RawTensorLaunch::u32),
+                binding.lookahead.map(RawTensorLaunch::u32),
                 &[binding.query_count, max_q_blocks, problem.key_count as u32],
                 binding.scale,
             );

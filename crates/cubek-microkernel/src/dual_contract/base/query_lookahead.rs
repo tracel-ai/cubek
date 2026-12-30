@@ -50,7 +50,7 @@ impl QueryLookahead {
         let mut reach = self.reach(q_origin, queries_end, cap);
         for j in 1..query_count {
             let next = self.reach(q_origin + j, queries_end, cap);
-            if comptime!(intersect) {
+            if intersect {
                 reach = reach.min(next);
             } else {
                 reach = reach.max(next);

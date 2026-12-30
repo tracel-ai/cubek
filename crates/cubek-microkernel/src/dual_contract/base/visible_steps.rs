@@ -1201,10 +1201,6 @@ fn window_start_limit(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a box of queries is described by scalars"
-)]
 fn query_box_key_span(
     attended: usize,
     seq_q: usize,
@@ -1249,10 +1245,6 @@ fn query_box_key_span(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a box of queries is described by scalars"
-)]
 fn visible_key_span(
     attended: usize,
     seq_q: usize,
@@ -1280,10 +1272,6 @@ fn visible_key_span(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a box of queries is described by scalars"
-)]
 fn seen_by_all_key_span(
     attended: usize,
     seq_q: usize,
