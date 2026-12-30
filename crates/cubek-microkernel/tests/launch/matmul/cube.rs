@@ -839,15 +839,16 @@ impl MatmulLaunch for CubeUnitsLaunch {
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, self.plane_width)?;
         let [lhs, rhs, out] = match self.storage {
-            CubeUnitsStorage::Transposed => {
-                let dimensions = MatmulOperands {
-                    lhs: &[K, M][..],
+            CubeUnitsStorage::Transposed => self.elements.bound_over(
+                &launcher,
+                [rhs, lhs, out],
+                MatmulOperands {
+                    lhs: &[K, M],
                     rhs: &[K, N],
                     out: &[N, M],
-                };
-                let swapped = [rhs, lhs, out];
-                (self.elements).bound_over(&launcher, swapped, dimensions, self.widths)
-            }
+                },
+                self.widths,
+            ),
             _ => (self.elements).bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths),
         };
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and

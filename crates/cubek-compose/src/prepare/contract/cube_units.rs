@@ -270,11 +270,8 @@ impl<'a> UnitsTiles<'a> {
     fn vectorization(&self) -> Vectorization<MatmulOperand> {
         let mut vectorization = Vectorization::new();
         self.microkernel.vectorize(&mut vectorization);
-        let lined = self
-            .specs
-            .dimensions
-            .of(self.microkernel.output_lined_along());
-        if !self.specs.is_direct_output() || self.specs.inner.out != lined {
+        let runs_along_lines = self.specs.inner.out == self.microkernel.output_lined_along();
+        if !self.specs.is_direct_output() || !runs_along_lines {
             vectorization.require(VectorRequirement::Elementwise {
                 operand: MatmulOperand::Out,
             });

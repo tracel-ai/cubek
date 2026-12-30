@@ -7,7 +7,7 @@ use cubecl::client::Client;
 use cubecl::ir::{AddressType, ElemType};
 use cubecl::prelude::{BufferArg, LaunchArg};
 use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand};
-use cubecl::tile::{Launcher, Space, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, Space, TileTensorLaunch};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::Grid;
@@ -24,6 +24,7 @@ use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
 use crate::plan::ExecutionPlan;
+use crate::planning::{ContractMicrokernel, MicrokernelNode};
 use crate::prepare::PreparedStage;
 use crate::prepare::cache::StageCacheResolver;
 use crate::prepare::contract::cube_staged::CubeStagedContractPreparer;
@@ -265,6 +266,17 @@ impl PreparedLaunch {
     /// overhang mask regardless of spatial extent.
     pub fn masks_out(&self) -> bool {
         self.inner.masks_out
+    }
+
+    /// Returns the dimension a contraction's output is to be bound with last, `None` where that is
+    /// the contraction's columns.
+    pub fn output_lined_along(&self) -> Option<Dimension> {
+        match self.blueprint().node_at(0) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node))) => {
+                Some(node.microkernel.output_lined_along())
+            }
+            _ => None,
+        }
     }
 
     /// Returns whether the prepared launch stores its output via TMA bulk tensor copies

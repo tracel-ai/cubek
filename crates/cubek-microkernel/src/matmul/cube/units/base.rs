@@ -1,9 +1,9 @@
 use super::microkernel::cube_units_microkernel;
 use crate::matmul::unit::UnitRegistersMatmulMicrokernel;
-use crate::matmul::{MatmulDim, MatmulLayout, MatmulOperand, MatmulWorkItem};
+use crate::matmul::{MatmulLayout, MatmulOperand, MatmulWorkItem};
 use cubecl::tile::launch::{ServedDestination, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Region, StageStorage, Tile, Walk};
+use cubecl::tile::{Dimension, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::microkernel::Microkernel;
 
@@ -44,11 +44,12 @@ impl CubeUnitsMatmulMicrokernel {
         self.is_transposed
     }
 
-    /// The dimension the lines of the output it writes run along.
-    pub fn output_lined_along(&self) -> MatmulDim {
+    /// The dimension the output it writes is lined along, which its tile lists last.
+    pub fn output_lined_along(&self) -> Dimension {
+        let dimensions = self.unit.dimensions();
         match self.is_transposed {
-            true => MatmulDim::M,
-            false => MatmulDim::N,
+            true => dimensions.m,
+            false => dimensions.n,
         }
     }
 

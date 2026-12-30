@@ -377,20 +377,19 @@ impl ContractSpecs {
                 ),
             });
             let innermost = self.inner.get(operand);
-            if operand == MatmulOperand::Lhs && self.underflows && partitioning.overhangs(innermost)
-            {
-                vectorization.require(VectorRequirement::Masked {
+            let underflows = operand == MatmulOperand::Lhs && self.underflows;
+            match underflows && partitioning.overhangs(innermost) {
+                true => vectorization.require(VectorRequirement::Masked {
                     operand,
                     extent: MaskedExtent::Unknown,
-                });
-                continue;
+                }),
+                false => StageExtractor::apply_overhang_masks(
+                    &mut vectorization,
+                    partitioning,
+                    innermost,
+                    &[operand],
+                ),
             }
-            StageExtractor::apply_overhang_masks(
-                &mut vectorization,
-                partitioning,
-                innermost,
-                &[operand],
-            );
         }
         self.elements.map(|operand, _| {
             vectorization.width(operand, |lined| hw.vector_ceiling(self.elements.get(lined)))
