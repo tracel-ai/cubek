@@ -5,7 +5,7 @@ use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Semiring, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{
     B, D, DV, DualContractCacheKind, DualContractOperands, DualContractReading,
@@ -15,11 +15,12 @@ use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMe
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::band::BandVisibility;
-use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
 use crate::planning::{ProblemNode, StagePlan};
 use crate::prepare::extract::{ExtractedOperand, StageExtractor};
+use crate::problem::{ElementaryProblem, MapOp};
 
 /// Decline when a dual-contraction problem has an empty batch, head, row, or feature extent.
 pub const DUAL_CONTRACT_EXTENT_EMPTY: Decline = Decline::Unserved {
@@ -181,16 +182,21 @@ impl DualContractSpecs {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] if `stage` does not match
-    /// `Contract(lhs, rhs0, [D]) -> Map* -> Reduce(OnlineSoftmax, [S]) -> Contract(probs, rhs1, [S])`
-    /// over canonical `[B, KV, G, Q, S, D, DV]` dimensions.
+    /// `Contract(lhs, rhs0, [D]) -> Mul(scalar)? -> BandMask? -> Reduce(OnlineSoftmax, [S])
+    /// -> Contract(probs, rhs1, [S])` over canonical `[B, KV, G, Q, S, D, DV]` dimensions, with the
+    /// second contraction's result as its only output.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let nodes = stage.problem.nodes();
-        let (score_idx, bridge_idx, value_idx) = find_dual_contract_spine(nodes)?;
+        let (score_idx, value_idx, visibility) =
+            find_dual_contract_spine(nodes, stage.problem.operands())?;
         let (Some((lhs_id, rhs0_id, _)), Some((_, rhs1_id, out_id))) =
             (nodes[score_idx].binary_io(), nodes[value_idx].binary_io())
         else {
             return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
         };
+        if !stage.problem.has_only_output(out_id) {
+            return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
+        }
 
         let extractor = StageExtractor::new(stage);
         let (lhs, lhs_b) = extract_bound_operand(&extractor, lhs_id, &[B, KV, G, Q, D])?;
@@ -198,10 +204,6 @@ impl DualContractSpecs {
         let (_, rhs1_b) = extract_bound_operand(&extractor, rhs1_id, &[B, KV, S, DV])?;
         let (_, out_b) = extract_bound_operand(&extractor, out_id, &[B, KV, G, Q, DV])?;
 
-        let visibility = nodes[score_idx + 1..bridge_idx]
-            .iter()
-            .find_map(|node| node.problem.band_visibility())
-            .unwrap_or(BandVisibility::All);
         let cache = extract_cache_layout(rhs0, rhs0_b);
         let queries = lhs
             .run_delimited()
@@ -446,42 +448,111 @@ fn extract_cache_layout(
     }
 }
 
-type SpineState = (Option<usize>, Option<usize>, Option<usize>);
+/// The part of the score chain that the nodes walked so far have formed.
+#[derive(Debug, Clone, Copy, Default)]
+struct Spine {
+    score: Option<usize>,
+    value: Option<usize>,
+    /// The scores as the last map of the chain left them.
+    scores: Option<TensorId>,
+    is_scaled: bool,
+    visibility: Option<BandVisibility>,
+    /// Output of the softmax over `scores`.
+    probs: Option<TensorId>,
+}
 
-fn find_dual_contract_spine(nodes: &[ProblemNode]) -> Result<(usize, usize, usize), Decline> {
-    let (score, bridge, value) = nodes
+fn find_dual_contract_spine(
+    nodes: &[ProblemNode],
+    operands: &[OperandSpec],
+) -> Result<(usize, usize, BandVisibility), Decline> {
+    let spine = nodes
         .iter()
         .enumerate()
-        .try_fold((None, None, None), step_spine)?;
-    match (score, bridge, value) {
-        (Some(s), Some(b), Some(v)) => Ok((s, b, v)),
+        .try_fold(Spine::default(), |spine, node| {
+            step_spine(operands, spine, node)
+        })?;
+    match (spine.score, spine.value) {
+        (Some(score), Some(value)) => Ok((
+            score,
+            value,
+            spine.visibility.unwrap_or(BandVisibility::All),
+        )),
         _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
     }
 }
 
 fn step_spine(
-    state: SpineState,
+    operands: &[OperandSpec],
+    spine: Spine,
     (idx, node): (usize, &ProblemNode),
-) -> Result<SpineState, Decline> {
-    let (score, bridge, value) = state;
-    match (&node.problem, score, bridge, value) {
-        (p, _, _, _) if p.as_map().is_some() => Ok(state),
-        (p, None, None, None) if p.as_contract().is_some_and(|c| c.dims == [D]) => {
-            Ok((Some(idx), None, None))
-        }
-        (p, Some(_), br, val)
-            if (br.is_some() || val.is_none())
-                && p.as_reduce().is_some_and(|r| {
-                    r.algebra == Algebra::OnlineSoftmax
-                        && r.dims == [S]
-                        && r.runtime_k_input.is_none()
-                }) =>
+) -> Result<Spine, Decline> {
+    let reads_scores = spine.scores.is_some() && node.inputs.first().copied() == spine.scores;
+    match &node.problem {
+        p if spine.scores.is_none() && is_sum_prod_over(p, D) => Ok(Spine {
+            score: Some(idx),
+            scores: node.sole_output(),
+            ..spine
+        }),
+        p if p.as_map() == Some(MapOp::Mul)
+            && !spine.is_scaled
+            && spine.visibility.is_none()
+            && spine.probs.is_none()
+            && is_scaling(node, spine.scores, operands) =>
         {
-            Ok((score, br.or(Some(idx)), val))
+            Ok(Spine {
+                is_scaled: true,
+                scores: node.sole_output(),
+                ..spine
+            })
         }
-        (p, Some(_), Some(_), None) if p.as_contract().is_some_and(|c| c.dims == [S]) => {
-            Ok((score, bridge, Some(idx)))
+        p if p.band_visibility().is_some()
+            && spine.visibility.is_none()
+            && spine.probs.is_none()
+            && reads_scores =>
+        {
+            Ok(Spine {
+                visibility: p.band_visibility(),
+                scores: node.sole_output(),
+                ..spine
+            })
+        }
+        p if spine.probs.is_none() && reads_scores && is_step_softmax(p) => Ok(Spine {
+            probs: node.sole_output(),
+            ..spine
+        }),
+        p if spine.value.is_none()
+            && is_sum_prod_over(p, S)
+            && spine.probs.is_some()
+            && node.inputs.first().copied() == spine.probs =>
+        {
+            Ok(Spine {
+                value: Some(idx),
+                ..spine
+            })
         }
         _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
     }
+}
+
+fn is_sum_prod_over(problem: &ElementaryProblem, dim: Dimension) -> bool {
+    problem
+        .as_contract()
+        .is_some_and(|c| c.semiring == Semiring::SumProd && c.dims == [dim])
+}
+
+fn is_step_softmax(problem: &ElementaryProblem) -> bool {
+    problem.as_reduce().is_some_and(|r| {
+        r.algebra == Algebra::OnlineSoftmax && r.dims == [S] && r.runtime_k_input.is_none()
+    })
+}
+
+fn is_scaling(node: &ProblemNode, scores: Option<TensorId>, operands: &[OperandSpec]) -> bool {
+    let is_scalar = |id| {
+        operands
+            .iter()
+            .any(|spec| spec.id == id && spec.dims.is_empty())
+    };
+    node.binary_io().is_some_and(|(lhs, rhs, _)| {
+        (Some(lhs) == scores && is_scalar(rhs)) || (Some(rhs) == scores && is_scalar(lhs))
+    })
 }
