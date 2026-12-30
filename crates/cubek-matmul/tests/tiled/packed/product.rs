@@ -24,7 +24,7 @@ use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::{bf16, f16};
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
-use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
+use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec, pitched_words};
 use crate::tiled::{RoutineProduct, upload, used_workspace, uses_workspace};
 
 /// Loose enough for a `bf16` output.
@@ -43,12 +43,20 @@ pub(crate) enum Stored {
     PackedScalesInWords { format: PackedFormat, seed: usize },
     /// A rhs `[n, k]` packed along `k` in `format`, seen through the transposed view `[k, n]` a
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
-    /// first dimension. Each row of scales is stored in `scale_pitch_bytes` bytes, dense when
-    /// `None`.
+    /// first dimension. Each row of scales is stored in `scale_pitch_bytes` bytes, and each row
+    /// of words in `word_pitch` words, dense when `None`.
     PackedViewedTransposed {
         format: PackedFormat,
         seed: usize,
         scale_pitch_bytes: Option<usize>,
+        word_pitch: Option<usize>,
+    },
+    /// An lhs `[m, k]` packed along `k` in `format`, each row of words stored in `word_pitch`
+    /// words.
+    PackedPitchedWords {
+        format: PackedFormat,
+        seed: usize,
+        word_pitch: usize,
     },
     /// A rhs `[k, n]` packed along `n` in `format`, each row's words and blocks running over its
     /// columns.
@@ -249,11 +257,23 @@ impl PackedProduct {
                 format,
                 seed,
                 scale_pitch_bytes,
+                word_pitch,
             } => Self::viewed_transposed(
                 client,
                 PackedSlabs::pitched(client, self.spec(operand, format, seed), scale_pitch_bytes)
                     .matrix(),
                 self.k,
+                word_pitch,
+            ),
+            Stored::PackedPitchedWords {
+                format,
+                seed,
+                word_pitch,
+            } => Self::pitched_word_rows(
+                client,
+                PackedSlabs::new(client, self.spec(operand, format, seed)).matrix(),
+                self.k,
+                word_pitch,
             ),
             Stored::PackedAlongN { format, seed } => {
                 PackedSlabs::new(client, self.spec_along_n(format, seed))
@@ -314,13 +334,46 @@ impl PackedProduct {
         )
     }
 
+    /// `matrix`, `[m, k]` packed along `k`, each row of its words stored in `word_pitch` words.
+    fn pitched_word_rows(
+        client: &Client,
+        matrix: StoredTensor,
+        k: usize,
+        word_pitch: usize,
+    ) -> StoredTensor {
+        let mut values = pitched_words(client, matrix.values(), word_pitch).into_binding();
+        values.shape[1] = k;
+        let mut scales = matrix.scales().cloned();
+        let block_scales = scales.next().expect("block scales");
+        StoredTensor::of_quantized(
+            client,
+            &Hardware::from_client(client),
+            values,
+            matrix.scheme().expect("packed matrix has scheme"),
+            block_scales,
+            scales.next(),
+            [M, K],
+        )
+        .expect("a packed matrix in padded rows reads as stored")
+    }
+
     /// `matrix`, `[n, k]` packed along `k`, as a framework's transpose restates it: bound as
-    /// `[k, n]` under swapped strides, its blocks and words along its first dimension.
-    fn viewed_transposed(client: &Client, matrix: StoredTensor, k: usize) -> StoredTensor {
+    /// `[k, n]` under swapped strides, its blocks and words along its first dimension, each row of
+    /// words stored in `word_pitch` words.
+    fn viewed_transposed(
+        client: &Client,
+        matrix: StoredTensor,
+        k: usize,
+        word_pitch: Option<usize>,
+    ) -> StoredTensor {
         let mut scheme = matrix.scheme().expect("packed matrix has scheme");
         scheme.swap_block_dims(2, 0, 1);
         scheme.store = QuantStore::PackedU32(1);
-        let mut values = matrix.values().transposed().into_binding();
+        let words = match word_pitch {
+            Some(pitch) => pitched_words(client, matrix.values(), pitch),
+            None => matrix.values().clone(),
+        };
+        let mut values = words.transposed().into_binding();
         values.shape[0] = k;
         let mut scales = matrix.scales().cloned();
         let block_scales = scales.next().expect("block scales").transposed();
@@ -368,6 +421,7 @@ impl PackedProduct {
                 Stored::Packed { format, seed }
                 | Stored::PackedScalesInWords { format, seed }
                 | Stored::PackedViewedTransposed { format, seed, .. }
+                | Stored::PackedPitchedWords { format, seed, .. }
                 | Stored::PackedInTiles { format, seed, .. }
                 | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,

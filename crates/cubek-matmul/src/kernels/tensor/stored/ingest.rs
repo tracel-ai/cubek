@@ -16,7 +16,7 @@ use cubecl::zspace::metadata::Metadata;
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::{self, TileOrder};
-use cubek_std::matmul_dimensions::K;
+use cubek_std::matmul_dimensions::{K, M};
 
 /// Constructs a packed [`StoredTensor`].
 pub fn new_packed(
@@ -101,14 +101,7 @@ pub fn of_quantized(
     if shape.rank() != 2 {
         return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
     }
-    let raw_words = stored_words(values, &scheme)?;
-    if !raw_words.is_nonoverlapping() {
-        return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
-    }
-    let words = raw_words.in_buffer_order();
-    if !words.is_contiguous() {
-        return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
-    }
+    let words = rows_of_words(hw, stored_words(values, &scheme)?, lined_at, dimensions)?;
     Ok(new_packed(
         words,
         scales_in_rows(client, block_scales)?,
@@ -245,6 +238,29 @@ fn stored_words(values: TensorBinding, scheme: &QuantScheme) -> Result<PlainTens
     }
 }
 
+/// `words`, a matrix over `dimensions` packed along the one at `lined_at`, as rows of words read
+/// where they lie. `prepare` sees no padding between rows, so padding a routine would break on is
+/// declined here: rows a load would straddle, and those of an lhs the TMA engine may fill from.
+fn rows_of_words(
+    hw: &Hardware,
+    words: PlainTensor,
+    lined_at: usize,
+    dimensions: [Dimension; 2],
+) -> Result<PlainTensor, Decline> {
+    let across_at = 1 - lined_at;
+    let (shape, strides) = (&words.binding().shape, &words.binding().strides);
+    let (rows, row) = (shape[across_at], shape[lined_at]);
+    let step = if rows > 1 { strides[across_at] } else { row };
+    let runs_along_lined = row <= 1 || strides[lined_at] == 1;
+    let line = hw.load_values(WORD).max(hw.vector_ceiling(WORD));
+    let filled_by_tma = dimensions[across_at] == M && hw.bulk_tensor_copy();
+    let padding_is_read = step.is_multiple_of(line) && !filled_by_tma;
+    if !words.is_nonoverlapping() || !runs_along_lined || (step != row && !padding_is_read) {
+        return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
+    }
+    Ok(words.viewed(Metadata::new([rows, row], [step, 1])))
+}
+
 /// Whether `outer_scales`, where `scheme` varies them by row, are not one for each row of the
 /// matrix of `shape` whose words run along its dimension `lined_at`.
 fn miscounts_rows(
@@ -321,7 +337,7 @@ mod tests {
     use cubecl::ir::FloatKind;
     use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
     use cubecl::std::tensor::TensorHandle;
-    use cubek_std::matmul_dimensions::{K, M};
+    use cubek_std::matmul_dimensions::N;
     use cubek_test_utils::client;
 
     #[test]
@@ -345,15 +361,15 @@ mod tests {
         assert_eq!(tight.binding().handle.offset_end, Some(0));
     }
 
-    /// The strides `of_quantized` binds four rows of eight NVFP4 scales at, handed `pitch_bytes`
-    /// apart.
-    fn bound_scale_strides(pitch_bytes: usize) -> Vec<usize> {
+    /// Four rows of 128 NVFP4 values and eight scales as `of_quantized` reads them, their words
+    /// `word_pitch` words apart and their scales `pitch_bytes` apart.
+    fn pitched_rows(word_pitch: usize, pitch_bytes: usize) -> Result<StoredTensor, Decline> {
         let client = client();
         let u8_elem = ElemType::UInt(UIntKind::U8);
-        let stored = StoredTensor::of_quantized(
+        StoredTensor::of_quantized(
             &client,
             &Hardware::from_client(&client),
-            PlainTensor::zeros(&client, &[4, 128], [16, 1], WORD).into_binding(),
+            PlainTensor::zeros(&client, &[4, 128], [word_pitch, 1], WORD).into_binding(),
             tile_order::nvfp4_row_scheme(),
             PlainTensor::zeros(&client, &[4, 8], [pitch_bytes, 1], u8_elem),
             Some(PlainTensor::zeros(
@@ -362,11 +378,72 @@ mod tests {
                 [1, 1],
                 ElemType::Float(FloatKind::F32),
             )),
-            [M, K],
+            [N, K],
         )
-        .expect("a packed matrix in rows");
+    }
+
+    /// The strides [`pitched_rows`] binds its scales at, its words dense.
+    fn bound_scale_strides(pitch_bytes: usize) -> Vec<usize> {
+        let stored = pitched_rows(16, pitch_bytes).expect("a packed matrix in rows");
         let scales = stored.scales().next().expect("block scales");
         scales.binding().strides.to_vec()
+    }
+
+    #[test]
+    fn pitched_rows_of_words_are_read_where_they_lie() {
+        let stored = pitched_rows(32, 8).expect("a packed matrix in pitched rows");
+        assert_eq!(stored.values().binding().strides.to_vec(), [32, 1]);
+        assert_eq!(stored.logical_meta([N, K]).strides.to_vec(), [32 * 8, 1]);
+    }
+
+    #[test]
+    fn rows_of_words_overlapping_or_splitting_a_load_decline() {
+        for word_pitch in [8, 17] {
+            let err = pitched_rows(word_pitch, 8).unwrap_err();
+            assert_eq!(err, PACKED_NOT_ONE_MATRIX_IN_ROWS, "{word_pitch} words");
+        }
+    }
+
+    #[test]
+    fn the_tma_engine_is_handed_no_padded_lhs() {
+        let h100 = cubek_std::devices::h100();
+        let read = |rows, dimensions| {
+            let words = PlainTensor::zeros(&client(), &[rows, 16], [24, 1], WORD);
+            rows_of_words(&h100, words, 1, dimensions).map(|words| words.row_step())
+        };
+        assert_eq!(read(4, [M, K]), Err(PACKED_NOT_ONE_MATRIX_IN_ROWS));
+        assert_eq!(read(4, [N, K]), Ok(Some(24)));
+        assert_eq!(read(1, [M, K]), Ok(Some(16)), "one row has no padding");
+    }
+
+    /// A view one word long down its packed dimension, whose strides alone say it is one row.
+    #[test]
+    fn rows_of_one_word_step_along_the_other_dimension() {
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        for (strides, step) in [([5, 1], 1), ([8, 1], 1), ([80, 16], 16)] {
+            let words = PlainTensor::zeros(&client, &[1, 5], strides, WORD);
+            let rows = rows_of_words(&hw, words, 0, [K, N]).expect("rows of one word");
+            assert_eq!(rows.shape().to_vec(), [5, 1]);
+            assert_eq!(rows.row_step(), Some(step));
+        }
+    }
+
+    #[test]
+    fn words_running_across_the_packed_dimension_decline() {
+        let client = client();
+        let float = ElemType::Float(FloatKind::F32);
+        let err = StoredTensor::of_quantized(
+            &client,
+            &Hardware::from_client(&client),
+            PlainTensor::zeros(&client, &[4, 128], [1, 4], WORD).into_binding(),
+            tile_order::nvfp4_row_scheme(),
+            PlainTensor::zeros(&client, &[4, 8], [8, 1], ElemType::UInt(UIntKind::U8)),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], float)),
+            [N, K],
+        )
+        .unwrap_err();
+        assert_eq!(err, PACKED_NOT_ONE_MATRIX_IN_ROWS);
     }
 
     #[test]

@@ -82,7 +82,7 @@ pub fn hypercube_composition_kernel<
     let aux0: ComptimeOption<Tile> = aux_out0.map(|tensor| tensor.tile_mut(&partitioning));
     let aux1: ComptimeOption<Tile> = aux_out1.map(|tensor| tensor.tile_mut(&partitioning));
     let node_count = blueprint.step_count();
-    let storage = comptime!(blueprint.storage().clone());
+    let storage = blueprint.storage().clone();
 
     #[unroll]
     for node_index in 0..node_count {
