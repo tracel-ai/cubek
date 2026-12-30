@@ -128,10 +128,11 @@ fn grouped_first(tensor: TensorBinding, count: usize) -> TensorBinding {
     })
 }
 
-/// A `[taps.., ci, co]` view of a gradient as `[1, co, taps.., ci]`.
+/// A `[taps.., co, ci]` view of a gradient as `[1, co, taps.., ci]`.
 fn filters_first(tensor: TensorBinding) -> TensorBinding {
     Axis::rewrite(tensor, |axes| {
-        axes.rotate_right(1);
+        let taps_and_filters = axes.len() - 1;
+        axes[..taps_and_filters].rotate_right(1);
         let span = axes[0].extent * axes[0].stride;
         axes.insert(
             0,
@@ -143,10 +144,13 @@ fn filters_first(tensor: TensorBinding) -> TensorBinding {
     })
 }
 
-/// The `[parts, co, taps.., ci]` gradients as the `[parts, taps.., ci, co]` a grouped weight
+/// The `[parts, co, taps.., ci]` gradients as the `[parts, taps.., co, ci]` a grouped weight
 /// gradient writes.
 fn filters_last(tensor: TensorBinding) -> TensorBinding {
-    Axis::rewrite(tensor, |axes| axes[1..].rotate_left(1))
+    Axis::rewrite(tensor, |axes| {
+        let channels_in = axes.len() - 1;
+        axes[1..channels_in].rotate_left(1)
+    })
 }
 
 #[cfg(test)]

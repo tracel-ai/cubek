@@ -1,11 +1,9 @@
 use super::tensors::ConvOperands;
-use super::tensors::axes::Axis;
 use super::{ConvPhasing, ConvProblem, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
-use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::{Boundary, Write};
 use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled};
-use cubecl::tile::{Dimension, Launcher, Partitioning, TileTensorLaunch};
+use cubecl::tile::{Launcher, Partitioning, TileTensorLaunch};
 use cubek_compose::{
     ContractMicrokernel, KernelOperandsLaunch, LaunchOperands, MicrokernelNode, PreparedLaunch,
 };
@@ -69,26 +67,6 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
         .iter()
         .map(|&dim| space.extent(dim) as u32)
         .collect()
-}
-
-/// `operand` and the `labels` of its axes, its last axis moved to `axis`.
-///
-/// # Assumptions
-///
-/// - `operand` has one axis a label, and `axis` is one of them.
-///
-/// # Errors
-///
-/// [`ConvDecline::PermutedTiled`](super::ConvDecline::PermutedTiled), where `operand` is tiled.
-fn last_axis_at(
-    axis: usize,
-    operand: TensorBinding,
-    mut labels: Vec<Dimension>,
-) -> Result<(TensorBinding, Vec<Dimension>), Decline> {
-    Axis::refuse_tiled(&operand)?;
-    labels[axis..].rotate_right(1);
-    let operand = Axis::rewrite(operand, |axes| axes[axis..].rotate_right(1));
-    Ok((operand, labels))
 }
 
 impl ConvBinding {
@@ -156,8 +134,7 @@ impl ConvBinding {
     ///
     /// # Errors
     ///
-    /// A width the binding cannot serve one of the operands at, or a tiled output `prepared` writes
-    /// transposed.
+    /// A width the binding cannot serve one of the operands at.
     pub fn bind(
         launcher: Launcher,
         operands: ConvOperands,
@@ -195,11 +172,7 @@ impl ConvBinding {
             false => input.with_boundaries(&problem.input_edges())?,
         };
         let phased = roles.phasing != ConvPhasing::Whole;
-        let (rhs_axes, out_axes) = (roles.rhs_axes(), roles.out_axes());
-        let (out_buffer, out_axes) = match Self::is_transposed(prepared) {
-            true => last_axis_at(out_axes.len() - 2, operands.out, out_axes)?,
-            false => (operands.out, out_axes),
-        };
+        let rhs_axes = roles.rhs_axes();
         let weight = launcher.arg(operands.rhs, rhs.bound());
         let weight = match phased {
             true => weight.gathered(problem.phased_weight_projection()),
@@ -211,7 +184,8 @@ impl ConvBinding {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
-        let out = launcher.arg(out_buffer, problem.elements.out);
+        let out = launcher.arg(operands.out, problem.elements.out);
+        let out_axes = roles.out_axes();
         let mut out = match phased {
             true => out.gathered(problem.phased_output_projection()),
             false => out.dimensions(&out_axes),
@@ -246,18 +220,5 @@ impl ConvBinding {
             out,
             bias: bias.map(|bias| bias.arg()),
         })
-    }
-}
-
-impl ConvBinding {
-    /// Whether `prepared`'s kernel multiplies the transposed problem, so it writes the output
-    /// transposed.
-    fn is_transposed(prepared: &PreparedLaunch) -> bool {
-        match prepared.blueprint().node_at(0) {
-            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node))) => {
-                node.is_transposed
-            }
-            _ => false,
-        }
     }
 }

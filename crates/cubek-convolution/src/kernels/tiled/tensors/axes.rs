@@ -135,7 +135,7 @@ pub fn rhs_view(roles: &ConvRoles, rhs: TensorBinding) -> Result<TensorBinding, 
 }
 
 /// `out`, a tensor of the operation's output in its own layout, with its dims listed in the order
-/// of [`ConvRoles::free`].
+/// of [`ConvRoles::out`].
 ///
 /// # Errors
 ///

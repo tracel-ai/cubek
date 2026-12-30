@@ -107,7 +107,7 @@ impl ConvLauncher {
         tensors: ConvTensors,
         pinned: Option<CubeUnitsConvSettings>,
     ) -> Result<(), Decline> {
-        let problem = tensors.problem().flattened_where_it_can();
+        let problem = tensors.problem().flattened_if_flattenable();
         let prepared = match pinned {
             Some(pinned) => {
                 PreparedLaunch::prepare_composable(hw, &problem, &pinned.to_scope_settings())
