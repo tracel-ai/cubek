@@ -30,20 +30,17 @@ use cubek_matmul::{
         routines::batch::simple::SimpleArgs,
     },
 };
-use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ConvolutionArgs, UnitStrategy,
     components::{
         ConvSetupError, ConvolutionOperation, ConvolutionParams, ConvolutionProblem,
         Dimensionality,
-        global::{
-            args::{RuntimeArgs, RuntimeArgsLaunch},
-            layout::{
-                Im2colLayout, Im2colLayoutLaunch, NhwcCheck, NhwcLayout, NhwcLayoutLaunch,
-                OutLayout, OutLayoutLaunch,
-            },
+        global::layout::{
+            Im2colLayout, Im2colLayoutLaunch, NhwcCheck, NhwcLayout, NhwcLayoutLaunch, OutLayout,
+            OutLayoutLaunch,
         },
     },
     routines::{Routine, simple::SimpleSyncStridedConv, unit::UnitConv},
@@ -77,11 +74,28 @@ pub enum PartialColumnOrder {
     SpatialLast,
 }
 
+/// Which matrix instruction computes a tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcceleratedTileKind {
+    #[default]
+    Cmma,
+    Mma,
+}
+
+impl From<AcceleratedTileKind> for TileMatmulKind {
+    fn from(kind: AcceleratedTileKind) -> Self {
+        match kind {
+            AcceleratedTileKind::Cmma => TileMatmulKind::Cmma,
+            AcceleratedTileKind::Mma => TileMatmulKind::Mma,
+        }
+    }
+}
+
 /// Tile implementation and partial column ordering for accelerated split weight gradients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AcceleratedSplitStrategy {
     /// Accelerated tile implementation used for each partial matrix.
-    pub tile_kind: crate::AcceleratedTileKind,
+    pub tile_kind: AcceleratedTileKind,
     /// Ordering of spatial taps and input channels in partial matrices.
     pub column_order: PartialColumnOrder,
 }
@@ -139,10 +153,7 @@ pub fn launch_accelerated<const N: usize>(
         SplitOptions {
             blueprint: |_: &MatmulProblem, _: &MatmulElems| {
                 cubek_matmul::routine::BlueprintStrategy::Inferred(SimpleArgs {
-                    tile_matmul: match strategy.tile_kind {
-                        crate::AcceleratedTileKind::Cmma => TileMatmulKind::Cmma,
-                        crate::AcceleratedTileKind::Mma => TileMatmulKind::Mma,
-                    },
+                    tile_matmul: strategy.tile_kind.into(),
                     multi_rows: false,
                 })
             },
@@ -215,7 +226,7 @@ fn launch_split<const N: usize, Rt, Build>(
     mut dtypes: MatmulElems,
 ) -> Result<(), ConvSetupError>
 where
-    Rt: Routine<Args = TensorArgs<RuntimeArgs>>,
+    Rt: Routine<Args = TensorArgs>,
     Build: FnOnce(
         &MatmulProblem,
         &MatmulElems,
@@ -245,10 +256,7 @@ where
     dtypes.acc_global = dtype;
     dtypes.acc_stage = dtype;
     dtypes.acc_register = dtype;
-    let op = ConvolutionOperation::BackwardWeight;
     let spatial_last = column_order == PartialColumnOrder::SpatialLast;
-    Rt::check_layout(MatmulOperand::Rhs, input.data(), dtypes.rhs_global, op)?;
-    Rt::check_layout(MatmulOperand::Lhs, out_grad.data(), dtypes.lhs_global, op)?;
     let (input, out_grad) = (input.into_data(), out_grad.into_data());
     let channels = input.shape[N + 1];
     let out_channels = out_grad.shape[N + 1];
@@ -303,7 +311,7 @@ where
         in_shape: input.shape[1..N + 1].into(),
         out_shape: out_grad.shape[1..N + 1].into(),
         padded_channels,
-        operation: op,
+        operation: ConvolutionOperation::BackwardWeight,
         dimensionality: match N {
             1 => Dimensionality::Dim1,
             2 => Dimensionality::Dim2,
@@ -366,21 +374,16 @@ where
     .into();
     matmul_problem.out_strides = partials.strides().into();
 
-    let settings = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::device_settings(
-        client,
-        vector_sizes,
-    );
+    let settings =
+        <Rt::MatmulRoutine as BatchMatmulRoutine<()>>::device_settings(client, vector_sizes);
     let strategy = (options.blueprint)(&matmul_problem, &dtypes);
-    let expand = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::expand_blueprint(
+    let expand = <Rt::MatmulRoutine as BatchMatmulRoutine<()>>::expand_blueprint(
         &matmul_problem,
         &settings,
         &strategy,
     )?;
-    let launch = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::prepare(
-        &matmul_problem,
-        &settings,
-        expand,
-    )?;
+    let launch =
+        <Rt::MatmulRoutine as BatchMatmulRoutine<()>>::prepare(&matmul_problem, &settings, expand)?;
     let blueprint = &launch.blueprint;
 
     type LhsLayout = Chain<Chain<NhwcLayout, Transpose<OutLayout>>, SplitKLayout>;
@@ -452,9 +455,12 @@ where
         ViewArg::new_tensor::<GlobalLayout>(partial_binding.into_tensor_arg(), layout),
         VirtualLayoutLaunch::new::<BatchLayout>(batch),
     );
-    let runtime = RuntimeArgsLaunch::new(per as u32, channels as u32, padded_channels as u32, op);
-    cubek_matmul::multi_level::launch_kernel::<TensorArgs<RuntimeArgs>, Rt::MatmulRoutine>(
-        client, inputs, output, runtime, launch,
+    cubek_matmul::multi_level::launch_kernel::<TensorArgs, Rt::MatmulRoutine>(
+        client,
+        inputs,
+        output,
+        (),
+        launch,
     )?;
 
     let elements = weight_grad.shape.iter().product::<usize>();

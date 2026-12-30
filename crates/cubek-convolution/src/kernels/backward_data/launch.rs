@@ -1,23 +1,24 @@
 use crate::{
-    backward_data::args::ConcreteArgs,
+    backward_data::args::{ConcreteArgs, ConcreteInputsFactory, ConcreteOutputFactory},
     components::{ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality},
-    kernels::backward_data::selector::launch_kernel_concrete,
     launch::ConvolutionArgs,
     routines::Routine,
 };
 use cubecl::{client::Client, prelude::*};
 use cubek_matmul::{
-    definition::{AvailableVectorSizes, MatmulElems, MatmulSetupError},
+    definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulVectorSizes},
+    multi_level::{
+        BatchMatmulRoutine,
+        args::{InputArg, OutputArg},
+    },
     routine::BlueprintStrategy,
 };
-use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 /// Backward-data dispatch helper.
 ///
 /// Called by `cubek_convolution::launch_ref` after the routine and
-/// blueprint-strategy have been resolved. Backward-data does not currently
-/// support the TMA reading strategy: requesting it here returns a setup error.
+/// blueprint-strategy have been resolved.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub(crate) fn launch_internal<const N_SPATIAL: usize, Rt: Routine>(
     client: &Client,
@@ -82,11 +83,6 @@ where
     let kernel_shape = &weights.shape()[1..dim_c];
     let out_shape = &out_grad.shape()[1..dim_c];
 
-    let op = ConvolutionOperation::BackwardData;
-
-    Rt::check_layout(MatmulOperand::Lhs, out_grad.data(), dtypes.lhs_global, op)?;
-    Rt::check_layout(MatmulOperand::Rhs, weights.data(), dtypes.rhs_global, op)?;
-
     let address_type = out_grad
         .required_address_type()
         .max(weights.required_address_type())
@@ -113,7 +109,7 @@ where
         out_channels: out_c,
 
         padded_channels: out_c,
-        operation: op,
+        operation: ConvolutionOperation::BackwardData,
 
         dimensionality,
         global_dtypes: dtypes.as_global_elems(),
@@ -177,12 +173,55 @@ where
     )
 }
 
-/// Returned by the unified `launch_ref` when the requested routine is not
-/// supported for backward-data. Currently only the TMA reading strategy is
-/// rejected.
-#[allow(dead_code)]
-pub(crate) fn unsupported_tma_error() -> ConvSetupError {
-    ConvSetupError::Matmul(MatmulSetupError::InvalidConfig(Box::new(
-        "Data backprop doesn't yet work with current TMA tiling strategy",
-    )))
+/// Plans the matmul of `problem`, then binds the tensors and launches it.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn launch_kernel_concrete<Args: ConcreteArgs<A>, A: BatchMatmulRoutine<()>>(
+    client: &Client,
+    out_grad: InputBinding,
+    weights: InputBinding,
+    in_grad: TensorBinding,
+    problem: ConvolutionProblem,
+    vector_sizes: MatmulVectorSizes,
+    blueprint_strategy: &BlueprintStrategy<A>,
+    dtypes: &MatmulElems,
+) -> Result<(), ConvSetupError> {
+    let mut view_vector_sizes = vector_sizes;
+
+    if let InputBinding::Quantized { scheme, .. } = out_grad {
+        view_vector_sizes.lhs *= scheme.num_quants();
+    }
+    if let InputBinding::Quantized { scheme, .. } = weights {
+        view_vector_sizes.rhs *= scheme.num_quants();
+    }
+
+    let device_settings = A::device_settings(client, view_vector_sizes);
+    let expand_info = A::expand_blueprint(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
+        blueprint_strategy,
+    )?;
+
+    let problem = Args::adjust_problem(client, problem, dtypes);
+    let launch_info = A::prepare(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
+        expand_info,
+    )?;
+
+    let input = <InputArg<Args> as ConcreteInputsFactory<A>>::create(
+        out_grad,
+        weights,
+        &launch_info.blueprint,
+        &problem,
+    );
+    let output = <OutputArg<Args> as ConcreteOutputFactory<A>>::create(
+        in_grad,
+        &launch_info.blueprint,
+        &problem,
+    );
+
+    let result =
+        cubek_matmul::multi_level::launch_kernel::<Args, A>(client, input, output, (), launch_info);
+
+    result.map_err(ConvSetupError::Matmul)
 }

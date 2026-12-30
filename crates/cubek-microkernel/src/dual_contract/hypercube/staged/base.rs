@@ -54,6 +54,8 @@ impl HypercubeStagedDualContractMicrokernel {
     ///   key step, `turn.cube_slot < splits`, every step of `turn` before its last lies wholly
     ///   inside `key` and `value`'s `S` run, and every step wholly inside `bias.seen_by_all` is
     ///   visible to every in-bounds query of the box.
+    /// - Every unit in the cube either terminates the launch or executes `sync_cube()` before
+    ///   re-entering this task or reusing its shared memory.
     ///
     /// # Guarantees
     ///
@@ -114,6 +116,8 @@ impl HypercubeStagedDualContractMicrokernel {
     ///   `turn.walk_start + turn.step_count <= partitioning.walk().total()`, every step of `turn`
     ///   before its last lies wholly inside `key` and `value`'s `S` run, and every step wholly
     ///   inside `bias.seen_by_all` is visible to every in-bounds query of the box.
+    /// - Every unit in the cube either terminates the launch or executes `sync_cube()` before
+    ///   re-entering this task or reusing its shared memory.
     ///
     /// # Guarantees
     ///
