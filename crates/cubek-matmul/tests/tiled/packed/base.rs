@@ -3,8 +3,8 @@
 
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::prelude::Scalar;
 use cubecl::prelude::TensorBinding;
+use cubecl::prelude::{CubeElement, Scalar};
 use cubecl::quant::scheme::{
     BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
 };
@@ -577,6 +577,24 @@ pub(crate) fn scale_column(
         padded[row * step] = scale;
     }
     upload(client, &[padded.len(), 1], &padded).viewed(Metadata::new([scales.len(), 1], [step, 1]))
+}
+
+/// `words`, dense rows of `u32`, stored `pitch` words apart as an allocator pads them, the padding
+/// set so a read that steps by the row's length answers wrong.
+pub(crate) fn pitched_words(client: &Client, words: &PlainTensor, pitch: usize) -> PlainTensor {
+    let [rows, row] = words.shape().dims::<2>();
+    assert!(pitch >= row, "a row pitch holds its row of words");
+    let bytes = client.read_one_unchecked_tensor(
+        words
+            .clone()
+            .into_binding()
+            .into_copy_descriptor(size_of::<u32>()),
+    );
+    let mut padded = vec![u32::MAX; rows * pitch];
+    for (at, words) in u32::from_bytes(&bytes).chunks(row).enumerate() {
+        padded[at * pitch..at * pitch + row].copy_from_slice(words);
+    }
+    upload(client, &[padded.len(), 1], &padded).viewed(Metadata::new([rows, row], [pitch, 1]))
 }
 
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
