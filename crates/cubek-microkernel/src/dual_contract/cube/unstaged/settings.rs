@@ -27,9 +27,9 @@ impl CubeUnstagedDualContractMicrokernelSettings {
     };
 
     /// The cube's settings worth trying, this lead first: a star off it, two and eight planes along
-    /// a head's keys, eight rows a plane,
-    /// thirty-two units on a key, four keys in flight, four heads a cube, and two planes along a
-    /// head's queries.
+    /// a head's keys, eight rows a plane, eight units on a key (at both the lead's and eight planes
+    /// along a head's keys), thirty-two units on a key, four keys in flight, four heads a cube, and
+    /// two planes along a head's queries.
     pub fn listed(self) -> Vec<Self> {
         let (lead, plane) = (self, self.plane);
         let count = |count: usize| NonZeroUsize::new(count).unwrap();

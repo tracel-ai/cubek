@@ -23,10 +23,9 @@ impl HypercubeUnstagedDualContractMicrokernelSettings {
     };
 
     /// The hypercube's settings worth trying, this lead first: every one of two, four and eight
-    /// rows a plane, eight and sixteen units on a key and two and
-    /// four keys in flight, a plane a cube; then four planes along a cube's run of the keys over
-    /// the same units and keys at two rows, four and eight planes at four rows, and four planes at
-    /// eight rows.
+    /// rows a plane, eight and sixteen units on a key and two and four keys in flight, a plane a
+    /// cube; then four planes along a cube's run of the keys over the same units and keys at two
+    /// rows, two, four and eight planes at four rows, and four planes at eight rows.
     ///
     /// A decode step's rows are its head group: two, four or eight query heads to a key head. A
     /// plane of four rows on a group of two spends half its arithmetic on rows that hold no query.
