@@ -164,6 +164,62 @@ impl HypercubeStagedDualContractMicrokernel {
             )
     }
 
+    /// As [`dual_contract_last_arrival`](Self::dual_contract_last_arrival) over a packed
+    /// end-to-end row run whose outer cube level sits above `[Q, S]` (`split_steps_packed_rows`),
+    /// clamping merged output and logsumexp rows to `run_queries`.
+    ///
+    /// # Assumptions
+    ///
+    /// - As [`dual_contract_last_arrival`](Self::dual_contract_last_arrival), with `partitioning`
+    ///   having one outer cube level `[B, KV, G]` above the `[Q, S]` walk and `run_queries` equal
+    ///   to the current sequence's query count.
+    ///
+    /// # Guarantees
+    ///
+    /// - Never reads or writes output/logsumexp rows at or past `run_queries` within the sequence's
+    ///   run; resets the box's arrival counter to zero once all active cubes complete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dual_contract_last_arrival_in_run<EA: Float, EV: Float, E: Float, N: Size>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        turn: InterleavedStepTurn,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        run_queries: usize,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        self.cube
+            .runtime()
+            .dual_contract_last_arrival_in_run::<EA, EV, E, N>(
+                partitioning,
+                out,
+                logsumexp,
+                query,
+                key,
+                value,
+                bias,
+                turn,
+                scale,
+                slot_out,
+                slot_max,
+                slot_sum,
+                arrivals,
+                run_queries,
+                splits,
+                storage,
+            )
+    }
+
     /// One cube's run of a box whose keys several cubes may walk in runs that follow each other:
     /// the cube walks its run with planes that read its stage, then, where it is the box's only
     /// holder, normalizes its planes' rows into the box's output, and each row's logsumexp where
