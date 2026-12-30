@@ -43,7 +43,8 @@ fn e4m3_unscale<EA: Float, E: Float, N: Size>() -> EA {
 fn decode_unscaled_elem<EA: Float, E: Float, N: Size>(values: Vector<E, N>) -> Vector<EA, N> {
     let repack = uses_e4m3_f16_repack::<EA, E, N>();
     if repack {
-        let nw = comptime!(N::value() / 4);
+        let n = N::value();
+        let nw = comptime!(n / 4);
         let halves = decode_e4m3_to_f16_interleaved::<E, N>(values);
         let mut out = Vector::<EA, N>::empty();
         #[unroll]
