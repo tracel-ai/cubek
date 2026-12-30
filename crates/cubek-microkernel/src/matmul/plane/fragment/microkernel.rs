@@ -43,6 +43,10 @@ pub fn plane_fragment_microkernel(
 }
 
 /// How a plane walks its steps of `K`.
+///
+/// Two operands in shared memory are read at runtime offsets, which lets the steps run in a loop:
+/// a smaller kernel to compile, and as fast unless the sum [prefers its steps
+/// unrolled](Tile::prefers_unrolled_steps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KWalk {
     /// Every step unrolled.
@@ -56,10 +60,11 @@ enum KWalk {
 
 impl KWalk {
     /// The walk of a product whose steps take `held` at its first coordinate, out of operands
-    /// laid over `a` and `b` into a sum over `sum`. `indexable` says both operands can be read at
-    /// a runtime offset, which a fragment in registers cannot.
-    fn new(held: Option<Dimension>, indexable: bool, a: &Space, b: &Space, sum: &Space) -> Self {
-        if !indexable {
+    /// laid over `a` and `b` into a sum over `sum`. `rolls` says both operands can be read at a
+    /// runtime offset, which a fragment in registers cannot, and that a loop of such reads is as
+    /// fast as the reads written out.
+    fn new(held: Option<Dimension>, rolls: bool, a: &Space, b: &Space, sum: &Space) -> Self {
+        if !rolls {
             return KWalk::Unrolled;
         }
 
@@ -110,9 +115,10 @@ fn walk_steps(
 ) {
     let (a_shared, b_shared) = (a.is_shared(), b.is_shared());
     let instruction = sum.sum_instruction();
+    let prefers_unrolled = sum.prefers_unrolled_steps();
     let walk = comptime!(KWalk::new(
         held,
-        a_shared && b_shared && instruction != Instruction::Wgmma,
+        a_shared && b_shared && instruction != Instruction::Wgmma && !prefers_unrolled,
         &a.space(),
         &b.space(),
         &sum.space()
