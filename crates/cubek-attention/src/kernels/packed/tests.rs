@@ -8,11 +8,9 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, HostDataVec, PackedVectors, TestInput, TestOutcome,
-    ValidationResult,
 };
 
 const SEQUENCES_COUNT: usize = 3;
@@ -363,15 +361,10 @@ fn attention_attending(
 }
 
 /// `kernel`'s read of the paged pool `kind` states, against the host's attention over the
-/// vectors each query sees through the table. A kernel that declines on this device, and a
-/// device without the committed plane width every packed reader runs on, report a skip.
+/// vectors each query sees through the table. A kernel that declines on this device reports a
+/// skip.
 fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
     let client: Client = cubecl::test_device().client();
-    let hw = Hardware::from_client(&client);
-    if let Err(decline) = hw.plane_dim() {
-        let why = format!("no packed reader runs on this device: {decline:?}");
-        return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-    }
     let pool = PagedPool::new();
     let (tensors, out) = paged_attention(&client, &pool, kind);
     match execute(AttentionStrategy::Specific(kernel), tensors) {
@@ -459,15 +452,10 @@ fn a_page_past_the_pool_reads_its_last_page() {
 /// Every reader of every case on the tensors `attend` states with a value past its range where
 /// told so, against the same within range
 /// ([`assert_past_reads_as_within`]).
-/// A device without the committed plane width every packed reader runs on reports a skip.
 fn check_past_reads(
     attend: impl Fn(&Client, PagedCaseKind, bool) -> (AttentionTensors, TensorHandle),
 ) {
     let client: Client = cubecl::test_device().client();
-    if let Err(decline) = Hardware::from_client(&client).plane_dim() {
-        let why = format!("no packed reader runs on this device: {decline:?}");
-        return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-    }
     for kind in PagedCaseKind::ALL {
         let readers: Vec<(String, AttentionStrategy)> = kind
             .readers()

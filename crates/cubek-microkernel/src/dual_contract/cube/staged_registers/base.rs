@@ -1,5 +1,5 @@
 use super::microkernel::cube_staged_registers_dual_contract_microkernel;
-use super::plan::{CubeStagedRegistersDualContractPlan, served};
+use super::plan::CubeStagedRegistersDualContractPlan;
 use super::settings::CubeStagedRegistersDualContractMicrokernelSettings;
 use crate::dual_contract::cube::CubePlaneLayout;
 use crate::dual_contract::{
@@ -8,7 +8,7 @@ use crate::dual_contract::{
     VisibleSteps,
 };
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::stage::{RingRoom, RingShape};
 use cubecl::tile::{Levels, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -42,6 +42,9 @@ pub struct CubeStagedRegistersDualContractMicrokernel {
     /// The room its ring of keys and values is laid out in.
     #[cube(comptime)]
     room: RingRoom,
+    /// The engine the tile fills its stages of keys and values with on its device.
+    #[cube(comptime)]
+    engine: CopyEngine,
 }
 
 #[cube]
@@ -138,7 +141,8 @@ impl CubeStagedRegistersDualContractMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Counts every byte its [`dual_contract`](Self::dual_contract) task declares in shared memory.
+    /// - Counts every byte its [`dual_contract`](Self::dual_contract) task declares in shared
+    ///   memory, less what aligns one declaration after another.
     pub fn shared_memory(&self, hw: &Hardware, item: &DualContractWorkItem) -> usize {
         self.held_across_walk(hw, item) + self.ring(hw, item).bytes()
     }
@@ -157,7 +161,8 @@ impl Microkernel for CubeStagedRegistersDualContractMicrokernel {
     type CubeSpace = Space;
 
     const DECLINE: &'static str = "a cube staging for its units' registers asks nothing of the \
-         instructions, and contracts a head and a value dim of at least one";
+         instructions, and contracts a head dim of at least one and a value dim from one to 512, \
+         which its units unroll";
 
     /// Its [`RACED`](CubeStagedRegistersDualContractMicrokernelSettings::RACED) cubes, the same on
     /// every device.
@@ -213,15 +218,14 @@ impl DualContractMicrokernel for CubeStagedRegistersDualContractMicrokernel {
 
     /// A side of the cache narrower than the query in the query's element.
     fn served(&self, item: &DualContractWorkItem) -> DualContractWorkItem {
-        served(item)
+        item.cache_widened_to_query()
     }
 }
 
 impl CubeStagedRegistersDualContractMicrokernel {
     /// Whether a cube of `hw` holds its units and its shared memory.
     fn fits(&self, hw: &Hardware, item: &DualContractWorkItem) -> bool {
-        self.plan.layout.planes() * self.plan.unit_count
-            <= hw.properties.hardware.max_units_per_cube as usize
+        self.plan.cube_unit_count() <= hw.properties.hardware.max_units_per_cube as usize
             && self.shared_memory(hw, item) <= hw.shared_memory_budget()
     }
 
@@ -237,9 +241,10 @@ impl CubeStagedRegistersDualContractMicrokernel {
                 stage_bytes: 0,
                 budget_bytes: 0,
             },
+            engine: CopyEngine::Units,
         };
-        let stage_bytes = unplaced
-            .staged_cache(hw, item)
+        let cache = unplaced.staged_cache(hw, item);
+        let stage_bytes = cache
             .iter()
             .map(|side| side.bytes(hw, OperandSource::Direct, &unplaced.cache_storage()))
             .sum();
@@ -252,6 +257,7 @@ impl CubeStagedRegistersDualContractMicrokernel {
                 stage_bytes,
                 budget_bytes,
             },
+            engine: StagedOperand::stage_engine(&cache),
         }
     }
 
@@ -266,28 +272,35 @@ impl CubeStagedRegistersDualContractMicrokernel {
         ]))
     }
 
-    /// Its stages of keys and values of `item`, each decoded by its fill where the plan says, moved
-    /// by the engine the tile chooses for it on `hw`.
-    fn staged_cache(&self, hw: &Hardware, item: &DualContractWorkItem) -> [StagedOperand; 2] {
-        let [key, value] = served(item).stage(self.plan.stage_key_count, CacheOrder::AS_STORED);
+    /// Its stages of keys and values of `item`, each decoded by its fill where the plan says.
+    fn staged_sides(&self, item: &DualContractWorkItem) -> [StagedOperand; 2] {
+        let [key, value] = item
+            .cache_widened_to_query()
+            .stage(self.plan.stage_key_count, CacheOrder::AS_STORED);
         let side = |operand: StagedOperand, stored: ElemType, decodes: bool| {
             let operand = match decodes {
                 true => StagedOperand {
                     element: self.plan.decoded,
                     ..operand.decoded_by_fill(stored.size_bits())
-                },
+                }
+                .without_register_fetch(),
                 false => operand,
             };
-            let operand = match item.cache {
+            match item.cache {
                 DualContractCacheKind::Pages { .. } => operand.without_register_fetch(),
                 DualContractCacheKind::Sequences | DualContractCacheKind::Packed => operand,
-            };
-            operand.moved_on(hw)
+            }
         };
         [
             side(key, item.elements.rhs0, self.plan.decodes_keys),
             side(value, item.elements.rhs1, self.plan.decodes_values),
         ]
+    }
+
+    /// [`staged_sides`](Self::staged_sides), each moved by the engine the tile chooses for it on
+    /// `hw`.
+    fn staged_cache(&self, hw: &Hardware, item: &DualContractWorkItem) -> [StagedOperand; 2] {
+        self.staged_sides(item).map(|side| side.moved_on(hw))
     }
 
     /// How the tile lays out its ring of keys and values of `item` on `hw`.
@@ -299,26 +312,27 @@ impl CubeStagedRegistersDualContractMicrokernel {
     /// Bytes of shared memory one cube holds from its first stage to its last: its staged query, the
     /// window of its scores and the one of its rows' factors.
     fn held_across_walk(&self, hw: &Hardware, item: &DualContractWorkItem) -> usize {
-        let bytes = |operand: StagedOperand| {
-            let storage = self.plan.storage(&operand.space);
-            operand.bytes(hw, OperandSource::Direct, &storage)
-        };
         let (heads, queries) = (self.plan.layout.heads, self.plan.query_count());
-        let scores = StagedOperand::new(item.sum, self.plan.score_space(), Q);
+        let query = item.staged_query(heads, queries);
+        let scores = StagedOperand::new(item.sum, self.plan.score_space(), S);
         let factors = StagedOperand::new(item.sum, Space::new(&[(G, heads), (Q, queries)]), Q);
-        [item.staged_query(heads, queries), scores, factors]
-            .map(bytes)
-            .into_iter()
-            .sum()
+        [
+            (self.plan.storage(&query.space), query),
+            (self.plan.storage(&scores.space), scores),
+            (StageStorage::STRIDED, factors),
+        ]
+        .into_iter()
+        .map(|(storage, operand)| operand.bytes(hw, OperandSource::Direct, &storage))
+        .sum()
     }
 
     /// 32-bit registers one unit of `planes` keeps its work in, beside its share of a stage's fill.
     fn registers(&self, item: &DualContractWorkItem, planes: CubePlanes) -> u32 {
         let units = planes.count * planes.width;
-        let fill = served(item)
-            .stage(self.plan.stage_key_count, CacheOrder::AS_STORED)
+        let fill = self
+            .staged_sides(item)
             .into_iter()
-            .map(|side| side.fill_registers(units))
+            .map(|side| side.filled_by(self.engine).fill_registers(units))
             .fold(FillRegisters::default(), FillRegisters::beside);
         self.plan.registers_per_unit() + fill.in_ring(self.ring_shape()) as u32
     }
@@ -337,13 +351,12 @@ impl CubeStagedRegistersDualContractMicrokernel {
     /// read back from it, beside what they read once from the buffers.
     fn staging(&self, item: &DualContractWorkItem, cube_space: &Space) -> CubeStaging {
         let plan = &self.plan;
-        let served = served(item);
+        let served = item.cache_widened_to_query();
         let mut staging = self.staging_count(item).staging(item, cube_space);
         let stages = staging.stages;
-        let units = plan.layout.planes() * plan.unit_count;
         let bytes = |values: usize, element: ElemType| (values * element.size()) as u64;
 
-        let rows = plan.layout.planes() * plan.unit_count;
+        let units = plan.cube_unit_count();
         let staged = bytes(
             plan.stage_key_count * plan.head_dim_count,
             served.elements.rhs0,
@@ -351,7 +364,7 @@ impl CubeStagedRegistersDualContractMicrokernel {
             plan.stage_key_count * plan.value_dim_count,
             served.elements.rhs1,
         );
-        let window = bytes(rows * plan.stage_key_count, item.sum);
+        let window = bytes(units * plan.stage_key_count, item.sum);
 
         let scored = bytes(
             plan.units_along_keys * plan.head_dim_count,
@@ -366,8 +379,8 @@ impl CubeStagedRegistersDualContractMicrokernel {
                 served.elements.rhs1,
             );
 
-        staging.shared_writes =
-            stages * (staged + 2 * window) + bytes(rows * plan.head_dim_count, served.elements.lhs);
+        staging.shared_writes = stages * (staged + 2 * window)
+            + bytes(units * plan.head_dim_count, served.elements.lhs);
         staging.shared_reads = stages * (units as u64 * (scored + summed) + window);
         staging
     }
@@ -375,24 +388,11 @@ impl CubeStagedRegistersDualContractMicrokernel {
     /// What one cube reads of each operand: its box of the query and every key and value of its
     /// walk, once for all its planes.
     fn staging_count(&self, item: &DualContractWorkItem) -> DualContractStagingCount {
-        let engineless = served(item).stage(self.plan.stage_key_count, CacheOrder::AS_STORED);
-        let fill = [
-            (self.plan.decodes_keys, item.elements.rhs0),
-            (self.plan.decodes_values, item.elements.rhs1),
-        ];
-        let staged: Vec<StagedOperand> = engineless
-            .into_iter()
-            .zip(fill)
-            .map(|(side, (decodes, stored))| match decodes {
-                true => side.decoded_by_fill(stored.size_bits()),
-                false => side,
-            })
-            .collect();
         DualContractStagingCount {
             seq_kv: self.plan.stage_key_count,
             ring: self.ring_shape(),
-            engine: StagedOperand::stage_engine(&staged),
-            fill: StagedOperand::stage_fill(&staged),
+            engine: self.engine,
+            fill: StagedOperand::stage_fill(&self.staged_sides(item)),
             runs: DualContractOperands {
                 lhs: item.head_dim,
                 rhs0: item.head_dim,
@@ -406,5 +406,112 @@ impl CubeStagedRegistersDualContractMicrokernel {
                 out: 1,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dual_contract::DualContractReading;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    fn f16_item(dim: usize) -> DualContractWorkItem {
+        DualContractWorkItem {
+            elements: DualContractOperands {
+                lhs: F16,
+                rhs0: F16,
+                rhs1: F16,
+                out: F16,
+            },
+            sum: ElemType::Float(FloatKind::F32),
+            reading: DualContractReading::Rounded,
+            cache: DualContractCacheKind::Sequences,
+            group: 4,
+            head_dim: dim,
+            val_dim: dim,
+        }
+    }
+
+    /// The first cube `settings` resolve to for `item` on an H100.
+    fn cube(
+        item: &DualContractWorkItem,
+        settings: CubeStagedRegistersDualContractMicrokernelSettings,
+    ) -> Option<CubeStagedRegistersDualContractMicrokernel> {
+        CubeStagedRegistersDualContractMicrokernel::candidates(&devices::h100(), item, &settings)
+            .next()
+    }
+
+    /// The windows a cube declares beside its ring are its query, a padded row of `f32` scores a
+    /// query, and an unpadded factor a query, whatever the keys a stage holds.
+    #[test]
+    fn the_windows_are_counted_as_the_kernel_declares_them() {
+        let (hw, item) = (devices::h100(), f16_item(128));
+        for settings in CubeStagedRegistersDualContractMicrokernelSettings::RACED {
+            let cube = cube(&item, settings).expect("an H100 holds the cube");
+            let rows = cube.plan.cube_unit_count();
+            let padded = |space: Space, bits: usize| {
+                let storage = cube.plan.storage(&space);
+                (0..=5)
+                    .map(|power| 1 << power)
+                    .filter(|width| cube.plan.stage_key_count.is_multiple_of(*width))
+                    .map(|width| storage.bytes(&space, width, bits))
+                    .max()
+                    .expect("a row holds a line of one")
+            };
+            let query = Space::new(&[(Q, rows), (D, item.head_dim)]);
+            let expected = padded(query, 16) + padded(cube.plan.score_space(), 32) + rows * 4;
+
+            assert_eq!(cube.held_across_walk(&hw, &item), expected, "{settings}");
+        }
+    }
+
+    /// A copied stage waits on the engine the device moves it with, and a decoded one on the units.
+    #[test]
+    fn a_stage_is_estimated_under_the_engine_that_fills_it() {
+        let settings = CubeStagedRegistersDualContractMicrokernelSettings::DEFAULT;
+        let copied = f16_item(128);
+        let decoded = DualContractWorkItem {
+            elements: DualContractOperands {
+                rhs0: ElemType::Float(FloatKind::E4M3),
+                rhs1: ElemType::Float(FloatKind::E4M3),
+                ..copied.elements
+            },
+            ..copied
+        };
+        for (item, engine) in [
+            (copied, CopyEngine::AsyncCopy),
+            (decoded, CopyEngine::Units),
+        ] {
+            let cube = cube(&item, settings).expect("an H100 holds the cube");
+            assert_eq!(cube.staging_count(&item).engine, engine);
+        }
+    }
+
+    #[test]
+    fn a_dim_it_cannot_unroll_yields_no_cube() {
+        let settings = CubeStagedRegistersDualContractMicrokernelSettings::SHORT_STAGES;
+        let past = CubeStagedRegistersDualContractPlan::MAX_VALUE_DIM_COUNT + 1;
+        for (head_dim, val_dim) in [(0, 64), (64, 0), (64, past)] {
+            let item = DualContractWorkItem {
+                head_dim,
+                val_dim,
+                ..f16_item(64)
+            };
+            assert!(cube(&item, settings).is_none(), "{head_dim} by {val_dim}");
+        }
+    }
+
+    /// A dim the settings' splits do not divide is split by what divides both.
+    #[test]
+    fn a_split_narrows_to_a_divisor_of_its_dim() {
+        let settings = CubeStagedRegistersDualContractMicrokernelSettings::DEFAULT;
+        let plan = cube(&f16_item(36), settings)
+            .expect("an H100 holds the cube")
+            .plan;
+
+        assert_eq!((plan.score_depth, plan.units_along_values), (4, 4));
     }
 }

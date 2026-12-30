@@ -2,6 +2,7 @@ use super::cells::{window_cells, write_window_cells, zeroed};
 use super::plan::CubeStagedRegistersDualContractPlan;
 use crate::dual_contract::walkers::{is_region_unmasked, step_max, step_weight};
 use crate::dual_contract::{D, DV, G, Q, S, StepSpan, VisibleSteps};
+use crate::online_softmax_merge::{merged_logsumexp, row_normalizer};
 use cubecl::tile::procedural::Procedural;
 use cubecl::tile::{Dimension, Level, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -117,13 +118,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     pub fn store(&mut self, plane: &Region, out: &Tile, value_scale: &Tile) {
         // Every unit is past its last read of the factors before one is written.
         sync_cube();
-        let total = self.total[0];
-        let normalizer = select(
-            total > EA::from_int(0),
-            EA::from_int(1) / total,
-            EA::from_int(0),
-        );
-        self.write_row(&self.factors.at(plane), normalizer);
+        self.write_row(&self.factors.at(plane), row_normalizer::<EA>(self.total[0]));
         sync_cube();
 
         self.rescale(plane);
@@ -133,14 +128,11 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// Each row's logsumexp written into `logsumexp`, the cube's window of it, by the unit that
     /// owns the row; the least value for a row that saw no key.
     pub fn store_logsumexp(&self, plane: &Region, logsumexp: &Tile) {
-        let (max, total) = (self.max[0], self.total[0]);
-        let ln_2 = EA::new(core::f64::consts::LN_2);
-        let value = select(
-            total > EA::from_int(0),
-            max * ln_2 + total.ln(),
-            EA::min_value(),
+        let max = self.max[0] * EA::new(core::f64::consts::LN_2);
+        self.write_row(
+            &logsumexp.at(plane),
+            merged_logsumexp::<EA>(max, self.total[0]),
         );
-        self.write_row(&logsumexp.at(plane), value);
     }
 }
 

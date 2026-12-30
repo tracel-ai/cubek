@@ -23,7 +23,7 @@ pub const HYPERCUBE_CUBES_UNMET: Decline = DUAL_CONTRACT_CUBES_UNMET;
 /// What a split-keys hypercube schedule declines when asked to place one cube on a box.
 pub const HYPERCUBE_ONE_CUBE: Decline = DUAL_CONTRACT_ONE_CUBE;
 
-/// What the cube staged schedule declines on a packed cache whose keys carry the QJL fix-up.
+/// What the cube staged schedules decline on a packed cache whose keys carry the QJL fix-up.
 pub const STAGED_FIXUP_UNREAD: Decline = DUAL_CONTRACT_STAGED_FIXUP_UNREAD;
 
 /// What the cube staged schedule declines when its planes transpose a packed cache along steps.

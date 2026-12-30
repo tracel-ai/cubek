@@ -2,7 +2,9 @@
 //! registers.
 
 use core::num::NonZeroUsize;
-use cubek_attention::AttentionKernel;
+use cubecl::tile::stage::Pipelining;
+use cubek_attention::{AttentionKernel, CubeStagedRegistersAttentionRoutineSettings};
+use cubek_microkernel::dual_contract::cube::CubeStagedRegistersDualContractMicrokernelSettings;
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_test_utils::ScopeChecker;
 
@@ -17,6 +19,58 @@ use crate::attention::{
 
 fn forward() -> Forward {
     Forward::new(AttentionKernel::CubeStagedRegisters)
+}
+
+/// The lead with its microkernel's knobs changed by `change`.
+fn lead_with(
+    change: impl FnOnce(&mut CubeStagedRegistersDualContractMicrokernelSettings),
+) -> CubeStagedRegistersAttentionRoutineSettings {
+    let mut settings = CubeStagedRegistersAttentionRoutineSettings::DEFAULT;
+    change(&mut settings.microkernel);
+    settings
+}
+
+/// Stages waiting behind the one the units take, over several whole stages and past the last one:
+/// the units meet inside each stage while the next one fills.
+#[test]
+fn stages_in_flight_match_the_host() {
+    let forward = forward();
+    let settings = [Pipelining::DOUBLE, Pipelining::TRIPLE]
+        .map(|pipelining| lead_with(|microkernel| microkernel.pipelining = pipelining));
+    let cases = [(32, 160), (37, 169)].map(|(seq_q, seq_kv)| AttentionCase {
+        seq_q,
+        seq_kv,
+        ..PROMPT
+    });
+    forward.check(forward.at(settings, &cases));
+}
+
+/// Two planes along one head's queries, the second past the last of them in one case.
+#[test]
+fn planes_along_the_queries_match_the_host() {
+    let forward = forward();
+    let settings = lead_with(|microkernel| {
+        microkernel.heads = NonZeroUsize::new(2).unwrap();
+        microkernel.planes_along_queries = NonZeroUsize::new(2).unwrap();
+    });
+    let cases = [21, 61].map(|seq_q| AttentionCase {
+        seq_q,
+        seq_kv: 73,
+        ..PROMPT
+    });
+    forward.check(forward.at([settings], &cases));
+}
+
+/// Head and value dims no split of the settings divides, each split narrowed to one that does.
+#[test]
+fn dims_the_splits_do_not_divide_match_the_host() {
+    let forward = forward();
+    let case = AttentionCase {
+        head_dim: 36,
+        val_dim: 20,
+        ..PROMPT
+    };
+    forward.check(forward.at_every_setting(&[case]));
 }
 
 /// Every setting on every small prompt and decode case: the cube's box overhangs their queries,

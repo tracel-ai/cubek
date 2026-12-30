@@ -83,6 +83,16 @@ impl SplitStateBox {
     }
 }
 
+/// What divides a row by its probabilities' `sum`, zero where `sum <= 0` (no key was seen).
+#[cube]
+pub fn row_normalizer<EA: Float>(sum: EA) -> EA {
+    select(
+        sum > EA::from_int(0),
+        EA::from_int(1) / sum,
+        EA::from_int(0),
+    )
+}
+
 /// Merged row logsumexp `max + ln(sum)`, or `EA::min_value()` when `sum <= 0` (no key was seen).
 #[cube]
 pub fn merged_logsumexp<EA: Float>(max: EA, sum: EA) -> EA {

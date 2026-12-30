@@ -1,15 +1,13 @@
 use super::settings::CubeStagedRegistersDualContractMicrokernelSettings;
 use crate::dual_contract::cube::CubePlaneLayout;
-use crate::dual_contract::{
-    D, DV, DualContractCacheKind, DualContractOperand, DualContractWorkItem, G, Q, S,
-};
+use crate::dual_contract::{D, DV, DualContractOperand, DualContractWorkItem, G, Q, S};
 use core::num::NonZeroUsize;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::ElemType;
 use cubecl::tile::launch::VectorRequirement;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Level, Levels, Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::microkernel::StageLayout;
+use cubek_std::microkernel::{StageLayout, greatest_common_divisor};
 
 /// What a cube staging for its units' registers resolves to, from which its levels, its stages, its
 /// windows and its width requirements follow.
@@ -51,20 +49,26 @@ pub struct CubeStagedRegistersDualContractPlan {
 }
 
 impl CubeStagedRegistersDualContractPlan {
+    /// The widest value dim it sums: a unit keeps as many sums as the value dim is wide, and each
+    /// step of its keys unrolls over all of them.
+    pub const MAX_VALUE_DIM_COUNT: usize = 512;
+
     /// `settings` for `item`, each split of a dimension narrowed to one that divides it; none for
-    /// an item with no head or value dim, which has nothing to contract.
+    /// an item with no head or value dim, which has nothing to contract, or with a value dim past
+    /// [`MAX_VALUE_DIM_COUNT`](Self::MAX_VALUE_DIM_COUNT).
     pub fn new(
         hw: &Hardware,
         settings: &CubeStagedRegistersDualContractMicrokernelSettings,
         item: &DualContractWorkItem,
     ) -> Option<Self> {
         let head_dim = NonZeroUsize::new(item.head_dim)?;
-        let value_dim = NonZeroUsize::new(item.val_dim)?;
+        let value_dim =
+            NonZeroUsize::new(item.val_dim).filter(|dim| dim.get() <= Self::MAX_VALUE_DIM_COUNT)?;
         let units_along = |asked: NonZeroUsize, extent: NonZeroUsize| {
-            common_divisor(common_divisor(asked, extent), settings.units)
+            greatest_common_divisor(greatest_common_divisor(asked, extent), settings.units)
         };
-        let score_depth = common_divisor(settings.score_depth, head_dim);
-        let served = served(item);
+        let score_depth = greatest_common_divisor(settings.score_depth, head_dim);
+        let served = item.cache_widened_to_query();
         let units_along_values = units_along(settings.units_along_values, value_dim);
         let unit_values = NonZeroUsize::new(item.val_dim / units_along_values)?;
         let widest = |element| NonZeroUsize::new(hw.vector_ceiling(element));
@@ -76,9 +80,11 @@ impl CubeStagedRegistersDualContractPlan {
             )
             .within_group(item.group),
             score_depth: score_depth.get(),
-            score_line_count: common_divisor(score_depth, widest(served.elements.rhs0)?).get(),
-            value_depth: common_divisor(settings.value_depth, settings.stage_keys).get(),
-            value_line_count: common_divisor(unit_values, widest(served.elements.rhs1)?).get(),
+            score_line_count: greatest_common_divisor(score_depth, widest(served.elements.rhs0)?)
+                .get(),
+            value_depth: greatest_common_divisor(settings.value_depth, settings.stage_keys).get(),
+            value_line_count: greatest_common_divisor(unit_values, widest(served.elements.rhs1)?)
+                .get(),
             unit_count: settings.units.get(),
             units_along_keys: units_along(settings.units_along_keys, settings.stage_keys).get(),
             units_along_values: units_along_values.get(),
@@ -87,12 +93,12 @@ impl CubeStagedRegistersDualContractPlan {
             value_dim_count: item.val_dim,
             pipelining: settings.pipelining,
             stage_layout: settings.layout,
-            decodes_keys: decodes(item, item.elements.rhs0),
-            decodes_values: decodes(item, item.elements.rhs1),
-            decoded: decoded(item),
+            decodes_keys: item.fill_decodes(item.elements.rhs0),
+            decodes_values: item.fill_decodes(item.elements.rhs1),
+            decoded: item.decoded_element(),
             staged_query: item.elements.lhs,
-            staged_key: staged(item, item.elements.rhs0),
-            staged_value: staged(item, item.elements.rhs1),
+            staged_key: item.staged_element(item.elements.rhs0),
+            staged_value: item.staged_element(item.elements.rhs1),
             written: item.elements.out,
         })
     }
@@ -109,6 +115,11 @@ impl CubeStagedRegistersDualContractPlan {
                 ..*plan
             })
         })
+    }
+
+    /// Units one cube holds, and so the rows of its box: a plane holds as many as it has units.
+    pub fn cube_unit_count(&self) -> usize {
+        self.layout.planes() * self.unit_count
     }
 
     /// Query positions of one head a cube's box holds.
@@ -318,49 +329,5 @@ impl core::fmt::Display for CubeStagedRegistersDualContractPlan {
             self.pipelining.stage_count(),
             self.stage_layout,
         )
-    }
-}
-
-/// `item` as its units read it: a side of the cache narrower than the query, as `e4m3` codes beside
-/// a 16-bit query, in the query's element, which the stages' fill decodes it into once a cube.
-pub fn served(item: &DualContractWorkItem) -> DualContractWorkItem {
-    let mut served = *item;
-    let read = |stored: ElemType| match stored.size_bits() < item.elements.lhs.size_bits() {
-        true => item.elements.lhs,
-        false => stored,
-    };
-    served.elements.rhs0 = read(item.elements.rhs0);
-    served.elements.rhs1 = read(item.elements.rhs1);
-    served
-}
-
-/// Whether the fill of `item`'s stages decodes a side of the cache stored in `stored`: out of a
-/// packed cache's words, or into the wider element it is served in.
-fn decodes(item: &DualContractWorkItem, stored: ElemType) -> bool {
-    item.cache == DualContractCacheKind::Packed
-        || stored.size_bits() < item.elements.lhs.size_bits()
-}
-
-/// The element `item`'s stages hold a side of the cache stored in `stored` in.
-fn staged(item: &DualContractWorkItem, stored: ElemType) -> ElemType {
-    match decodes(item, stored) {
-        true => decoded(item),
-        false => stored,
-    }
-}
-
-/// The element the fill of `item`'s stages decodes into: the query's, or `f32` beside an 8-bit
-/// query, which holds no decoded value exactly.
-fn decoded(item: &DualContractWorkItem) -> ElemType {
-    match item.elements.lhs.size_bits() > u8::BITS as usize {
-        true => item.elements.lhs,
-        false => ElemType::Float(FloatKind::F32),
-    }
-}
-
-fn common_divisor(left: NonZeroUsize, right: NonZeroUsize) -> NonZeroUsize {
-    match NonZeroUsize::new(left.get() % right) {
-        None => right,
-        Some(rest) => common_divisor(right, rest),
     }
 }

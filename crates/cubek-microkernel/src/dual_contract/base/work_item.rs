@@ -309,6 +309,50 @@ impl DualContractWorkItem {
         }
     }
 
+    /// This work item with a side of the cache stored narrower than the query, as `e4m3` codes
+    /// beside a 16-bit query, read in the query's element, which a stage's fill decodes it into.
+    pub(crate) fn cache_widened_to_query(&self) -> DualContractWorkItem {
+        let read = |stored: ElemType| match self.is_narrower_than_query(stored) {
+            true => self.elements.lhs,
+            false => stored,
+        };
+        DualContractWorkItem {
+            elements: DualContractOperands {
+                rhs0: read(self.elements.rhs0),
+                rhs1: read(self.elements.rhs1),
+                ..self.elements
+            },
+            ..*self
+        }
+    }
+
+    /// Whether the fill of a stage decodes a side of the cache stored in `stored`: out of a packed
+    /// cache's words, or into the query's wider element.
+    pub(crate) fn fill_decodes(&self, stored: ElemType) -> bool {
+        self.cache == DualContractCacheKind::Packed || self.is_narrower_than_query(stored)
+    }
+
+    /// The element a fill that decodes writes: the query's, or `f32` beside an 8-bit query, which
+    /// holds no decoded value exactly.
+    pub(crate) fn decoded_element(&self) -> ElemType {
+        match self.elements.lhs.size_bits() > u8::BITS as usize {
+            true => self.elements.lhs,
+            false => ElemType::Float(FloatKind::F32),
+        }
+    }
+
+    /// The element a stage holds a side of the cache stored in `stored` in.
+    pub(crate) fn staged_element(&self, stored: ElemType) -> ElemType {
+        match self.fill_decodes(stored) {
+            true => self.decoded_element(),
+            false => stored,
+        }
+    }
+
+    fn is_narrower_than_query(&self, stored: ElemType) -> bool {
+        stored.size_bits() < self.elements.lhs.size_bits()
+    }
+
     /// The query as a cube stages it once for its walk: one batch and one head of keys, `queries`
     /// rows of each of `heads` of its heads, over the whole head dim, its lines along it.
     pub(crate) fn staged_query(&self, heads: usize, queries: usize) -> StagedOperand {

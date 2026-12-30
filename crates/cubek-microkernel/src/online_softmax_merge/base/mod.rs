@@ -1,3 +1,3 @@
 mod slots;
 
-pub use slots::{SplitStateBox, merged_logsumexp};
+pub use slots::{SplitStateBox, merged_logsumexp, row_normalizer};

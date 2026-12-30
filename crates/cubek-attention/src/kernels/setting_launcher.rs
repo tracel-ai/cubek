@@ -833,6 +833,7 @@ mod tests {
     use cubek_compose::{
         ContractMicrokernel, CubeDualContractKind, MicrokernelNode, PackedTileRoute,
     };
+    use cubek_microkernel::dual_contract::cube::CubeStagedRegistersDualContractMicrokernel;
     use cubek_std::devices;
     use cubek_test_utils::{HostData, HostDataType, TestInput};
 
@@ -863,7 +864,8 @@ mod tests {
     }
 
     /// A cube staging for its units' registers reads no feature: a device lacking every one runs
-    /// each setting as the device that has them does, over a float cache and over every FP8 one.
+    /// the same cube at each setting as the device that has them, over a float cache and over every
+    /// FP8 one.
     #[test]
     fn staged_registers_prepare_alike_lacking_every_feature() {
         let full = storing_fp8(devices::h100());
@@ -877,12 +879,26 @@ mod tests {
                         .unwrap_or_else(|why| panic!("{settings}: {why}"))
                 });
                 assert_eq!(
-                    with.prepared_launch().blueprint(),
-                    without.prepared_launch().blueprint(),
+                    staged_registers_cube(&with).to_string(),
+                    staged_registers_cube(&without).to_string(),
                     "{settings}"
                 );
             }
         }
+    }
+
+    /// The staged registers microkernel `prepared` launches.
+    fn staged_registers_cube(
+        prepared: &AttentionPrepared,
+    ) -> &CubeStagedRegistersDualContractMicrokernel {
+        let node = prepared.prepared_launch().blueprint().node_at(0);
+        let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node))) = node else {
+            panic!("expected a CubeDual node");
+        };
+        let CubeDualContractKind::StagedRegisters(microkernel) = &node.kind else {
+            panic!("expected a StagedRegisters CubeDual node");
+        };
+        microkernel
     }
 
     #[test]
@@ -891,7 +907,7 @@ mod tests {
         let on_cpu =
             AttentionSettingLauncher::prepare(&devices::cpu_12(), &qwen(512, 8192), settings);
         assert!(
-            matches!(on_cpu, Err(ref why) if !why.is_broken()),
+            matches!(on_cpu, Err(Decline::CubePastDevice { most: 12, .. })),
             "{on_cpu:?}"
         );
     }
@@ -907,14 +923,7 @@ mod tests {
         let bf16 = ElemType::Float(FloatKind::BF16);
         let problem = AttentionRoutineProblem::dense((1, 32, 8), (512, 8192), (64, 64), bf16);
         let prepared = AttentionSettingLauncher::prepare(&hw, &problem, settings.into())?;
-        let node = prepared.prepared_launch().blueprint().node_at(0);
-        let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node))) = node else {
-            panic!("expected a CubeDual node");
-        };
-        let CubeDualContractKind::StagedRegisters(microkernel) = &node.kind else {
-            panic!("expected a StagedRegisters CubeDual node");
-        };
-        Ok(microkernel.layout().heads)
+        Ok(staged_registers_cube(&prepared).layout().heads)
     }
 
     #[test]

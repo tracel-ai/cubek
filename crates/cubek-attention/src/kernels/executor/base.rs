@@ -11,8 +11,8 @@ use crate::kernels::{
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
 use cubecl::tile::launch::Decline;
-use cubek_std::Hardware;
 use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
+use cubek_std::{Hardware, UnitDispatch};
 
 /// A strategy naming a kernel that reads no packed cache, over a packed cache.
 pub const PACKED_PIN_UNREAD: Decline = Decline::Unserved {
@@ -100,6 +100,27 @@ impl AttentionExecutor {
         }
     }
 
+    /// [`steps`](Self::steps) on `hw`: over a float cache, a rule leaves out the kernel that meets
+    /// on a barrier several times a stage where the device sweeps its units with CPU cores, which
+    /// the unit schedule after it serves with no barrier at all.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`steps`](Self::steps).
+    pub fn steps_on(
+        hw: &Hardware,
+        strategy: &AttentionStrategy,
+        race: AttentionRace,
+        cache: CacheKind,
+    ) -> Result<Vec<AttentionStep>, Decline> {
+        let mut steps = Self::steps(strategy, race, cache)?;
+        let is_swept = matches!(hw.unit_dispatch(), UnitDispatch::Sweeping { .. });
+        if is_swept && *strategy == AttentionStrategy::Heuristic && cache == CacheKind::Float {
+            steps.retain(|step| *step != AttentionStep::Lead(AttentionKernel::CubeStagedRegisters));
+        }
+        Ok(steps)
+    }
+
     /// The attention `tensors` state, under `strategy`: the first step that serves.
     ///
     /// # Errors
@@ -111,7 +132,8 @@ impl AttentionExecutor {
     ) -> Result<(), Decline> {
         let hw = Hardware::from_client(tensors.client());
         let problem = tensors.problem();
-        let steps = Self::steps(
+        let steps = Self::steps_on(
+            &hw,
             strategy,
             AttentionRace::from_problem(problem),
             CacheKind::from_problem(problem),
@@ -133,7 +155,8 @@ impl AttentionExecutor {
         problem: &AttentionRoutineProblem,
     ) -> AttentionWorkspaceBytes {
         let problem = problem.unbounded();
-        let steps = Self::steps(
+        let steps = Self::steps_on(
+            hw,
             strategy,
             AttentionRace::from_problem(&problem),
             CacheKind::from_problem(&problem),
@@ -366,6 +389,34 @@ mod tests {
             assert_eq!(
                 steps.last(),
                 Some(&AttentionStep::Lead(AttentionKernel::Unit))
+            );
+        }
+    }
+
+    /// A CPU of enough cores to hold a cube of the staged registers attention keeps the unit
+    /// schedule by rule over a float cache, and runs it over a packed one, which nothing else reads.
+    #[test]
+    fn a_swept_device_leaves_the_staged_registers_out_of_its_float_rule() {
+        let mut cpu = devices::cpu_12();
+        let topology = devices::topology(&mut cpu);
+        topology.max_units_per_cube = 64;
+        topology.max_cube_dim = (64, 64, 64);
+        topology.num_cpu_cores = Some(64);
+        let kernel = AttentionKernel::CubeStagedRegisters;
+        assert!(AttentionExecutor::lead(&cpu, kernel, &qwen(512, 8192)).is_ok());
+
+        for (cache, is_run) in [(CacheKind::Float, false), (CacheKind::Packed, true)] {
+            let steps = AttentionExecutor::steps_on(
+                &cpu,
+                &AttentionStrategy::Heuristic,
+                AttentionRace::ManyQueries,
+                cache,
+            )
+            .expect("the heuristic should never refuse");
+            assert_eq!(
+                steps.contains(&AttentionStep::Lead(kernel)),
+                is_run,
+                "{cache:?}"
             );
         }
     }
