@@ -413,7 +413,8 @@ impl CubeStagedRegistersDualContractMicrokernel {
 mod tests {
     use super::*;
     use crate::dual_contract::DualContractReading;
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::ir::FloatKind;
+    use cubecl::tile::Dimension;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -452,17 +453,18 @@ mod tests {
         for settings in CubeStagedRegistersDualContractMicrokernelSettings::RACED {
             let cube = cube(&item, settings).expect("an H100 holds the cube");
             let rows = cube.plan.cube_unit_count();
-            let padded = |space: Space, bits: usize| {
+            let padded = |space: Space, row_dimension: Dimension, element: ElemType| {
                 let storage = cube.plan.storage(&space);
-                (0..=5)
+                (0..=hw.vector_ceiling(element).ilog2())
                     .map(|power| 1 << power)
-                    .filter(|width| cube.plan.stage_key_count.is_multiple_of(*width))
-                    .map(|width| storage.bytes(&space, width, bits))
+                    .filter(|width| space.extent(row_dimension).is_multiple_of(*width))
+                    .map(|width| storage.bytes(&space, width, element.size_bits()))
                     .max()
                     .expect("a row holds a line of one")
             };
             let query = Space::new(&[(Q, rows), (D, item.head_dim)]);
-            let expected = padded(query, 16) + padded(cube.plan.score_space(), 32) + rows * 4;
+            let expected =
+                padded(query, D, F16) + padded(cube.plan.score_space(), S, item.sum) + rows * 4;
 
             assert_eq!(cube.held_across_walk(&hw, &item), expected, "{settings}");
         }
