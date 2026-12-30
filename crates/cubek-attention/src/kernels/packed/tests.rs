@@ -282,7 +282,8 @@ impl PagedPool {
     /// The attention `kind` states over the pool, as the host computes it over the decoded
     /// vectors each query sees: the output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]`
     /// under queries end to end.
-    fn reference(&self, kind: PagedCaseKind) -> HostData {
+    /// Query row `r` also sees `counts[r]` keys past its position, where there is a count.
+    fn reference(&self, kind: PagedCaseKind, counts: &[u32]) -> HostData {
         let packed = |words, norms, codebook| PackedVectors {
             words,
             norms,
@@ -302,7 +303,9 @@ impl PagedPool {
         let mut row = 0;
         for (sequence, (&length, run)) in LENGTHS.iter().zip(kind.runs()).enumerate() {
             for i in 0..run {
-                let seen: Vec<usize> = (0..=length as usize - run + i).collect();
+                let ahead = counts.get(row).copied().unwrap_or(0) as usize;
+                let end = (length as usize - run + i + 1 + ahead).min(length as usize);
+                let seen: Vec<usize> = (0..end).collect();
                 for h in 0..heads {
                     let kv = h / GROUP_HEADS_COUNT;
                     let at = (row * heads + h) * line;
@@ -361,6 +364,12 @@ fn attention_attending(
 /// vectors each query sees through the table. A kernel that declines on this device, and a
 /// device without the committed plane width every packed reader runs on, report a skip.
 fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
+    check_paged_read_looking_ahead(kind, kernel, &[]);
+}
+
+/// [`check_paged_read`], query row `r` also seeing `counts[r]` keys past its position where there
+/// are counts.
+fn check_paged_read_looking_ahead(kind: PagedCaseKind, kernel: AttentionKernel, counts: &[u32]) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     if let Err(decline) = hw.plane_dim() {
@@ -369,16 +378,30 @@ fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
     }
     let pool = PagedPool::new();
     let (tensors, out) = paged_attention(&client, &pool, kind);
+    let tensors = match counts {
+        [] => tensors,
+        _ => tensors
+            .with_lookahead(PlainTensor::from_u32s(&client, &[counts.len()], counts))
+            .expect("a count a query"),
+    };
     match execute(AttentionStrategy::Specific(kernel), tensors) {
         Ok(()) => cubek_test_utils::assert_equals_approx(
             &HostData::from_tensor_handle(&client, out, HostDataType::F32),
-            &pool.reference(kind),
+            &pool.reference(kind, counts),
             TOLERANCE,
         )
         .as_test_outcome()
         .enforce(),
         Err(decline) => TestOutcome::refused(&kernel, &decline).enforce(),
     }
+}
+
+/// The first query of the first run sees every key its sequence attends, and the first of the
+/// second run two past its own position.
+#[test]
+fn the_staged_cube_reads_round_only_pages_past_a_query_s_position() {
+    const COUNTS: [u32; 8] = [1000, 0, 0, 0, 2, 0, 0, 0];
+    check_paged_read_looking_ahead(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE, &COUNTS);
 }
 
 #[test]

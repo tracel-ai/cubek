@@ -34,6 +34,9 @@ pub struct AttentionBinding {
     pub lengths: TensorArg,
     /// Where every sequence's queries lie end to end, their cumulative counts, one a sequence.
     pub query_ends: Option<TensorArg>,
+    /// How far past its position each query sees, where the tensors say: `[b or 1, q]`, or
+    /// `[1, Σ q_b]` for queries end to end.
+    pub lookahead: Option<TensorArg>,
     /// The queries a sequence has, or, where they lie end to end, all of them: what caps their
     /// ends.
     pub query_count: u32,

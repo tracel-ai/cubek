@@ -14,12 +14,14 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
-    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8,
-    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward,
+    LOOKAHEAD_BESIDE_A_DISTANCE_BIAS, LOOKAHEAD_BESIDE_A_MASK, LOOKAHEAD_IN_ONE_ROW,
+    LOOKAHEAD_OVER_UNEQUAL_RUNS, LOOKAHEADS, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512,
+    PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
@@ -345,6 +347,72 @@ fn the_cube_staged_routine_splits_value_dim_across_planes() {
         },
     );
     forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_cube_staged_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+/// The same lookaheads, a row a query end to end.
+#[test]
+fn the_cube_staged_routine_sees_its_lookahead_over_queries_end_to_end() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let end_to_end = LOOKAHEADS.map(|case| AttentionCase {
+        end_to_end: true,
+        ..case
+    });
+    forward.check(forward.at_its_lead(&end_to_end));
+}
+
+#[test]
+fn the_cube_staged_routine_packs_unequal_runs_under_a_lookahead() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_OVER_UNEQUAL_RUNS]));
+}
+
+#[test]
+fn the_cube_staged_routine_takes_a_lookahead_beside_a_mask() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_BESIDE_A_MASK]));
+}
+
+#[test]
+fn the_cube_staged_routine_takes_a_lookahead_beside_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_BESIDE_A_DISTANCE_BIAS]));
+}
+
+#[test]
+fn the_cube_staged_routine_reads_one_lookahead_row_for_every_sequence() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_IN_ONE_ROW]));
+}
+
+/// Fragment planes that split the keys, and the values too, under a lookahead.
+#[test]
+fn fragment_planes_splitting_keys_see_their_lookahead() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let settings = [1, 2].map(|planes_along_values| {
+        let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+        CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 2)
+                    .querying(LhsHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: NonZeroUsize::MIN,
+                planes_along_queries: NonZeroUsize::MIN,
+                planes_along_keys: NonZeroUsize::new(2).unwrap(),
+                planes_along_values: NonZeroUsize::new(planes_along_values).unwrap(),
+                pipelining: Pipelining::SINGLE,
+                layout: StageLayout::SwizzledBlocks,
+            },
+            ..lead
+        }
+    });
+    forward.check(forward.at(settings, &LOOKAHEADS));
 }
 
 /// Fragment-score planes splitting keys (`planes_along_keys ∈ {2, 4}`) and values
