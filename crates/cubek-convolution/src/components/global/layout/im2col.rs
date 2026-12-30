@@ -9,8 +9,7 @@ use cubek_matmul::multi_level::{
 };
 
 use crate::components::{
-    ConvolutionOperation, ConvolutionParams, ConvolutionProblem,
-    global::layout::{NhwcCoords, div_mod_seq},
+    ConvolutionOperation, ConvolutionParams, ConvolutionProblem, global::layout::NhwcCoords,
 };
 
 /// Maps a 4D NHWC tensor to a 2D column matrix using the im2col transformation
@@ -220,4 +219,23 @@ impl Im2colLayoutLaunch {
 
         Im2colLayoutLaunch::new(shape_out, padded_channels, shape_k, shape_n, params, config)
     }
+}
+
+/// Decompose a linear index into local positions along each dimension in `shape`. Also returns the
+/// left over remainder.
+#[cube]
+pub(crate) fn div_mod_seq(pos: u32, shape: &Sequence<FastDivmod<u32>>) -> (u32, Sequence<u32>) {
+    let rank = shape.len().comptime();
+    let mut offs = pos;
+    let mut out = Sequence::new();
+
+    #[unroll]
+    for i in 0..rank {
+        let dim = rank - i - 1;
+        let (rem, offs_local) = shape[dim].div_mod(offs);
+        out.push(offs_local);
+        offs = rem;
+    }
+
+    (offs, out.reversed())
 }

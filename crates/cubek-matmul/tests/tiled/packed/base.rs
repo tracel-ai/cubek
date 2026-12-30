@@ -175,7 +175,7 @@ impl PackedSlabs {
         Self::pitched(client, spec, None)
     }
 
-    /// [`new`](Self::new) with each row of block scales stored in `pitch_bytes` bytes, as an
+    /// [`new`](Self::new) with each row of scales stored in `pitch_bytes` bytes, as an
     /// allocator that rounds row pitches lays them.
     pub(crate) fn pitched(
         client: &Client,
@@ -197,7 +197,7 @@ impl PackedSlabs {
             pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
-            .map(|scales| upload(client, &[scales.len(), 1], &scales));
+            .map(|scales| scale_column(client, &scales, pitch_bytes));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::from_handle(quantized.handle),
@@ -562,6 +562,21 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
             ScaleDtype::F32,
         )])
         .with_store(scheme.store)
+}
+
+/// `scales`, one a row, in a column whose rows an allocator laid `pitch_bytes` apart.
+pub(crate) fn scale_column(
+    client: &Client,
+    scales: &[f32],
+    pitch_bytes: Option<usize>,
+) -> PlainTensor {
+    let step = pitch_bytes.map_or(1, |pitch| pitch / size_of::<f32>());
+    assert!(step > 0, "a row pitch holds its scale");
+    let mut padded = vec![f32::NAN; scales.len() * step];
+    for (row, &scale) in scales.iter().enumerate() {
+        padded[row * step] = scale;
+    }
+    upload(client, &[padded.len(), 1], &padded).viewed(Metadata::new([scales.len(), 1], [step, 1]))
 }
 
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.

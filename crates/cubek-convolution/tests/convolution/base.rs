@@ -11,17 +11,15 @@ use core::fmt::Debug;
 
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
-use cubecl::ir::{AddressType, ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
-use cubek_convolution::components::{
-    ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality,
-};
+use cubek_convolution::components::ConvSetupError;
 use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, SpatialWindow, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems, MatmulSetupError};
-use cubek_std::{InputBinding, MatrixLayout};
+use cubek_std::InputBinding;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, Written};
 use half::{bf16, f16};
 
@@ -33,7 +31,8 @@ pub(crate) const TF32: ElemType = ElemType::Float(FloatKind::TF32);
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
 
-/// The terms one matrix instruction sums: the `k` of the tile `Forced::instruction_tile` names.
+/// The terms one matrix instruction sums: the `k` of its tile, `8` on Metal and `16`
+/// elsewhere.
 const INSTRUCTION_DEPTH: usize = if cfg!(target_os = "macos") { 8 } else { 16 };
 
 /// One pass of a convolution.
@@ -565,86 +564,6 @@ impl<const N: usize> Conv<N> {
         }
         let strides = written.strides().clone();
         TensorHandle::new(written.handle, shape, strides, self.element)
-    }
-
-    /// The problem the multi-level routines plan `pass` as, its operands the tensors given.
-    pub(crate) fn problem(&self, pass: Pass, tensors: &ConvTensors) -> ConvolutionProblem {
-        let batches = self.batches;
-        let taps: usize = self.kernel.iter().product();
-        let in_positions: usize = self.spatial.iter().product();
-        let out_positions: usize = self.out_spatial().iter().product();
-        let (m, n, k, lhs, rhs, operation, padded_channels) = match pass {
-            Pass::Forward => (
-                batches * out_positions,
-                self.out_channels,
-                taps * self.channels,
-                (MatrixLayout::RowMajor, None),
-                (MatrixLayout::ColMajor, None),
-                ConvolutionOperation::Forward,
-                self.channels,
-            ),
-            Pass::BackwardData => (
-                batches * in_positions,
-                self.channels,
-                self.out_channels * taps,
-                (MatrixLayout::RowMajor, Some(&tensors.out_grad)),
-                (MatrixLayout::RowMajor, Some(&tensors.weight)),
-                ConvolutionOperation::BackwardData,
-                self.out_channels,
-            ),
-            Pass::BackwardWeight => (
-                self.out_channels,
-                self.channels * taps,
-                batches * out_positions,
-                (MatrixLayout::ColMajor, Some(&tensors.input)),
-                (MatrixLayout::RowMajor, Some(&tensors.out_grad)),
-                ConvolutionOperation::BackwardWeight,
-                self.channels,
-            ),
-        };
-        let strides = |(layout, tensor): (MatrixLayout, Option<&TensorHandle>),
-                       dims: [usize; 2]| {
-            tensor.map_or_else(
-                || layout.to_strides(&dims),
-                |tensor| tensor.strides().clone(),
-            )
-        };
-        ConvolutionProblem {
-            m,
-            n,
-            k,
-            lhs_strides: strides(lhs, [m, k]),
-            rhs_strides: strides(rhs, [k, n]),
-            lhs_layout: lhs.0,
-            rhs_layout: rhs.0,
-            kernel_size: self.kernel.iter().map(|&k| k as u32).collect(),
-            stride: self.stride.iter().map(|&s| s as u32).collect(),
-            padding: self
-                .padding
-                .iter()
-                .map(|&(begin, _)| begin as i32)
-                .collect(),
-            dilation: self.dilation.iter().map(|&d| d as u32).collect(),
-            batches,
-            in_shape: Shape::from(self.spatial.to_vec()),
-            channels: self.channels,
-            out_channels: self.out_channels,
-            padded_channels,
-            out_shape: Shape::from(self.out_spatial().to_vec()),
-            dimensionality: Self::dimensionality(),
-            operation,
-            global_dtypes: self.global_elems(),
-            address_type: AddressType::U32,
-        }
-    }
-
-    pub(crate) fn dimensionality() -> Dimensionality {
-        match N {
-            1 => Dimensionality::Dim1,
-            2 => Dimensionality::Dim2,
-            3 => Dimensionality::Dim3,
-            _ => panic!("a convolution has one to three spatial axes, not {N}"),
-        }
     }
 
     pub(crate) fn global_elems(&self) -> MatmulGlobalElems {

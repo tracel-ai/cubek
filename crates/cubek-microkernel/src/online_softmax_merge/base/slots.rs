@@ -82,3 +82,9 @@ impl SplitStateBox {
         }
     }
 }
+
+/// Merged row logsumexp `max + ln(sum)`, or `EA::min_value()` when `sum <= 0` (no key was seen).
+#[cube]
+pub fn merged_logsumexp<EA: Float>(max: EA, sum: EA) -> EA {
+    select(sum > EA::from_int(0), max + sum.ln(), EA::min_value())
+}

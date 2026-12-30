@@ -1,16 +1,18 @@
 use crate::{
-    backward_weight::args::ConcreteArgs,
+    backward_weight::args::{ConcreteArgs, ConcreteInputsFactory, ConcreteOutputFactory},
     components::{ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality},
-    kernels::backward_weight::selector::launch_kernel_concrete,
     launch::ConvolutionArgs,
     routines::Routine,
 };
 use cubecl::{client::Client, prelude::*};
 use cubek_matmul::{
-    definition::{AvailableVectorSizes, MatmulElems},
+    definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulVectorSizes},
+    multi_level::{
+        BatchMatmulRoutine,
+        args::{InputArg, OutputArg},
+    },
     routine::BlueprintStrategy,
 };
-use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 /// Backward-weight dispatch helper.
@@ -81,11 +83,6 @@ where
     let kernel_shape = &weight_grad.shape[1..dim_c];
     let out_shape = &out_grad.shape()[1..dim_c];
 
-    let op = ConvolutionOperation::BackwardWeight;
-
-    Rt::check_layout(MatmulOperand::Lhs, input.data(), dtypes.lhs_global, op)?;
-    Rt::check_layout(MatmulOperand::Rhs, out_grad.data(), dtypes.rhs_global, op)?;
-
     let address_type = input
         .required_address_type()
         .max(out_grad.required_address_type())
@@ -111,7 +108,7 @@ where
         out_channels: out_c,
 
         padded_channels: c,
-        operation: op,
+        operation: ConvolutionOperation::BackwardWeight,
 
         dimensionality,
         global_dtypes: dtypes.as_global_elems(),
@@ -173,4 +170,55 @@ where
         blueprint_strategy,
         &dtypes,
     )
+}
+
+/// Plans the matmul of `problem`, then binds the tensors and launches it.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn launch_kernel_concrete<Args: ConcreteArgs<A>, A: BatchMatmulRoutine<()>>(
+    client: &Client,
+    input: InputBinding,
+    out_grad: InputBinding,
+    weight_grad: TensorBinding,
+    problem: ConvolutionProblem,
+    vector_sizes: MatmulVectorSizes,
+    blueprint_strategy: &BlueprintStrategy<A>,
+    dtypes: &MatmulElems,
+) -> Result<(), ConvSetupError> {
+    let mut view_vector_sizes = vector_sizes;
+
+    if let InputBinding::Quantized { scheme, .. } = input {
+        view_vector_sizes.lhs *= scheme.num_quants();
+    }
+    if let InputBinding::Quantized { scheme, .. } = out_grad {
+        view_vector_sizes.rhs *= scheme.num_quants();
+    }
+
+    let device_settings = A::device_settings(client, view_vector_sizes);
+    let expand_info = A::expand_blueprint(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
+        blueprint_strategy,
+    )?;
+
+    let problem = Args::adjust_problem(client, problem, dtypes);
+    let launch_info = A::prepare(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
+        expand_info,
+    )?;
+
+    let input = <InputArg<Args> as ConcreteInputsFactory<A>>::create(
+        input,
+        out_grad,
+        &launch_info.blueprint,
+        &problem,
+    );
+    let output = <OutputArg<Args> as ConcreteOutputFactory<A>>::create(
+        weight_grad,
+        &launch_info.blueprint,
+        &problem,
+    );
+
+    cubek_matmul::multi_level::launch_kernel::<Args, A>(client, input, output, (), launch_info)
+        .map_err(ConvSetupError::Matmul)
 }

@@ -11,6 +11,7 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
+use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{MatmulPrepared, MatmulRoutineSettings, MatmulTensors};
@@ -38,10 +39,17 @@ pub(crate) enum Stored {
     F16,
     /// Packed along `k` in `format`, seeded by `seed`.
     Packed { format: PackedFormat, seed: usize },
+    /// A rhs packed along `k` in `format`, its block scales held four to a `u32` word.
+    PackedScalesInWords { format: PackedFormat, seed: usize },
     /// A rhs `[n, k]` packed along `k` in `format`, seen through the transposed view `[k, n]` a
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
-    /// first dimension.
-    PackedViewedTransposed { format: PackedFormat, seed: usize },
+    /// first dimension. Each row of scales is stored in `scale_pitch_bytes` bytes, dense when
+    /// `None`.
+    PackedViewedTransposed {
+        format: PackedFormat,
+        seed: usize,
+        scale_pitch_bytes: Option<usize>,
+    },
     /// A rhs `[k, n]` packed along `n` in `format`, each row's words and blocks running over its
     /// columns.
     PackedAlongN { format: PackedFormat, seed: usize },
@@ -233,10 +241,20 @@ impl PackedProduct {
             Stored::Packed { format, seed } => {
                 PackedSlabs::new(client, self.spec(operand, format, seed)).matrix()
             }
-            Stored::PackedViewedTransposed { format, seed } => {
-                let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
-                Self::viewed_transposed(client, matrix, self.k)
-            }
+            Stored::PackedScalesInWords { format, seed } => Self::scales_in_words(
+                PackedSlabs::new(client, self.spec(operand, format, seed)).matrix(),
+                (self.n, self.k),
+            ),
+            Stored::PackedViewedTransposed {
+                format,
+                seed,
+                scale_pitch_bytes,
+            } => Self::viewed_transposed(
+                client,
+                PackedSlabs::pitched(client, self.spec(operand, format, seed), scale_pitch_bytes)
+                    .matrix(),
+                self.k,
+            ),
             Stored::PackedAlongN { format, seed } => {
                 PackedSlabs::new(client, self.spec_along_n(format, seed))
                     .matrix()
@@ -273,6 +291,27 @@ impl PackedProduct {
             } => PackedSlabs::new(client, self.spec(operand, format, seed))
                 .in_tile_order(client, words, tile),
         }
+    }
+
+    /// `matrix`, `[n, k]` packed along `k` under block scales a byte each, its scales restated as
+    /// the `u32` words holding them.
+    fn scales_in_words(matrix: StoredTensor, (n, k): (usize, usize)) -> StoredTensor {
+        let mut scales = matrix.scales().cloned();
+        let bytes = scales.next().expect("block scales");
+        let row_words = bytes.shape()[1] / size_of::<u32>();
+        let words = PlainTensor::new(
+            bytes.bound_as(Metadata::new([n, row_words], [row_words, 1])),
+            u32::elem_type_native(),
+        );
+        StoredTensor::new(
+            matrix.values().clone(),
+            words,
+            scales.next(),
+            matrix.scheme().expect("packed matrix has scheme"),
+            K,
+            None,
+            [(N, n), (K, k)],
+        )
     }
 
     /// `matrix`, `[n, k]` packed along `k`, as a framework's transpose restates it: bound as
@@ -327,7 +366,8 @@ impl PackedProduct {
             },
             (
                 Stored::Packed { format, seed }
-                | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedScalesInWords { format, seed }
+                | Stored::PackedViewedTransposed { format, seed, .. }
                 | Stored::PackedInTiles { format, seed, .. }
                 | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,

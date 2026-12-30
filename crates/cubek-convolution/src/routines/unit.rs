@@ -7,10 +7,7 @@ use cubek_matmul::multi_level::{
     tile::{ColMajorTilingOrder, RowMajorTilingOrder},
 };
 
-use crate::{
-    components::global::{args::RuntimeArgs, read::strategy::sync_bias::SyncBiasLoading},
-    routines::Routine,
-};
+use crate::{components::global::read::strategy::sync_bias::SyncBiasLoading, routines::Routine};
 
 /// Register-tiled implicit convolution using ordinary SIMT arithmetic.
 ///
@@ -28,7 +25,7 @@ impl Routine for UnitConv {
     type Blueprint = BatchMatmulBlueprint;
     type Strategy = SimpleUnitSelectionArgs;
     type MatmulRoutine = UnitMatmul;
-    type Args = TensorArgs<RuntimeArgs>;
+    type Args = TensorArgs;
 
     fn filter_vector_sizes(mut sizes: AvailableVectorSizes) -> AvailableVectorSizes {
         // The fixed F32 tiles are four elements wide. Keep the same contract

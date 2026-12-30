@@ -15,7 +15,7 @@ use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::Declines;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, Stored, scale_column};
 use crate::tiled::{ByRoutine, upload};
 
 /// How [`Fp8Rows`] lie.
@@ -23,6 +23,8 @@ use crate::tiled::{ByRoutine, upload};
 pub(crate) enum Fp8Layout {
     /// Row after row, a byte a value.
     Rows,
+    /// The same rows, their scales 64 bytes apart, as an allocator pitches them.
+    RowsUnderPitchedScales,
     /// Tiles of 16 rows by 8 of `K`, each row by row: `[m / 16][k / 8][m % 16][k % 8]`, as RDNA4's
     /// matrix instruction takes its first operand.
     Tiles,
@@ -50,13 +52,24 @@ impl Fp8Rows {
     /// The matrix as a kernel reads it, its values laid as `layout` says.
     pub(crate) fn stored(&self, client: &Client, layout: Fp8Layout) -> StoredTensor {
         let values = match layout {
-            Fp8Layout::Rows => upload(client, &[self.rows, self.k], &self.values()),
+            Fp8Layout::Rows | Fp8Layout::RowsUnderPitchedScales => {
+                upload(client, &[self.rows, self.k], &self.values())
+            }
             Fp8Layout::Tiles | Fp8Layout::WordsInTiles => self.tiles(client),
             Fp8Layout::StoredForRead { tile } => self.stored_for_read(client, tile),
         };
         let store = match layout {
             Fp8Layout::WordsInTiles | Fp8Layout::StoredForRead { .. } => QuantStore::PackedU32(0),
-            Fp8Layout::Rows | Fp8Layout::Tiles => QuantStore::Native,
+            Fp8Layout::Rows | Fp8Layout::RowsUnderPitchedScales | Fp8Layout::Tiles => {
+                QuantStore::Native
+            }
+        };
+        let scale_pitch_bytes = match layout {
+            Fp8Layout::RowsUnderPitchedScales => Some(64),
+            Fp8Layout::Rows
+            | Fp8Layout::Tiles
+            | Fp8Layout::WordsInTiles
+            | Fp8Layout::StoredForRead { .. } => None,
         };
         let scales: Vec<f32> = (0..self.rows).map(Self::scale).collect();
         StoredTensor::of_quantized(
@@ -64,7 +77,7 @@ impl Fp8Rows {
             &Hardware::from_client(client),
             values.into_binding(),
             QuantScheme::fp8_per_row().with_store(store),
-            upload(client, &[self.rows, 1], &scales),
+            scale_column(client, &scales, scale_pitch_bytes),
             None,
             [M, K],
         )
@@ -147,6 +160,12 @@ fn beside(layout: Fp8Layout, format: PackedFormat) -> PackedProduct {
 fn rows_of_fp8_answer_at_every_staged_setting() {
     let rows = projection(Fp8Layout::Rows);
     check_staged(&[rows.clone().m(128).n(128).k(1024), rows.m(33).n(96).k(512)]);
+}
+
+#[test]
+fn rows_of_fp8_under_pitched_scales_answer_at_every_staged_setting() {
+    let rows = projection(Fp8Layout::RowsUnderPitchedScales);
+    check_staged(&[rows.m(33).n(96).k(512)]);
 }
 
 #[test]
