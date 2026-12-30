@@ -128,6 +128,36 @@ impl Composable for RmsNormFixture {
     }
 }
 
+/// The RMS norm of `x + r`, the sum a second output.
+struct ResidualRmsNormFixture {
+    rows: usize,
+    dim: usize,
+}
+
+impl Composable for ResidualRmsNormFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const R: Dimension = Dimension(0);
+        const D: Dimension = Dimension(1);
+        recorder.dims(&[(R, self.rows), (D, self.dim)]);
+        let x = recorder.input(&[R, D]);
+        let r = recorder.input(&[R, D]);
+        let w = recorder.input(&[D]);
+        let eps = recorder.scalar();
+        let added = recorder.map(MapOp::Add, &[x, r]);
+        let sq = recorder.map(MapOp::Mul, &[added, added]);
+        let sum = recorder.reduce(sq, Monoid::Sum, &[D]);
+        let mean = recorder.map(MapOp::DivExtent { dim: D }, &[sum]);
+        let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
+        let norm = recorder.map(MapOp::Mul, &[added, rsqrt]);
+        let out = recorder.map(MapOp::Mul, &[norm, w]);
+        recorder.output(added);
+        recorder.output(out).dynamic(&[R]);
+        for operand in [x, r, w, added, out] {
+            recorder.bind(OperandBindingSpec::plain(operand, F16));
+        }
+    }
+}
+
 struct SwigluFixture {
     rows: usize,
     dim: usize,
@@ -467,6 +497,27 @@ impl Composable for RadixTopKFixture {
         recorder.bind_plain(k, ElemType::UInt(UIntKind::U32));
         recorder.bind_plain(vals, F32);
         recorder.bind_plain(idxs, ElemType::UInt(UIntKind::U32));
+    }
+}
+
+#[test]
+fn cache_hits_allocate_zero_heap_memory_for_a_residual_rms_norm() {
+    let hw = devices::h100();
+    let problem = ResidualRmsNormFixture {
+        rows: 16,
+        dim: 1024,
+    };
+
+    for settings in [
+        ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+        ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+    ] {
+        let warm =
+            PreparedLaunch::prepare_composable(&hw, &problem, &settings).expect("residual warms");
+        let (hit, allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &problem, &settings));
+        assert_eq!(allocs, 0, "residual RMSNorm cache hit must not allocate");
+        assert!(warm.ptr_eq(&hit.expect("residual hits")));
     }
 }
 

@@ -511,6 +511,9 @@ fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
         inner.blueprint.step_count() == 0,
     )?;
     check_raw_node_preconditions(inner, aux_out.is_some(), raw_outputs.as_ref())?;
+    inner.blueprint.node_at(0).map_or(Ok(()), |node| {
+        node.check_row_reduce_operands(operands.operands.has_in2(), aux_out.is_some())
+    })?;
     let max_elem_bytes = operands
         .elements
         .iter()

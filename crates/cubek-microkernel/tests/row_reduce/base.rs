@@ -16,11 +16,31 @@ use cubek_microkernel::map::{
 use cubek_microkernel::row_reduce::RowReduceProgram;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use half::f16;
 
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 const EPSILON: f32 = 1e-5;
+
+fn rms_norm(input: &[f32], dim: usize) -> Vec<f32> {
+    let weight: Vec<f32> = (0..dim).map(|i| ((i * 11) % 17) as f32 / 8.0).collect();
+    input
+        .chunks(dim)
+        .flat_map(|row| {
+            let mean = row.iter().map(|&x| f64::from(x * x)).sum::<f64>() / dim as f64;
+            let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
+            row.iter().zip(&weight).map(move |(x, w)| x * factor * w)
+        })
+        .collect()
+}
+
+/// Small eighths off by a step `f16` drops from the larger sums, so the sum has to round.
+fn addend(count: usize) -> Vec<f32> {
+    (0..count)
+        .map(|i| ((i * 5) % 7) as f32 / 8.0 + 1.0 / 1024.0)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum RowReduceProgramKind {
@@ -28,11 +48,18 @@ pub enum RowReduceProgramKind {
     RmsNorm,
     /// `out = x - max(x)` (no `aux`, no `scalar0`).
     MaxCenter,
+    /// [`RmsNorm`](Self::RmsNorm) of `input + addend`, the sum written too.
+    ResidualRmsNorm,
 }
 
 impl RowReduceProgramKind {
     pub fn program(self) -> RowReduceProgram {
         match self {
+            Self::ResidualRmsNorm => RowReduceProgram {
+                load: Some(add_program()),
+                writes_sum: true,
+                ..Self::RmsNorm.program()
+            },
             Self::RmsNorm => {
                 let mut pro = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
                 pro[0] = MapStep {
@@ -64,6 +91,8 @@ impl RowReduceProgramKind {
                 };
                 RowReduceProgram {
                     monoid: Monoid::Sum,
+                    load: None,
+                    writes_sum: false,
                     prologue: MapProgram {
                         input_count: 1,
                         inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
@@ -115,6 +144,8 @@ impl RowReduceProgramKind {
                 };
                 RowReduceProgram {
                     monoid: Monoid::Max,
+                    load: None,
+                    writes_sum: false,
                     prologue: identity,
                     scalar_post: MapProgram {
                         input_count: 3,
@@ -133,6 +164,23 @@ impl RowReduceProgramKind {
                 }
             }
         }
+    }
+}
+
+fn add_program() -> MapProgram {
+    let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+    steps[0] = MapStep {
+        op: MapStepOp::Add,
+        lhs: MapOperand::Input(0),
+        rhs: MapOperand::Input(1),
+    };
+    MapProgram {
+        input_count: 2,
+        inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        step_count: 1,
+        steps,
+        output_step_index: 0,
+        has_scalar_input: false,
     }
 }
 
@@ -155,6 +203,7 @@ impl RowReduceCase {
         let [one, widest] = Lines::EVERY.map(|lines| (lines, lines));
         let widths = [one, widest, (Lines::Widest, Lines::One)];
         let settings: Vec<_> = settings.into_iter().collect();
+        let summed = settings.clone().into_iter().flat_map(Self::summed);
         [
             RowReduceProgramKind::RmsNorm,
             RowReduceProgramKind::MaxCenter,
@@ -176,7 +225,21 @@ impl RowReduceCase {
                 })
             })
         })
+        .chain(summed)
         .collect()
+    }
+
+    /// A row the units divide and one they do not, its sum rounded to `f16`.
+    fn summed(settings: RowReduceSettings) -> impl Iterator<Item = Self> {
+        let [divided, undivided, _] = RowBatch::SHAPES;
+        [divided, undivided].into_iter().map(move |batch| Self {
+            kind: RowReduceProgramKind::ResidualRmsNorm,
+            element: F16,
+            batch,
+            settings,
+            planned: Lines::Widest,
+            bound: Lines::Widest,
+        })
     }
 }
 
@@ -210,38 +273,47 @@ impl ScopeChecker for RowReduceChecker {
             false => None,
         };
         let out = tensor(vec![-7.0; rows * dim], shape![1, rows, dim]);
+        let residual = program.load.map(|_| {
+            let addend = tensor(addend(rows * dim), shape![1, rows, dim]);
+            (addend, tensor(vec![-7.0; rows * dim], shape![1, rows, dim]))
+        });
         let scalar0 = match program.has_scalar_input {
             true => Some(EPSILON),
             false => None,
         };
         launch.launch(
             client,
-            input.binding().into_tensor_arg(),
-            aux.as_ref().map(|t| t.clone().binding().into_tensor_arg()),
-            out.clone().binding().into_tensor_arg(),
+            input.binding(),
+            residual
+                .as_ref()
+                .map(|(addend, _)| addend.clone().binding()),
+            aux.as_ref().map(|t| t.clone().binding()),
+            out.clone().binding(),
+            residual.as_ref().map(|(_, sum)| sum.clone().binding()),
             scalar0,
         )?;
-        Ok(vec![Written {
-            name: "out",
-            tensor: out,
+        let written = |name, tensor| Written {
+            name,
+            tensor,
             host: HostDataType::F32,
-        }])
+        };
+        let sum = residual.map(|(_, sum)| written("sum", sum));
+        Ok([written("out", out)].into_iter().chain(sum).collect())
     }
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
         let RowBatch { rows, dim } = case.batch;
-        let input = RowBatch::eighths(rows * dim);
+        let mut input = RowBatch::eighths(rows * dim);
+        let sum = case.kind.program().load.map(|_| {
+            input
+                .iter_mut()
+                .zip(addend(rows * dim))
+                .for_each(|(x, r)| *x = f16::from_f32(*x + r).to_f32());
+            input.clone()
+        });
         let out: Vec<f32> = match case.kind {
-            RowReduceProgramKind::RmsNorm => {
-                let weight: Vec<f32> = (0..dim).map(|i| ((i * 11) % 17) as f32 / 8.0).collect();
-                input
-                    .chunks(dim)
-                    .flat_map(|row| {
-                        let mean = row.iter().map(|&x| f64::from(x * x)).sum::<f64>() / dim as f64;
-                        let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
-                        row.iter().zip(&weight).map(move |(x, w)| x * factor * w)
-                    })
-                    .collect()
+            RowReduceProgramKind::RmsNorm | RowReduceProgramKind::ResidualRmsNorm => {
+                rms_norm(&input, dim)
             }
             RowReduceProgramKind::MaxCenter => input
                 .chunks(dim)
@@ -251,16 +323,24 @@ impl ScopeChecker for RowReduceChecker {
                 })
                 .collect(),
         };
-        vec![HostData::row_major(
-            HostDataVec::F32(out),
-            shape![1, rows, dim],
-        )]
+        [out]
+            .into_iter()
+            .chain(sum)
+            .map(|values| HostData::row_major(HostDataVec::F32(values), shape![1, rows, dim]))
+            .collect()
     }
 
     fn tolerance(&self, case: &Self::Case) -> f32 {
         match case.element {
             F32 => 1e-4,
             _ => 4e-3,
+        }
+    }
+
+    fn tolerance_of(&self, case: &Self::Case, name: &'static str) -> f32 {
+        match name {
+            "sum" => 0.0,
+            _ => self.tolerance(case),
         }
     }
 }

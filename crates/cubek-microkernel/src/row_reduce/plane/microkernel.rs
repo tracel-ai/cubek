@@ -6,21 +6,24 @@ use cubecl::tile::Tile;
 use cubecl::tile::space::UnitShare;
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// One plane's run: each lane reads its lines of `input` as `share` lays them, evaluates
-/// `program.prologue`, reduces partials across the plane under `program.monoid`, evaluates
-/// `program.scalar_post` in `f32`, and writes `program.epilogue` into `out`.
+/// One plane's run: each lane reads its lines of `input` (plus `addend`'s, written to `sum`) as
+/// `share` lays them, evaluates `program.prologue`, reduces partials across the plane under
+/// `program.monoid`, evaluates `program.scalar_post` in `f32`, and writes `program.epilogue` into
+/// `out`.
 #[cube]
 pub fn plane_row_reduce_microkernel<E: Float, N: Size>(
     input: &Tile,
+    addend: &ComptimeOption<Tile>,
     aux: &ComptimeOption<Tile>,
     out: &mut OwnerLines,
+    sum: &ComptimeOption<Tile>,
     scalar0: ComptimeOption<f32>,
     dim_count: usize,
     #[comptime] share: RunShare,
     #[comptime] program: RowReduceProgram,
 ) {
     let mut row = HeldRow::<E, N>::new(share);
-    let reduced = plane_row_reduce_partial::<E, N>(&mut row, input, program);
+    let reduced = plane_row_reduce_partial::<E, N>(&mut row, input, addend, sum, program);
     plane_row_reduce_write::<E, N>(&row, aux, out, reduced, scalar0, dim_count, program);
 }
 
@@ -30,10 +33,12 @@ pub fn plane_row_reduce_microkernel<E: Float, N: Size>(
 pub fn plane_row_reduce_partial<E: Float, N: Size>(
     row: &mut HeldRow<E, N>,
     input: &Tile,
+    addend: &ComptimeOption<Tile>,
+    sum: &ComptimeOption<Tile>,
     #[comptime] program: RowReduceProgram,
 ) -> f32 {
     UnitShare::Plane.reduce::<f32>(
-        row.load(input, UNIT_POS_PLANE as usize, program),
+        row.load(input, addend, sum, UNIT_POS_PLANE as usize, program),
         program.monoid,
     )
 }

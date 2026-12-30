@@ -4,6 +4,7 @@
 
 use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
@@ -50,6 +51,7 @@ use cubek_microkernel::reduce::hypercube::{
 };
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
+use cubek_microkernel::row_reduce::RowReduceProgram;
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
 };
@@ -541,6 +543,54 @@ pub enum MicrokernelNode {
     DomainTransform(Box<DomainTransformMicrokernel>),
 }
 
+const MISSING_ADDEND: &str = "a row reduce of a sum launches with its second input as in2";
+const UNEXPECTED_ADDEND: &str = "a row reduce of one input launches without in2";
+const MISSING_SUM_OUTPUT: &str = "a row reduce that writes its sum launches with an aux_out";
+const UNEXPECTED_SUM_OUTPUT: &str = "a row reduce that writes no sum launches without an aux_out";
+
+impl MicrokernelNode {
+    /// A row reduce takes `in2` exactly when it adds a second input, and `aux_out` exactly when
+    /// it writes that sum; any other node passes.
+    pub(crate) fn check_row_reduce_operands(
+        &self,
+        has_addend: bool,
+        has_sum: bool,
+    ) -> Result<(), Decline> {
+        let Some(program) = row_reduce_program(self) else {
+            return Ok(());
+        };
+        let broken = [
+            (program.load.is_some() && !has_addend, MISSING_ADDEND),
+            (program.load.is_none() && has_addend, UNEXPECTED_ADDEND),
+            (program.writes_sum && !has_sum, MISSING_SUM_OUTPUT),
+            (!program.writes_sum && has_sum, UNEXPECTED_SUM_OUTPUT),
+        ]
+        .into_iter()
+        .find_map(|(broken, condition)| broken.then_some(condition));
+        broken.map_or(Ok(()), |condition| {
+            Err(Decline::Broken {
+                condition,
+                cause: None,
+            })
+        })
+    }
+}
+
+fn row_reduce_program(node: &MicrokernelNode) -> Option<RowReduceProgram> {
+    match node {
+        MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
+            Some(microkernel.program())
+        }
+        MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
+            Some(microkernel.program())
+        }
+        MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }) => {
+            Some(microkernel.program())
+        }
+        _ => None,
+    }
+}
+
 /// Compile-time sequence of [`MicrokernelNode`]s executed at one [`Scope`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MicrokernelComposition {
@@ -552,4 +602,95 @@ pub struct MicrokernelComposition {
     pub tile_slot_count: u16,
     /// Maximum loop unroll factor permitted while expanding the composition.
     pub max_unroll_count: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
+    use cubecl::tile::{Monoid, Space};
+    use cubek_std::devices;
+    use cubek_std::matmul_dimensions::{K, M};
+    use cubek_std::operand::OperandBindingSpec;
+
+    use super::{MISSING_ADDEND, MISSING_SUM_OUTPUT, UNEXPECTED_ADDEND, UNEXPECTED_SUM_OUTPUT};
+    use crate::plan::ExecutionPlan;
+    use crate::prepare::stage::{PreparedStage, StagePreparer};
+    use crate::prepare::workspace::WorkspacePolicy;
+    use crate::problem::{MapOp, ProblemComposition};
+    use crate::settings::{PlaneCompositionSettings, ScopeSettings};
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    /// A norm of `x`, or of `x + r`, its sum an output where `sum_written`.
+    fn row_norm(added: bool, sum_written: bool) -> PreparedStage {
+        let hw = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let r = added.then(|| pc.input(&[M, K]));
+        let row = r.map_or(x, |r| pc.map(MapOp::Add, &[x, r]));
+        let sq = pc.map(MapOp::Mul, &[row, row]);
+        let total = pc.reduce(sq, Monoid::Sum, &[K]);
+        let eps = pc.scalar();
+        let rsqrt = pc.map(MapOp::RsqrtEps, &[total, eps]);
+        let out = pc.map(MapOp::Mul, &[row, rsqrt]);
+        let sum = sum_written.then_some(row);
+        for output in [out].into_iter().chain(sum) {
+            pc.output(output);
+        }
+        let ids = [x, out].into_iter().chain(r).chain(sum);
+        let bindings: Vec<_> = ids.map(|id| OperandBindingSpec::plain(id, F16)).collect();
+        let plan = ExecutionPlan::plan(&hw, pc, &bindings).expect("the norm compiles");
+        let settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        StagePreparer::new()
+            .prepare(
+                &hw,
+                &plan.stages()[0],
+                &settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                false,
+            )
+            .expect("the norm prepares")
+    }
+
+    fn refusal(stage: &PreparedStage, has_addend: bool, has_sum: bool) -> &'static str {
+        let node = stage.blueprint.node_at(0).expect("the norm has a node");
+        match node.check_row_reduce_operands(has_addend, has_sum) {
+            Err(Decline::Broken { condition, .. }) => condition,
+            other => panic!("expected a broken launch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sum_row_reduce_launched_without_in2_is_broken() {
+        assert_eq!(
+            refusal(&row_norm(true, false), false, false),
+            MISSING_ADDEND
+        );
+    }
+
+    #[test]
+    fn a_plain_row_reduce_launched_with_in2_is_broken() {
+        assert_eq!(
+            refusal(&row_norm(false, false), true, false),
+            UNEXPECTED_ADDEND
+        );
+    }
+
+    #[test]
+    fn a_row_reduce_writing_its_sum_launched_without_aux_out_is_broken() {
+        assert_eq!(
+            refusal(&row_norm(true, true), true, false),
+            MISSING_SUM_OUTPUT
+        );
+    }
+
+    #[test]
+    fn a_row_reduce_writing_no_sum_launched_with_aux_out_is_broken() {
+        assert_eq!(
+            refusal(&row_norm(true, false), true, true),
+            UNEXPECTED_SUM_OUTPUT
+        );
+    }
 }

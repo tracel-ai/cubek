@@ -57,6 +57,9 @@ use crate::routines::reduce_input::{resolve_top_k, serve_bias_tile, serve_reduce
 /// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
 /// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
+///
+/// A row reduce reads its rows from `in0`, their weight from `in1` and a second input of their sum
+/// from `in2`, and writes that sum to `aux_out`, whatever the graph's input order.
 #[allow(
     clippy::extra_unused_type_parameters,
     clippy::needless_range_loop,
@@ -160,6 +163,7 @@ pub fn cube_composition_kernel<
                 run_cube_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -170,6 +174,7 @@ pub fn cube_composition_kernel<
                 run_cube_groups_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -533,6 +538,7 @@ fn run_cube_window_direct(
 fn run_cube_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    sum: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
@@ -542,16 +548,21 @@ fn run_cube_row_reduce<S: ServedDestination>(
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
     let aux = operands.optional_input1_tile(partitioning);
+    let addend = operands.optional_input2_tile(partitioning);
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
         let aux_cube = window_optional(&aux, &cube);
+        let addend_cube = window_optional(&addend, &cube);
+        let sum_cube = window_optional(sum, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),
+            &addend_cube,
             &aux_cube,
             &o.at(&cube),
+            &sum_cube,
             scalar0,
             stage.clone(),
         );
@@ -562,6 +573,7 @@ fn run_cube_row_reduce<S: ServedDestination>(
 fn run_cube_groups_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    sum: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
@@ -574,16 +586,21 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
     let aux = operands.optional_input1_tile(partitioning);
+    let addend = operands.optional_input2_tile(partitioning);
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
         let aux_cube = window_optional(&aux, &cube);
+        let addend_cube = window_optional(&addend, &cube);
+        let sum_cube = window_optional(sum, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),
+            &addend_cube,
             &aux_cube,
             &o.at(&cube),
+            &sum_cube,
             scalar0,
             group_count,
             stage.clone(),

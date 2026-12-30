@@ -8,15 +8,17 @@ use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One cube's rows, `group_count` of them, each owned by a group of units laid out as `share`
-/// says: each unit reads its lines of the group's row, evaluates `program.prologue`, reduces
-/// partials across its group under `program.monoid` via `reduce`, evaluates
-/// `program.scalar_post`, and writes `program.epilogue` through [`CubeStore`].
+/// says: each unit reads its lines of the group's row (plus `addend`'s, written to `sum`),
+/// evaluates `program.prologue`, reduces partials across its group under `program.monoid` via
+/// `reduce`, evaluates `program.scalar_post`, and writes `program.epilogue` through [`CubeStore`].
 #[cube]
 pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
+    addend: &ComptimeOption<Tile>,
     aux: &ComptimeOption<Tile>,
     out: &Tile,
+    sum: &ComptimeOption<Tile>,
     scalar0: ComptimeOption<f32>,
     #[comptime] share: RunShare,
     #[comptime] reduce: GroupReduce,
@@ -32,7 +34,9 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     for group in cube {
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);
         let mut row = HeldRow::<E, N>::new(share);
-        let partial = row.load(&input.at(&group), unit, program);
+        let addend_group = window_optional(addend, &group);
+        let sum_group = window_optional(sum, &group);
+        let partial = row.load(&input.at(&group), &addend_group, &sum_group, unit, program);
         let reduced = group_reduce(
             partial,
             slot,

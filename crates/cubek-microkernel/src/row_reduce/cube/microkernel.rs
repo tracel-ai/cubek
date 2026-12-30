@@ -11,8 +11,10 @@ use cubecl::{self as cubecl, cube, prelude::*};
 pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
+    addend: &ComptimeOption<Tile>,
     aux: &ComptimeOption<Tile>,
     out: &Tile,
+    sum: &ComptimeOption<Tile>,
     scalar0: ComptimeOption<f32>,
     #[comptime] plane: PlaneRowReduceMicrokernel,
     #[comptime] plane_count: usize,
@@ -28,7 +30,10 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     for run in cube {
         let (slot, lane) = (UNIT_POS_Y as usize, UNIT_POS_PLANE as usize);
         let mut row = owner.hold::<E, N>();
-        let run_partial = owner.reduce_run::<E, N>(&mut row, &input.at(&run));
+        let addend_run = window_optional(addend, &run);
+        let sum_run = window_optional(sum, &run);
+        let run_partial =
+            owner.reduce_run::<E, N>(&mut row, &input.at(&run), &addend_run, &sum_run);
 
         let mut slots = Shared::<[f32]>::new_slice(plane_count);
         if lane == 0 {

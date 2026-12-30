@@ -127,13 +127,17 @@ impl CubeGroupsRowReduceMicrokernel {
 #[cube]
 impl CubeGroupsRowReduceMicrokernel {
     /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (and
-    /// optional `aux`), writing `out` through [`CubeStore`](crate::row_store::CubeStore)
-    /// configured by `stage`.
+    /// optional `addend` and `aux`), writing `out` through
+    /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, and the held rows into
+    /// `sum` when given.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`dim_count`](Self::dim_count).
+    /// - Active operands (`addend`, `aux` and `sum` when `Some`, and `out` under
+    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
+    ///   [`dim_count`](Self::dim_count).
+    /// - `addend` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s `load` is.
+    /// - `sum` is shaped like `input` and aliases no other operand.
     /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_aux_input` is true.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
@@ -145,8 +149,10 @@ impl CubeGroupsRowReduceMicrokernel {
         &self,
         cube: &Region,
         input: &Tile,
+        addend: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
+        sum: &ComptimeOption<Tile>,
         scalar0: ComptimeOption<f32>,
         #[comptime] group_count: usize,
         #[comptime] stage: CubeStage,
@@ -155,8 +161,10 @@ impl CubeGroupsRowReduceMicrokernel {
         cube_groups_row_reduce_microkernel::<E, N>(
             cube,
             input,
+            addend,
             aux,
             out,
+            sum,
             scalar0,
             comptime!(RunShare {
                 elements: self.dim_count,

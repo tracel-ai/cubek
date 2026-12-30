@@ -4,6 +4,7 @@ use cubecl::{
     future,
     ir::ElemType,
     std::tensor::TensorHandle,
+    tile::launch::Decline,
     zspace::Shape,
 };
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
@@ -14,7 +15,7 @@ use cubek_std::{
 };
 use cubek_test_utils::{Nvfp4Out, RunSamples, TestInput};
 
-use crate::kernels::{RmsNormCall, RmsNormCandidate};
+use crate::kernels::{RmsNormCall, RmsNormCandidate, RmsNormTensors};
 
 use super::{RmsNormOutput, RmsNormSpec, RmsNormStrategy};
 
@@ -81,6 +82,13 @@ struct RmsNormInputs {
     input: TensorHandle,
     weight: TensorHandle,
     out: RmsNormOut,
+    residual: Option<RmsNormResidual>,
+}
+
+#[derive(Clone)]
+struct RmsNormResidual {
+    addend: TensorHandle,
+    sum: TensorHandle,
 }
 
 fn uniform(client: &Client, shape: Vec<usize>, elem: ElemType, seed: u64) -> TensorHandle {
@@ -114,6 +122,41 @@ fn select_candidate(strategy: RmsNormStrategy, hw: &Hardware) -> Result<RmsNormC
         .ok_or_else(|| "strategy lists no candidate on this device".to_string())
 }
 
+fn launch_plain(
+    candidate: &RmsNormCandidate,
+    call: &RmsNormCall,
+    out: RmsNormOut,
+) -> Result<(), Decline> {
+    match out {
+        RmsNormOut::Plain(handle) => candidate.launch_contiguous(call, handle).map(|_| ()),
+        RmsNormOut::Encoded(stored) => candidate.launch_encoded(call, *stored),
+    }
+}
+
+fn launch_residual(
+    candidate: &RmsNormCandidate,
+    call: &RmsNormCall,
+    out: RmsNormOut,
+    residual: RmsNormResidual,
+) -> Result<(), Decline> {
+    let hw = Hardware::from_client(&call.client);
+    let (input, weight) = (call.input.clone(), call.weight.clone());
+    let addend = PlainTensor::from_handle(residual.addend);
+    let sum = Some(residual.sum);
+    match out {
+        RmsNormOut::Plain(handle) => {
+            RmsNormTensors::contiguous(&call.client, &hw, input, weight, handle)
+                .and_then(|tensors| tensors.with_residual(&hw, addend, sum))
+                .and_then(|tensors| candidate.launch_staged(&tensors, call.epsilon))
+        }
+        RmsNormOut::Encoded(stored) => {
+            RmsNormTensors::encoded(&call.client, &hw, input, weight, *stored)
+                .and_then(|tensors| tensors.with_residual(&hw, addend, sum))
+                .and_then(|tensors| candidate.launch_staged_encoded(&tensors, call.epsilon))
+        }
+    }
+}
+
 impl Benchmark for RmsNormBench {
     type Input = Result<RmsNormInputs, String>;
     type Output = ();
@@ -135,11 +178,16 @@ impl Benchmark for RmsNormBench {
                 RmsNormOut::Encoded(Box::new(nvfp4_stored(&self.client, s.rows, s.dim)))
             }
         };
+        let residual = s.residual.then(|| RmsNormResidual {
+            addend: uniform(&self.client, vec![s.rows, s.dim], elem, 2),
+            sum: TensorHandle::zeros(&self.client, Shape::new([s.rows, s.dim]), elem),
+        });
         Ok(RmsNormInputs {
             candidate,
             input,
             weight,
             out,
+            residual,
         })
     }
 
@@ -151,17 +199,11 @@ impl Benchmark for RmsNormBench {
             weight: PlainTensor::from_handle(input.weight),
             epsilon: EPSILON,
         };
-        match input.out {
-            RmsNormOut::Plain(handle) => input
-                .candidate
-                .launch_contiguous(&call, handle)
-                .map(|_| ())
-                .map_err(|e| format!("{e}")),
-            RmsNormOut::Encoded(stored) => input
-                .candidate
-                .launch_encoded(&call, *stored)
-                .map_err(|e| format!("{e}")),
-        }
+        let launched = match input.residual {
+            Some(residual) => launch_residual(&input.candidate, &call, input.out, residual),
+            None => launch_plain(&input.candidate, &call, input.out),
+        };
+        launched.map_err(|e| format!("{e}"))
     }
 
     fn num_samples(&self) -> usize {
@@ -171,9 +213,10 @@ impl Benchmark for RmsNormBench {
     fn name(&self) -> String {
         let s = self.spec;
         format!(
-            "{}-rms-norm-{:?}-{}-{}-{}x{}",
+            "{}-rms-norm-{:?}-{}{}-{}-{}x{}",
             self.client.name(),
             self.strategy,
+            if s.residual { "residual-" } else { "" },
             s.output.as_tag(),
             s.dtype.as_tag(),
             s.rows,

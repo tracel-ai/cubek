@@ -1,7 +1,9 @@
 //! How an RMS-norm launch reads its operands and binds them.
 
+use crate::kernels::residual::RmsNormResidualProblem;
 use crate::kernels::{RmsNormOperands, RmsNormRoutineProblem};
 use cubecl::client::Client;
+use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
@@ -34,8 +36,10 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// one it carries, or as `[r, d]`, a row for each row of an entry; the output allocated dense in
 /// the input's shape and written through the same `[b, r, d]` view.
 ///
-/// The output is `Out`: an [`RmsNormOutputBuffer`] the launch allocates, a [`Geometry`] the caller
-/// binds, or an [`EncodedRows`] or [`TiledRows`] the caller allocates.
+/// The output is `Out`: an [`RmsNormOutputBuffer`] the launch allocates or the caller supplies, a
+/// [`Geometry`] the caller binds, or an [`EncodedRows`] or [`TiledRows`] the caller allocates.
+///
+/// With a residual, the rows normalized are those of `input + residual`.
 #[derive(Clone)]
 pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     client: Client,
@@ -43,6 +47,15 @@ pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     weight: PlainTensor,
     out: Out,
     problem: RmsNormRoutineProblem,
+    shape: Vec<usize>,
+    residual: Option<RmsNormResidual>,
+}
+
+/// The `[b, r, d]` views of a norm's second input and of the sum it writes.
+#[derive(Debug, Clone)]
+struct RmsNormResidual {
+    addend: PlainTensor,
+    sum: Option<PlainTensor>,
 }
 
 impl<Out: core::fmt::Debug> core::fmt::Debug for RmsNormTensors<Out> {
@@ -52,6 +65,7 @@ impl<Out: core::fmt::Debug> core::fmt::Debug for RmsNormTensors<Out> {
             .field("weight", &self.weight)
             .field("out", &self.out)
             .field("problem", &self.problem)
+            .field("residual", &self.residual)
             .finish_non_exhaustive()
     }
 }
@@ -94,12 +108,23 @@ pub const RMS_NORM_OUTPUT_UNREAD: Decline = Decline::Unserved {
     why: "the output takes the input's shape and element, laid densely",
 };
 
+/// What a residual launch declines before preparing anything: a residual of another shape or
+/// element than the input's.
+pub const RMS_NORM_RESIDUAL_DIFFERS: Decline = Decline::Unserved {
+    why: "the residual takes the input's shape and element",
+};
+
 /// What a packed or tiled launch declines before preparing anything: a weight a row whose rows
 /// are not the input's, which puts the rows in several batch entries, where a matrix of rows lies
 /// in one.
 pub const RMS_NORM_ROWS_IN_ENTRIES: Decline = Decline::Unserved {
     why: "a packed or tiled RMS norm writes dense rows, one batch entry of them",
 };
+
+/// What binding tensors that hold a residual by hand returns: the three operands state the norm of
+/// the input alone.
+const RESIDUAL_NEEDS_A_CANDIDATE: &str =
+    "tensors holding a residual launch through their candidate";
 
 struct RmsNormInputs {
     client: Client,
@@ -155,7 +180,7 @@ impl RmsNormInputs {
         (total_rows, dim, weight_rows): (usize, usize, usize),
         one_entry: bool,
     ) -> Self {
-        let read_bytes = hw.properties.io_width() as u64 / 8;
+        let read_bytes = read_bytes(hw);
         let shape = input.shape().to_vec();
         let starts_on_a_read = input.start_bytes().is_multiple_of(read_bytes.max(1));
         let input = match input.as_batched_rows(dim) {
@@ -195,9 +220,10 @@ impl RmsNormInputs {
     }
 
     fn into_contiguous(self, out: TensorHandle) -> RmsNormTensors {
-        let (batch, rows, dim) = (self.batch, self.rows, self.dim);
-        let rows = PlainTensor::from_handle(out.clone())
-            .viewed(Metadata::new([batch, rows, dim], [rows * dim, dim, 1]));
+        let rows = contiguous_rows(
+            PlainTensor::from_handle(out.clone()),
+            [self.batch, self.rows, self.dim],
+        );
         let placement = Placement::from(&rows);
         self.with_out(
             RmsNormOutputBuffer { handle: out, rows },
@@ -214,6 +240,8 @@ impl RmsNormInputs {
             weight: self.weight,
             out,
             problem,
+            shape: self.shape,
+            residual: None,
         }
     }
 
@@ -264,6 +292,44 @@ impl RmsNormTensors {
         Ok(operands.into_contiguous(out))
     }
 
+    /// [`new`](Self::new), its output written into `out`, which the caller allocates.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), and [`RMS_NORM_OUTPUT_UNREAD`].
+    pub fn contiguous(
+        client: &Client,
+        hw: &Hardware,
+        input: PlainTensor,
+        weight: PlainTensor,
+        out: TensorHandle,
+    ) -> Result<Self, Decline> {
+        let dims = RmsNormInputs::admit(client, &input, &weight, false)?;
+        if !is_output_of(&out, &input.shape(), input.elem()) {
+            return Err(RMS_NORM_OUTPUT_UNREAD);
+        }
+        Ok(RmsNormInputs::new(client, hw, input, weight, dims, false).into_contiguous(out))
+    }
+
+    /// The norm of `input + residual`, the sum written into `sum` where given.
+    ///
+    /// # Assumptions
+    ///
+    /// - `sum` shares no element with another operand.
+    ///
+    /// # Errors
+    ///
+    /// [`RMS_NORM_RESIDUAL_DIFFERS`], [`ELEMENT_NOT_ON_DEVICE`], and [`RMS_NORM_OUTPUT_UNREAD`]
+    /// for `sum`.
+    pub fn with_residual(
+        self,
+        hw: &Hardware,
+        residual: PlainTensor,
+        sum: Option<TensorHandle>,
+    ) -> Result<Self, Decline> {
+        self.residual_added(hw, residual, sum)
+    }
+
     /// The output, in the input's shape.
     pub fn into_out(self) -> TensorHandle {
         self.out.handle
@@ -273,8 +339,20 @@ impl RmsNormTensors {
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what `prepared` settled.
+    /// [`Decline::Broken`] where the tile engine refuses what `prepared` settled, or where the
+    /// tensors hold a residual.
     pub fn bind(&self, prepared: &PreparedLaunch) -> Result<RmsNormBinding<Bound>, Decline> {
+        self.plain_only()?;
+        self.bind_norm(prepared)
+    }
+}
+
+impl RmsNormTensors {
+    /// [`bind`](Self::bind) for a launch that binds the residual beside it.
+    pub(crate) fn bind_norm(
+        &self,
+        prepared: &PreparedLaunch,
+    ) -> Result<RmsNormBinding<Bound>, Decline> {
         self.bind_with(prepared, |launcher, width| {
             launcher
                 .arg(self.out.rows.binding().clone(), self.problem.element)
@@ -283,23 +361,6 @@ impl RmsNormTensors {
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)
         })
-    }
-}
-
-impl RmsNormTensors {
-    pub(crate) fn contiguous(
-        client: &Client,
-        hw: &Hardware,
-        input: PlainTensor,
-        weight: PlainTensor,
-        out: TensorHandle,
-    ) -> Result<Self, Decline> {
-        let dims = RmsNormInputs::admit(client, &input, &weight, false)?;
-        let dense = !out.metadata.tiling.is_tiled() && is_dense(out.shape(), out.strides());
-        if !out.shape().iter().eq(input.shape().iter()) || out.dtype != input.elem() || !dense {
-            return Err(RMS_NORM_OUTPUT_UNREAD);
-        }
-        Ok(RmsNormInputs::new(client, hw, input, weight, dims, false).into_contiguous(out))
     }
 }
 
@@ -372,12 +433,41 @@ impl RmsNormTensors<EncodedRows> {
         Ok(operands.with_out(out, placement, store))
     }
 
+    /// The norm of `input + residual`, as [`RmsNormTensors::with_residual`].
+    ///
+    /// # Assumptions
+    ///
+    /// - `sum` shares no element with another operand.
+    ///
+    /// # Errors
+    ///
+    /// As [`RmsNormTensors::with_residual`].
+    pub fn with_residual(
+        self,
+        hw: &Hardware,
+        residual: PlainTensor,
+        sum: Option<TensorHandle>,
+    ) -> Result<Self, Decline> {
+        self.residual_added(hw, residual, sum)
+    }
+
     /// The rows and weight bound under `prepared`, and the output under its scales.
     ///
     /// # Errors
     ///
     /// As [`RmsNormTensors::bind`].
     pub fn bind(
+        &self,
+        prepared: &PreparedLaunch,
+    ) -> Result<RmsNormBinding<TileTensorLaunch>, Decline> {
+        self.plain_only()?;
+        self.bind_norm(prepared)
+    }
+}
+
+impl RmsNormTensors<EncodedRows> {
+    /// [`bind`](Self::bind) for a launch that binds the residual beside it.
+    pub(crate) fn bind_norm(
         &self,
         prepared: &PreparedLaunch,
     ) -> Result<RmsNormBinding<TileTensorLaunch>, Decline> {
@@ -423,13 +513,113 @@ impl<Out> RmsNormTensors<Out> {
         &self.client
     }
 
-    /// The problem the tensors state.
+    /// The problem of the plain norm; with a residual, [`bind`](RmsNormTensors::bind) refuses
+    /// what it prepares.
     pub fn problem(&self) -> &RmsNormRoutineProblem {
         &self.problem
     }
 }
 
 impl<Out> RmsNormTensors<Out> {
+    /// The problem a launch prepares where the tensors hold a residual.
+    pub(crate) fn residual_problem(&self) -> Option<RmsNormResidualProblem<'_>> {
+        self.residual
+            .as_ref()
+            .map(|residual| RmsNormResidualProblem {
+                norm: &self.problem,
+                residual: Placement::from(&residual.addend),
+                sum: residual.sum.as_ref().map(Placement::from),
+            })
+    }
+
+    /// The residual and the sum bound under `launcher` at `width`, each where held.
+    pub(crate) fn bind_residual(
+        &self,
+        launcher: &Launcher,
+        width: usize,
+    ) -> Result<(Option<TileTensorLaunch>, Option<TileTensorLaunch>), Decline> {
+        let bind = |tensor: &PlainTensor| {
+            self.bind_rows(launcher, width, tensor, &[B, R])
+                .map(Bound::arg)
+        };
+        let addend = self.residual.as_ref().map(|residual| &residual.addend);
+        let sum = self
+            .residual
+            .as_ref()
+            .and_then(|residual| residual.sum.as_ref());
+        Ok((addend.map(bind).transpose()?, sum.map(bind).transpose()?))
+    }
+}
+
+impl<Out> RmsNormTensors<Out> {
+    fn plain_only(&self) -> Result<(), Decline> {
+        match self.residual {
+            None => Ok(()),
+            Some(_) => Err(Decline::Broken {
+                condition: RESIDUAL_NEEDS_A_CANDIDATE,
+                cause: None,
+            }),
+        }
+    }
+
+    fn residual_added(
+        mut self,
+        hw: &Hardware,
+        residual: PlainTensor,
+        sum: Option<TensorHandle>,
+    ) -> Result<Self, Decline> {
+        let element = self.problem.element;
+        if residual.elem() != element || residual.shape().as_slice() != self.shape.as_slice() {
+            return Err(RMS_NORM_RESIDUAL_DIFFERS);
+        }
+        if !residual.runs_on(&self.client) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
+        }
+        if sum
+            .as_ref()
+            .is_some_and(|sum| !is_output_of(sum, &self.shape, element))
+        {
+            return Err(RMS_NORM_OUTPUT_UNREAD);
+        }
+        let dims: [usize; 3] = [self.problem.batch, self.problem.rows, self.problem.dim];
+        self.residual = Some(RmsNormResidual {
+            addend: self.viewed_as_input(hw, residual, dims),
+            sum: sum.map(|sum| contiguous_rows(PlainTensor::from_handle(sum), dims)),
+        });
+        Ok(self)
+    }
+
+    /// `residual` over the input's `[b, r, d]`, read where it lies or copied dense.
+    fn viewed_as_input(
+        &self,
+        hw: &Hardware,
+        residual: PlainTensor,
+        dims: [usize; 3],
+    ) -> PlainTensor {
+        let read_bytes = read_bytes(hw);
+        let starts_on_a_read = residual.start_bytes().is_multiple_of(read_bytes.max(1));
+        match residual.as_batched_rows(self.problem.dim) {
+            Some(rows) if starts_on_a_read && rows.shape() == self.input.shape() => rows,
+            _ => contiguous_rows(residual.make_dense_aligned(&self.client, read_bytes), dims),
+        }
+    }
+
+    fn bind_rows(
+        &self,
+        launcher: &Launcher,
+        width: usize,
+        tensor: &PlainTensor,
+        leading: &[Dimension],
+    ) -> Result<Bound, Decline> {
+        let (meta, dimensions) = self.problem.store.restated(&tensor.meta(), leading);
+        launcher
+            .arg(tensor.bound_as(meta), self.problem.element)
+            .dimensions(&dimensions)
+            .vectorize(width)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)
+    }
+
     fn bind_with<T>(
         &self,
         prepared: &PreparedLaunch,
@@ -438,13 +628,7 @@ impl<Out> RmsNormTensors<Out> {
         let launcher = prepared.launcher(self.client())?;
         let width = prepared.width();
         let bind = |tensor: &PlainTensor, leading: &[Dimension]| {
-            let (meta, dimensions) = self.problem.store.restated(&tensor.meta(), leading);
-            launcher
-                .arg(tensor.bound_as(meta), self.problem.element)
-                .dimensions(&dimensions)
-                .vectorize(width)
-                .build()
-                .or_broken(ADMITTED_PLAN_RUNS)
+            self.bind_rows(&launcher, width, tensor, leading)
         };
         let weight_leading: &[Dimension] = match self.weight.shape().len() == 2 {
             true => &[R],
@@ -460,6 +644,20 @@ impl<Out> RmsNormTensors<Out> {
             out,
         })
     }
+}
+
+fn read_bytes(hw: &Hardware) -> u64 {
+    hw.properties.io_width() as u64 / 8
+}
+
+/// Whether `out` takes a norm of rows of `shape` and `element`: the same, laid densely.
+fn is_output_of(out: &TensorHandle, shape: &[usize], element: ElemType) -> bool {
+    let dense = !out.metadata.tiling.is_tiled() && is_dense(out.shape(), out.strides());
+    out.shape().iter().eq(shape.iter()) && out.dtype == element && dense
+}
+
+fn contiguous_rows(tensor: PlainTensor, [batch, rows, dim]: [usize; 3]) -> PlainTensor {
+    tensor.viewed(Metadata::new([batch, rows, dim], [rows * dim, dim, 1]))
 }
 
 /// The operands of a launch bound under one launcher, the output as `Out`.
@@ -485,6 +683,7 @@ impl<Out> RmsNormBinding<Out> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::RmsNormCandidate;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_test_utils::client;
 
@@ -586,6 +785,62 @@ mod tests {
         .err();
 
         assert_eq!(declined, Some(RMS_NORM_OUTPUT_UNREAD));
+    }
+
+    fn residual_declined(residual: PlainTensor, sum: Option<TensorHandle>) -> Option<Decline> {
+        let hw = Hardware::from_client(&client());
+        RmsNormTensors::new(&client(), &hw, zeros(&[4, 8], F32), zeros(&[8], F32))
+            .expect("the norm stages")
+            .with_residual(&hw, residual, sum)
+            .err()
+    }
+
+    #[test]
+    fn a_residual_of_another_shape_declines() {
+        assert_eq!(
+            residual_declined(zeros(&[8, 4], F32), None),
+            Some(RMS_NORM_RESIDUAL_DIFFERS)
+        );
+    }
+
+    #[test]
+    fn a_residual_of_another_element_declines() {
+        assert_eq!(
+            residual_declined(zeros(&[4, 8], F16), None),
+            Some(RMS_NORM_RESIDUAL_DIFFERS)
+        );
+    }
+
+    #[test]
+    fn a_sum_buffer_of_another_shape_declines() {
+        let sum = TensorHandle::zeros(&client(), vec![4, 4], F32);
+
+        assert_eq!(
+            residual_declined(zeros(&[4, 8], F32), Some(sum)),
+            Some(RMS_NORM_OUTPUT_UNREAD)
+        );
+    }
+
+    #[test]
+    fn a_norm_holding_a_residual_refuses_to_bind_alone() {
+        let hw = Hardware::from_client(&client());
+        let tensors = RmsNormTensors::new(&client(), &hw, zeros(&[4, 8], F32), zeros(&[8], F32))
+            .expect("the norm stages")
+            .with_residual(&hw, zeros(&[4, 8], F32), None)
+            .expect("the residual matches");
+        let prepared = RmsNormCandidate::floor(&hw)
+            .prepare(tensors.problem())
+            .expect("the floor serves every float row");
+
+        let bound = tensors.bind(&prepared);
+
+        assert!(matches!(
+            bound.err(),
+            Some(Decline::Broken {
+                condition: RESIDUAL_NEEDS_A_CANDIDATE,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
-use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, Levels, Partitioning, Space, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeGroupsRowReduceMicrokernelSettings,
@@ -107,13 +107,20 @@ impl RowReduceLaunch {
         })
     }
 
-    /// Launches the selected row-reduce microkernel with optional `aux` tile and `scalar0`.
+    /// Launches the selected row-reduce microkernel with optional `addend` rows, `aux` tile,
+    /// `sum` rows and `scalar0`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each operand is its own argument"
+    )]
     pub fn launch(
         &self,
         client: &Client,
-        input: TensorArg,
-        aux: Option<TensorArg>,
-        out: TensorArg,
+        input: TensorBinding,
+        addend: Option<TensorBinding>,
+        aux: Option<TensorBinding>,
+        out: TensorBinding,
+        sum: Option<TensorBinding>,
         scalar0: Option<f32>,
     ) -> Result<(), Decline> {
         let (store, dim) = (self.item.store, self.item.dim_count);
@@ -149,22 +156,26 @@ impl RowReduceLaunch {
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let (element, width) = (self.item.element, self.width);
-        let input = TileTensorLaunch::new(input, element, width, TileSpec::direct(&[B, R, D]));
-        let aux = match aux {
-            Some(arg) => ComptimeOptionArgs::Some(TileTensorLaunch::new(
-                arg,
-                element,
-                width,
-                TileSpec::direct(&[D]),
-            )),
-            None => ComptimeOptionArgs::None,
+        let bound = |binding: TensorBinding, dimensions: &'static [Dimension]| {
+            launcher
+                .arg(binding, element)
+                .dimensions(dimensions)
+                .vectorize(width)
+                .build()
+                .map(|bound| bound.arg())
         };
-        let out = TileTensorLaunch::new(out, element, width, TileSpec::direct(&[B, R, D]));
+        let rows_operand = |binding: TensorBinding| bound(binding, &[B, R, D]);
+        let input = rows_operand(input)?;
+        let addend = addend.map(rows_operand).transpose()?.into();
+        let sum = sum.map(rows_operand).transpose()?.into();
+        let aux = aux.map(|aux| bound(aux, &[D])).transpose()?.into();
+        let out = rows_operand(out)?;
         let scalar0 = match scalar0 {
             Some(v) => ComptimeOptionArgs::Some(v),
             None => ComptimeOptionArgs::None,
         };
-        // SAFETY: every operand is bound through the launcher at the problem's own extents.
+        // SAFETY: every operand is bound through the launcher at the problem's own extents, which
+        // masks the rows a group past the last one reaches.
         unsafe {
             match self.microkernel {
                 RowReduceMicrokernel::Plane(mk) => plane_row_reduce_kernel::launch_unchecked(
@@ -172,8 +183,10 @@ impl RowReduceLaunch {
                     launcher.cube_count(),
                     launcher.cube_dim(),
                     input,
+                    addend,
                     aux,
                     out,
+                    sum,
                     scalar0,
                     launcher.partitioning_arg(),
                     mk,
@@ -184,8 +197,10 @@ impl RowReduceLaunch {
                     launcher.cube_count(),
                     launcher.cube_dim(),
                     input,
+                    addend,
                     aux,
                     out,
+                    sum,
                     scalar0,
                     launcher.partitioning_arg(),
                     mk,
@@ -199,8 +214,10 @@ impl RowReduceLaunch {
                     launcher.cube_count(),
                     launcher.cube_dim(),
                     input,
+                    addend,
                     aux,
                     out,
+                    sum,
                     scalar0,
                     launcher.partitioning_arg(),
                     microkernel,
@@ -216,15 +233,19 @@ impl RowReduceLaunch {
 /// Component-test launch kernel for [`PlaneRowReduceMicrokernel`].
 ///
 /// - `input`: primary rows `[1, rows, dim]`.
+/// - `addend`: optional second rows `[1, rows, dim]`.
 /// - `aux`: optional auxiliary `[dim]` tile.
 /// - `out`: output rows `[1, rows, dim]`.
+/// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch planes and rows.
 #[cube(launch_unchecked)]
 fn plane_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,
+    addend: &ComptimeOption<TileTensor<'_>>,
     aux: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
+    sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
@@ -232,15 +253,19 @@ fn plane_row_reduce_kernel<E: Float>(
 ) {
     let x = input.tile(&partitioning);
     let w = opt_tile(aux, &partitioning);
+    let addend = opt_tile(addend, &partitioning);
     let o = out.tile_mut(&partitioning);
+    let s = opt_tile_mut(sum, &partitioning);
     let dim_count = comptime!(x.space().extent(D));
     for plane in &partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         let w_plane = opt_at(&w, &plane);
         microkernel.runtime().row_reduce::<E>(
             &x.at(&plane),
+            &opt_at(&addend, &plane),
             &w_plane,
             &mut row_out,
+            &opt_at(&s, &plane),
             scalar0,
             dim_count,
         );
@@ -250,15 +275,19 @@ fn plane_row_reduce_kernel<E: Float>(
 /// Component-test launch kernel for [`CubeRowReduceMicrokernel`].
 ///
 /// - `input`: primary rows `[1, rows, dim]`.
+/// - `addend`: optional second rows `[1, rows, dim]`.
 /// - `aux`: optional auxiliary `[dim]` tile.
 /// - `out`: output rows `[1, rows, dim]`.
+/// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch cubes and plane runs.
 #[cube(launch_unchecked)]
 fn cube_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,
+    addend: &ComptimeOption<TileTensor<'_>>,
     aux: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
+    sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
     partitioning: Partitioning,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
@@ -266,14 +295,18 @@ fn cube_row_reduce_kernel<E: Float>(
 ) {
     let x = input.tile(&partitioning);
     let w = opt_tile(aux, &partitioning);
+    let addend = opt_tile(addend, &partitioning);
     let o = out.tile_mut(&partitioning);
+    let s = opt_tile_mut(sum, &partitioning);
     for cube in &partitioning {
         let w_cube = opt_at(&w, &cube);
         microkernel.runtime().row_reduce::<E>(
             &cube,
             &x.at(&cube),
+            &opt_at(&addend, &cube),
             &w_cube,
             &o.at(&cube),
+            &opt_at(&s, &cube),
             scalar0,
             CubeStage::Direct,
         );
@@ -283,15 +316,19 @@ fn cube_row_reduce_kernel<E: Float>(
 /// Component-test launch kernel for [`CubeGroupsRowReduceMicrokernel`].
 ///
 /// - `input`: primary rows `[1, rows, dim]`.
+/// - `addend`: optional second rows `[1, rows, dim]`.
 /// - `aux`: optional auxiliary `[dim]` tile.
 /// - `out`: output rows `[1, rows, dim]`.
+/// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch cubes and unit groups.
 #[cube(launch_unchecked)]
 fn cube_groups_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,
+    addend: &ComptimeOption<TileTensor<'_>>,
     aux: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
+    sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
     partitioning: Partitioning,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
@@ -300,14 +337,18 @@ fn cube_groups_row_reduce_kernel<E: Float>(
 ) {
     let x = input.tile(&partitioning);
     let w = opt_tile(aux, &partitioning);
+    let addend = opt_tile(addend, &partitioning);
     let o = out.tile_mut(&partitioning);
+    let s = opt_tile_mut(sum, &partitioning);
     for cube in &partitioning {
         let w_cube = opt_at(&w, &cube);
         microkernel.runtime().row_reduce::<E>(
             &cube,
             &x.at(&cube),
+            &opt_at(&addend, &cube),
             &w_cube,
             &o.at(&cube),
+            &opt_at(&s, &cube),
             scalar0,
             group_count,
             CubeStage::Direct,
@@ -323,6 +364,18 @@ fn opt_tile(
     #[comptime]
     match tensor {
         ComptimeOption::Some(t) => ComptimeOption::new_Some(t.tile(partitioning)),
+        ComptimeOption::None => ComptimeOption::new_None(),
+    }
+}
+
+#[cube]
+fn opt_tile_mut(
+    tensor: &mut ComptimeOption<TileTensor<'_>>,
+    partitioning: &Partitioning,
+) -> ComptimeOption<cubecl::tile::Tile> {
+    #[comptime]
+    match tensor {
+        ComptimeOption::Some(t) => ComptimeOption::new_Some(t.tile_mut(partitioning)),
         ComptimeOption::None => ComptimeOption::new_None(),
     }
 }

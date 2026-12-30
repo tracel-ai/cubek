@@ -408,6 +408,11 @@ impl KernelOperandsLaunch {
         }
     }
 
+    pub(crate) fn has_in2(&self) -> bool {
+        Self::option_ref(&self.extra)
+            .is_some_and(|extra| matches!(extra.in2, ComptimeOptionArgs::Some(_)))
+    }
+
     pub(crate) fn has_split_scalars_with_second(&self, needs_second: bool) -> bool {
         Self::option_ref(&self.u32_scalar0).is_some()
             && (!needs_second || Self::option_ref(&self.u32_scalar1).is_some())

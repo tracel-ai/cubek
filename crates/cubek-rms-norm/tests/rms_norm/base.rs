@@ -7,8 +7,9 @@ use cubecl::zspace::{Shape, shape};
 use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_rms_norm::kernels::{RmsNormCall, RmsNormCandidate};
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
-use half::f16;
+use half::{bf16, f16};
 
+pub const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
@@ -48,7 +49,7 @@ impl Rows {
         }
     }
 
-    const fn weight_a_row(self) -> Self {
+    pub const fn weight_a_row(self) -> Self {
         Self {
             weight: WeightRows::EachRow,
             ..self
@@ -88,11 +89,13 @@ impl Rows {
 
     /// The norm of the input's rows scaled by the weight, both as `element` holds them, in `f64`.
     pub fn reference(&self, element: ElemType) -> HostData {
-        let (input, weight) = (self.input(), self.weight());
-        let rounded = |value: f32| match element {
-            F16 => f16::from_f32(value).to_f32() as f64,
-            _ => value as f64,
-        };
+        self.reference_of(self.input(), element)
+    }
+
+    /// [`reference`](Self::reference) over `input` in place of this case's.
+    pub fn reference_of(&self, input: Vec<f32>, element: ElemType) -> HostData {
+        let weight = self.weight();
+        let rounded = |value: f32| rounded(value, element);
         let mut out = Vec::with_capacity(input.len());
         for row in 0..self.rows {
             let values: Vec<f64> = input[row * self.dim..(row + 1) * self.dim]
@@ -114,6 +117,15 @@ impl Rows {
 
     fn wobble(i: usize, salt: usize) -> f32 {
         ((i.wrapping_mul(2654435761) + salt * 40503) % 2048) as f32 / 512.0 - 2.0
+    }
+}
+
+/// `value` as `element` holds it.
+pub fn rounded(value: f32, element: ElemType) -> f64 {
+    match element {
+        F16 => f16::from_f32(value).to_f32() as f64,
+        BF16 => bf16::from_f32(value).to_f32() as f64,
+        _ => value as f64,
     }
 }
 

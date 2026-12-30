@@ -68,22 +68,29 @@ impl CubeRowReduceMicrokernel {
 
 #[cube]
 impl CubeRowReduceMicrokernel {
-    /// Evaluates `self.program()` over `cube`'s row of `input` (and optional `aux`), writing `out`
-    /// through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
+    /// Evaluates `self.program()` over `cube`'s row of `input` (and optional `addend` and `aux`),
+    /// writing `out` through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, and
+    /// the held row into `sum` when given.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`run_element_count`](Self::run_element_count).
+    /// - Active operands (`addend`, `aux` and `sum` when `Some`, and `out` under
+    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
+    ///   [`run_element_count`](Self::run_element_count).
+    /// - `addend` is `ComptimeOption::Some` if and only if `self.program().load` is.
+    /// - `sum` is shaped like `input` and aliases no other operand.
     /// - `aux` is `ComptimeOption::Some` if and only if `self.program().has_aux_input`.
     /// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
     /// - Every unit of the cube calls this once in uniform control flow.
+    #[allow(clippy::too_many_arguments, reason = "each operand is its own tile")]
     pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
+        addend: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
+        sum: &ComptimeOption<Tile>,
         scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
@@ -91,8 +98,10 @@ impl CubeRowReduceMicrokernel {
         cube_row_reduce_microkernel::<E, N>(
             cube,
             input,
+            addend,
             aux,
             out,
+            sum,
             scalar0,
             self.plane,
             self.plane_count,

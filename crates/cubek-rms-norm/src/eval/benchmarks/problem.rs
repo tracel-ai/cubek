@@ -47,6 +47,8 @@ pub struct RmsNormSpec {
     pub dim: usize,
     pub dtype: RmsNormDtype,
     pub output: RmsNormOutput,
+    /// Whether the rows normalized are the sum of two inputs, the sum written too.
+    pub residual: bool,
 }
 
 const SHAPES: &[(&str, usize, usize)] = &[
@@ -62,24 +64,27 @@ const DTYPES: &[RmsNormDtype] = &[RmsNormDtype::F16, RmsNormDtype::Bf16, RmsNorm
 const OUTPUTS: &[RmsNormOutput] = &[RmsNormOutput::Plain, RmsNormOutput::EncodedNvfp4];
 
 pub fn problems() -> Vec<CatalogEntry<RmsNormSpec>> {
-    let mut out = Vec::with_capacity(SHAPES.len() * DTYPES.len() * OUTPUTS.len());
+    let mut out = Vec::new();
     for &(tag, rows, dim) in SHAPES {
         for &dtype in DTYPES {
             for &output in OUTPUTS {
-                out.push(CatalogEntry::new(
-                    format!("{tag}_{}_{}", output.as_tag(), dtype.as_tag()),
-                    format!(
-                        "RMSNorm ({rows}x{dim}) {} [{}]",
-                        output.as_tag(),
-                        dtype.as_tag()
-                    ),
-                    RmsNormSpec {
-                        rows,
-                        dim,
-                        dtype,
-                        output,
-                    },
-                ));
+                for (prefix, residual) in [("", false), ("residual_", true)] {
+                    out.push(CatalogEntry::new(
+                        format!("{prefix}{tag}_{}_{}", output.as_tag(), dtype.as_tag()),
+                        format!(
+                            "{prefix}RMSNorm ({rows}x{dim}) {} [{}]",
+                            output.as_tag(),
+                            dtype.as_tag()
+                        ),
+                        RmsNormSpec {
+                            rows,
+                            dim,
+                            dtype,
+                            output,
+                            residual,
+                        },
+                    ));
+                }
             }
         }
     }

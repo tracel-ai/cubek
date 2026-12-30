@@ -1,5 +1,5 @@
 //! Pure structural extraction and scope-indexed launch preparation for generic fused
-//! `Map* -> Reduce(Monoid) -> Map*` row-reduction stages.
+//! `Map* -> Reduce(Monoid) -> Map*` row-reduction stages, whose row may be the sum of two inputs.
 
 use core::num::NonZeroUsize;
 
@@ -49,6 +49,8 @@ const UNSUPPORTED_ROW_REDUCE: &str =
 const NON_FLOAT_ELEMENT: &str = "row-reduce microkernels require floating-point input elements";
 const AUX_ELEMENT_MISMATCH: &str =
     "row-reduce auxiliary input element must match the primary input element";
+const ROW_ELEMENT_MISMATCH: &str =
+    "row-reduce addend and sum are plain tensors of the primary input element";
 const OUTPUT_ELEMENT_MISMATCH: &str =
     "plain row-reduce output element must match the input floating-point element";
 const EMPTY_ROW_DIM: &str = "row-reduce requires a non-empty reduced dimension";
@@ -60,6 +62,7 @@ const UNSUPPORTED_ROW_DOT: &str =
     "stage does not match a float Map(Mul) -> Reduce(Sum) trailing-dimension row dot product";
 const EMPTY_ROW_DOT_ROWS: &str = "row dot product requires non-zero row extents";
 
+const LOAD_INPUT_COUNT: usize = 2;
 const PROLOGUE_INPUT_COUNT: usize = 1;
 const SCALAR_POST_INPUT_COUNT: usize = 3;
 const EPILOGUE_BASE_INPUT_COUNT: usize = 2;
@@ -77,8 +80,10 @@ pub struct RowReduceSpecs {
     pub row_count: usize,
     /// Number of elements along the reduced row dimension.
     pub dim_count: usize,
-    /// Floating-point element type shared by primary and optional auxiliary inputs.
+    /// Floating-point element type shared by primary, addend and auxiliary inputs.
     pub element: ElemType,
+    /// The output receiving the row as held, where the stage writes the sum of its two inputs.
+    sum: Option<TensorId>,
     /// Size in bytes of one output storage element.
     pub out_elem_size_bytes: usize,
     /// Output row storage layout.
@@ -93,13 +98,16 @@ impl RowReduceSpecs {
     ///
     /// Returns [`Decline::Unserved`] if `stage` does not match a single trailing-dimension monoid
     /// reduction with float inputs, optional auxiliary and scalar inputs, and a supported
-    /// [`RowStore`] output scheme.
+    /// [`RowStore`] output scheme. The row may be an `Add` of two inputs nothing else reads, and
+    /// that sum may be a second output.
+    ///
+    /// Whatever the graph's input order, a launch binds the row as `in0`, its weight as `in1`, the
+    /// second input of the `Add` as `in2` and the sum as `aux_out`.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let reduce = find_unique_monoid_reduce(stage)?;
-        let out_id = stage.problem.sole_output().ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        })?;
+        let add = find_leading_add(stage, reduce.index)?;
+        let (out_id, sum) = classify_outputs(stage, add)?;
         let out_operand = extractor.extract_operand(out_id, UNSUPPORTED_ROW_REDUCE)?;
         let row_dims = out_operand.non_scalar_dims(UNSUPPORTED_ROW_REDUCE)?;
         let Some((&last_dim, reduced_dims)) = row_dims.split_last() else {
@@ -115,8 +123,11 @@ impl RowReduceSpecs {
         extractor.operand_with_dims(reduce.out_id, reduced_dims, UNSUPPORTED_ROW_REDUCE)?;
 
         let (primary, aux, scalar) =
-            classify_external_inputs(stage, &extractor, row_dims, reduce.dim)?;
+            classify_external_inputs(stage, &extractor, row_dims, reduce.dim, add)?;
         let element = validate_input_elements(&extractor, primary.id, aux)?;
+        for id in add.map(|add| add.addend_id).into_iter().chain(sum) {
+            validate_row_operand(&extractor, id, row_dims, element)?;
+        }
         let out_binding = out_operand.binding_or(UNSUPPORTED_ROW_REDUCE)?;
         let space = stage.problem.space();
         let dim_count = space.extent(reduce.dim);
@@ -132,6 +143,8 @@ impl RowReduceSpecs {
             stage,
             &extractor,
             &reduce,
+            add,
+            sum.is_some(),
             primary.id,
             aux.map(|spec| spec.id),
             scalar,
@@ -147,6 +160,7 @@ impl RowReduceSpecs {
             row_count,
             dim_count,
             element,
+            sum,
             out_elem_size_bytes: out_binding.storage_elem.size().max(1),
             store,
         })
@@ -213,14 +227,17 @@ impl RowReduceSpecs {
         let size = self.element.size();
         let ops = self.program.per_element_operation_count();
         let stream = |elements: usize| GlobalStream::new((elements * size) as u64, run * size);
-        let reads = match self.program.has_aux_input {
-            true => vec![stream(rows * self.dim_count), stream(self.dim_count)],
-            false => vec![stream(rows * self.dim_count)],
-        };
+        let row_stream = stream(rows * self.dim_count);
+        let addend = self.program.load.map(|_| row_stream);
+        let aux = self.program.has_aux_input.then(|| stream(self.dim_count));
+        let sum = self.sum.map(|_| row_stream);
         RowStorePreparer::cube_staging_plain(
             (ops * rows * self.dim_count) as f64,
-            reads,
-            vec![stream(rows * self.dim_count)],
+            [Some(row_stream), addend, aux]
+                .into_iter()
+                .flatten()
+                .collect(),
+            [Some(row_stream), sum].into_iter().flatten().collect(),
         )
     }
 }
@@ -841,15 +858,97 @@ fn record_monoid_reduce_node(
     }
 }
 
+/// An `Add` of two stage inputs ahead of the reduction, which the row is loaded as.
+#[derive(Debug, Clone, Copy)]
+struct LeadingAdd {
+    index: usize,
+    primary_id: TensorId,
+    addend_id: TensorId,
+    sum_id: TensorId,
+}
+
+fn find_leading_add(stage: &StagePlan, reduce_index: usize) -> Result<Option<LeadingAdd>, Decline> {
+    let mut adds = stage.problem.nodes()[..reduce_index]
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| add_of_inputs(stage, index, node));
+    let first = adds.next();
+    match adds.next() {
+        Some(_) => Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        }),
+        None => Ok(first),
+    }
+}
+
+fn add_of_inputs(stage: &StagePlan, index: usize, node: &ProblemNode) -> Option<LeadingAdd> {
+    node.problem.as_map().filter(|&op| op == MapOp::Add)?;
+    let (primary_id, addend_id, sum_id) = node.binary_io()?;
+    let inputs = stage.problem.inputs();
+    let both =
+        primary_id != addend_id && inputs.contains(&primary_id) && inputs.contains(&addend_id);
+    both.then_some(LeadingAdd {
+        index,
+        primary_id,
+        addend_id,
+        sum_id,
+    })
+}
+
+/// The row-reduced output and, where the stage writes it, the sum: any other output declines.
+fn classify_outputs(
+    stage: &StagePlan,
+    add: Option<LeadingAdd>,
+) -> Result<(TensorId, Option<TensorId>), Decline> {
+    let outputs = stage.problem.outputs();
+    let sum = add
+        .map(|add| add.sum_id)
+        .filter(|sum| outputs.contains(sum));
+    let mut others = outputs.iter().copied().filter(|&id| Some(id) != sum);
+    match (others.next(), others.next()) {
+        (Some(out), None) => Ok((out, sum)),
+        _ => Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        }),
+    }
+}
+
+fn validate_row_operand(
+    extractor: &StageExtractor<'_>,
+    id: TensorId,
+    row_dims: &[Dimension],
+    element: ElemType,
+) -> Result<(), Decline> {
+    let operand = extractor.extract_operand(id, UNSUPPORTED_ROW_REDUCE)?;
+    operand.require_dims(row_dims, UNSUPPORTED_ROW_REDUCE)?;
+    let binding = operand.native_elem_matching(element, ROW_ELEMENT_MISMATCH)?;
+    match binding.scheme.levels().next() {
+        None => Ok(()),
+        Some(_) => Err(Decline::Unserved {
+            why: ROW_ELEMENT_MISMATCH,
+        }),
+    }
+}
+
 fn classify_external_inputs<'a>(
     stage: &'a StagePlan,
     extractor: &StageExtractor<'a>,
     row_dims: &[Dimension],
     reduce_dim: Dimension,
+    add: Option<LeadingAdd>,
 ) -> Result<(&'a OperandSpec, Option<&'a OperandSpec>, Option<TensorId>), Decline> {
-    let mut tensors: Vec<ExtractedOperand<'a>> = Vec::new();
+    let primary = add
+        .map(|add| extractor.extract_operand(add.primary_id, UNSUPPORTED_ROW_REDUCE))
+        .transpose()?;
+    let mut tensors: Vec<ExtractedOperand<'a>> = primary.into_iter().collect();
     let mut scalar: Option<TensorId> = None;
-    for &id in stage.problem.inputs() {
+    let summed = add.map(|add| [add.primary_id, add.addend_id]);
+    let others = stage
+        .problem
+        .inputs()
+        .iter()
+        .filter(|id| !summed.is_some_and(|summed| summed.contains(id)));
+    for &id in others {
         let operand = extractor.extract_operand(id, UNSUPPORTED_ROW_REDUCE)?;
         push_external_input(operand, &mut tensors, &mut scalar)?;
     }
@@ -914,6 +1013,8 @@ fn compile_row_reduce_program(
     stage: &StagePlan,
     extractor: &StageExtractor<'_>,
     reduce: &ReduceNodeInfo,
+    add: Option<LeadingAdd>,
+    writes_sum: bool,
     primary_id: TensorId,
     aux_id: Option<TensorId>,
     scalar_id: Option<TensorId>,
@@ -922,10 +1023,17 @@ fn compile_row_reduce_program(
     out_id: TensorId,
 ) -> Result<RowReduceProgram, Decline> {
     let nodes = stage.problem.nodes();
+    let load = add.map(compile_load).transpose()?;
+    let row_id = add.map_or(primary_id, |add| add.sum_id);
+    let added_at = add.map(|add| add.index);
     let prologue = compile_prologue(
-        &nodes[..reduce.index],
+        nodes[..reduce.index]
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| Some(index) != added_at)
+            .map(|(_, node)| node),
         extractor,
-        primary_id,
+        row_id,
         row_dims,
         reduce.in_id,
     )?;
@@ -948,7 +1056,7 @@ fn compile_row_reduce_program(
     }
 
     let (epilogue, selected_post_scalar, has_aux_input) =
-        compile_epilogue(&epilogue_nodes, primary_id, aux_id, &scalar_ids, out_id)?;
+        compile_epilogue(&epilogue_nodes, row_id, aux_id, &scalar_ids, out_id)?;
     if aux_id.is_some() && !has_aux_input {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
@@ -969,6 +1077,8 @@ fn compile_row_reduce_program(
 
     Ok(RowReduceProgram {
         monoid: reduce.monoid,
+        load,
+        writes_sum,
         prologue,
         scalar_post,
         epilogue,
@@ -1023,16 +1133,42 @@ fn single_map_output<'a>(
     ))
 }
 
-fn compile_prologue(
-    nodes: &[ProblemNode],
+fn compile_load(add: LeadingAdd) -> Result<MapProgram, Decline> {
+    let values = [
+        (add.primary_id, MapOperand::Input(0)),
+        (add.addend_id, MapOperand::Input(1)),
+    ];
+    let step = RowStorePreparer::compile_map_step(
+        MapOp::Add,
+        &[add.primary_id, add.addend_id],
+        UNSUPPORTED_ROW_REDUCE,
+        |id| RowStorePreparer::lookup_map_operand(&values, id, UNSUPPORTED_ROW_REDUCE),
+    )?;
+    let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+    let mut step_count = 0usize;
+    let idx = RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
+    RowStorePreparer::finish_map_program(
+        LOAD_INPUT_COUNT,
+        [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        steps,
+        step_count,
+        MapOperand::Step(idx),
+        false,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )
+}
+
+fn compile_prologue<'a>(
+    nodes: impl Iterator<Item = &'a ProblemNode>,
     extractor: &StageExtractor<'_>,
-    primary_id: TensorId,
+    row_id: TensorId,
     row_dims: &[Dimension],
     reduce_in_id: TensorId,
 ) -> Result<MapProgram, Decline> {
     let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
     let mut step_count = 0usize;
-    let mut values: Vec<(TensorId, MapOperand)> = vec![(primary_id, MapOperand::Input(0))];
+    let mut values: Vec<(TensorId, MapOperand)> = vec![(row_id, MapOperand::Input(0))];
 
     for node in nodes {
         let (op, dst) = single_map_output(node, extractor)?;
@@ -1144,7 +1280,7 @@ fn compile_div_extent_step(
 
 fn compile_epilogue(
     nodes: &[(MapOp, &ProblemNode, TensorId)],
-    primary_id: TensorId,
+    row_id: TensorId,
     aux_id: Option<TensorId>,
     scalar_ids: &[TensorId],
     out_id: TensorId,
@@ -1156,7 +1292,7 @@ fn compile_epilogue(
     }
     let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
     let mut step_count = 0usize;
-    let mut values: Vec<(TensorId, MapOperand)> = vec![(primary_id, MapOperand::Input(0))];
+    let mut values: Vec<(TensorId, MapOperand)> = vec![(row_id, MapOperand::Input(0))];
     let mut selected_scalar: Option<TensorId> = None;
     let mut used_aux = false;
 
@@ -1241,7 +1377,10 @@ fn split_batch_and_rows(space: &Space, leading: &[Dimension]) -> (usize, usize) 
 #[cfg(test)]
 mod tests {
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+    use cubecl::quant::scheme::{
+        BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+    };
+    use cubecl::tile::launch::Decline;
     use cubecl::tile::{Monoid, Space};
     use cubek_microkernel::map::{MapOperand, MapStepOp};
     use cubek_microkernel::row_store::RowStore;
@@ -1520,6 +1659,106 @@ mod tests {
         let zero_err =
             super::RowReduceSpecs::extract(&zero_stage).expect_err("zero reduced dim declines");
         assert!(!zero_err.is_broken());
+    }
+
+    /// The graphs that add two rows ahead of a norm, each with one use the row reduce cannot
+    /// honour.
+    #[derive(Debug, Clone, Copy)]
+    enum Unhonoured {
+        AddendReadAgain,
+        PrimaryReadAgain,
+        SecondAdd,
+        ThirdOutput,
+        SumAlone,
+        SumInAnotherElement,
+        SumScaled,
+    }
+
+    fn per_row_fp8() -> QuantScheme {
+        QuantScheme::new(QuantValue::E4M3, QuantStore::Native)
+            .with_levels([BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32)])
+    }
+
+    fn residual_extraction(graph: Option<Unhonoured>) -> Result<super::RowReduceSpecs, Decline> {
+        let hw = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let r = pc.input(&[M, K]);
+        let other = matches!(graph, Some(Unhonoured::SecondAdd)).then(|| pc.input(&[M, K]));
+        let added = pc.map(MapOp::Add, &[x, r]);
+        let row = match other {
+            Some(other) => pc.map(MapOp::Add, &[added, other]),
+            None => added,
+        };
+        let sq = pc.map(MapOp::Mul, &[row, row]);
+        let total = pc.reduce(sq, Monoid::Sum, &[K]);
+        let eps = pc.scalar();
+        let rsqrt = pc.map(MapOp::RsqrtEps, &[total, eps]);
+        let scaled = match graph {
+            Some(Unhonoured::AddendReadAgain) => r,
+            Some(Unhonoured::PrimaryReadAgain) => x,
+            _ => row,
+        };
+        let out = pc.map(MapOp::Mul, &[scaled, rsqrt]);
+        let normed = (!matches!(graph, Some(Unhonoured::SumAlone))).then_some(out);
+        let third = matches!(graph, Some(Unhonoured::ThirdOutput)).then_some(sq);
+        for output in normed.into_iter().chain([added]).chain(third) {
+            pc.output(output);
+        }
+        let sum_element = match graph {
+            Some(Unhonoured::SumInAnotherElement) => F32,
+            _ => F16,
+        };
+        let added_binding = match graph {
+            Some(Unhonoured::SumScaled) => OperandBindingSpec::stored(added, F16, per_row_fp8()),
+            _ => OperandBindingSpec::plain(added, sum_element),
+        };
+        let mut bindings = vec![
+            OperandBindingSpec::plain(x, F16),
+            OperandBindingSpec::plain(r, F16),
+            added_binding,
+        ];
+        let others = other.into_iter().chain(normed).chain(third);
+        bindings.extend(others.map(|id| OperandBindingSpec::plain(id, F16)));
+        let plan = ExecutionPlan::plan(&hw, pc, &bindings).expect("residual norm compiles");
+        assert_eq!(plan.stages().len(), 1);
+        super::RowReduceSpecs::extract(&plan.stages()[0])
+    }
+
+    #[test]
+    fn a_leading_add_is_the_row_and_its_sum_the_second_output() {
+        let specs = residual_extraction(None).expect("the residual norm extracts");
+
+        assert!(specs.program.load.is_some() && specs.sum.is_some());
+    }
+
+    #[test]
+    fn the_addend_and_the_sum_are_estimated_as_traffic() {
+        let specs = residual_extraction(None).expect("the residual norm extracts");
+
+        let staging = specs.cube_staging(1, 128);
+
+        assert_eq!((staging.reads.len(), staging.writes.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_graph_the_residual_row_reduce_half_runs_declines() {
+        for graph in [
+            Unhonoured::AddendReadAgain,
+            Unhonoured::PrimaryReadAgain,
+            Unhonoured::SecondAdd,
+            Unhonoured::ThirdOutput,
+            Unhonoured::SumAlone,
+            Unhonoured::SumInAnotherElement,
+            Unhonoured::SumScaled,
+        ] {
+            let declined = residual_extraction(Some(graph));
+
+            assert!(
+                declined.is_err_and(|why| !why.is_broken()),
+                "{graph:?} extracts"
+            );
+        }
     }
 
     #[test]

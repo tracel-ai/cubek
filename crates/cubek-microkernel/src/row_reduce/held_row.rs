@@ -1,4 +1,4 @@
-use crate::map::eval_program_f32;
+use crate::map::{MapProgram, eval_program, eval_program_f32};
 use crate::row_reduce::RowReduceProgram;
 use crate::row_store::{OwnerLines, RunShare, run_holds_line};
 use cubecl::std::tensor::layout::Coords1d;
@@ -29,15 +29,26 @@ impl<E: Float, N: Size> HeldRow<E, N> {
         }
     }
 
-    /// Reads unit `unit`'s lines of `input` into registers, evaluates `program.prologue` in `f32`,
-    /// masks out-of-run lines to `program.monoid`'s identity, and returns the combined partial.
+    /// Reads unit `unit`'s lines of `input` into registers, combined with `addend`'s under
+    /// `program.load` and written to `sum` when given, evaluates `program.prologue` in `f32`, masks
+    /// out-of-run lines to `program.monoid`'s identity, and returns the combined partial.
     pub fn load(
         &mut self,
         input: &Tile,
+        addend: &ComptimeOption<Tile>,
+        sum: &ComptimeOption<Tile>,
         unit: usize,
         #[comptime] program: RowReduceProgram,
     ) -> f32 {
-        load_lines::<E, N>(&mut self.lines, input, unit, self.shape, program)
+        load_lines::<E, N>(
+            &mut self.lines,
+            input,
+            addend,
+            sum,
+            unit,
+            self.shape,
+            program,
+        )
     }
 
     /// Evaluates `program.epilogue` in `f32` over each held line, `post_scalar`, and optional
@@ -120,6 +131,8 @@ fn eval_and_write_line<E: Float, N: Size>(
 fn load_lines<E: Float, N: Size>(
     lines: &mut Array<Vector<E, N>>,
     input: &Tile,
+    addend: &ComptimeOption<Tile>,
+    sum: &ComptimeOption<Tile>,
     unit: usize,
     #[comptime] shape: RunShare,
     #[comptime] program: RowReduceProgram,
@@ -130,14 +143,23 @@ fn load_lines<E: Float, N: Size>(
     let unrolled = comptime!(shape.unrolled_at_width(width));
     let monoid = program.monoid;
     let read = input.flat::<E, N>();
+    let addend_flat = addend.as_ref().map(|tile| tile.flat::<E, N>());
     let identity = Vector::<f32, N>::new(Monoid::identity::<f32>(monoid));
 
     let mut partial = Monoid::identity::<f32>(monoid);
     #[unroll(unrolled)]
     for i in 0..per_unit {
         let line = unit + i * shape.units;
-        let held = read.read(min(line, run_lines - 1));
+        let at = min(line, run_lines - 1);
+        let held = form_line::<E, N>(read.read(at), &addend_flat, at, program.load);
         lines[i] = held;
+        #[comptime]
+        match sum {
+            ComptimeOption::Some(window) => {
+                write_run_line::<E, N>(window, held, line, run_holds_line::<N>(line, shape))
+            }
+            ComptimeOption::None => {}
+        }
         let mut loaded = Sequence::<Vector<f32, N>>::new();
         loaded.push(Vector::<f32, N>::cast_from(held));
         let mapped = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), program.prologue);
@@ -146,4 +168,57 @@ fn load_lines<E: Float, N: Size>(
     }
 
     partial
+}
+
+#[cube]
+fn form_line<E: Float, N: Size>(
+    read: Vector<E, N>,
+    addend_flat: &ComptimeOption<Masked<'_, Vector<E, N>, Coords1d>>,
+    at: usize,
+    #[comptime] load: Option<MapProgram>,
+) -> Vector<E, N> {
+    #[comptime]
+    match addend_flat {
+        ComptimeOption::Some(flat) => add_line::<E, N>(
+            read,
+            flat.read(at),
+            comptime!(load.expect("an addend comes with a load program")),
+        ),
+        ComptimeOption::None => held_alone::<E, N>(read, load),
+    }
+}
+
+#[cube]
+fn held_alone<E: Float, N: Size>(
+    read: Vector<E, N>,
+    #[comptime] load: Option<MapProgram>,
+) -> Vector<E, N> {
+    comptime!(assert!(load.is_none(), "a load program takes an addend"));
+    read
+}
+
+#[cube]
+fn add_line<E: Float, N: Size>(
+    read: Vector<E, N>,
+    addend: Vector<E, N>,
+    #[comptime] load: MapProgram,
+) -> Vector<E, N> {
+    let mut loaded = Sequence::<Vector<f32, N>>::new();
+    loaded.push(Vector::<f32, N>::cast_from(read));
+    loaded.push(Vector::<f32, N>::cast_from(addend));
+    eval_program::<E, N>(&loaded, ComptimeOption::new_None(), load)
+}
+
+/// Skips the lines past the run's end, whose clamped read would rewrite the last one.
+#[cube]
+fn write_run_line<E: Float, N: Size>(window: &Tile, held: Vector<E, N>, line: usize, in_run: bool) {
+    if in_run {
+        write_window_line::<E, N>(window, held, line)
+    }
+}
+
+#[cube]
+fn write_window_line<E: Float, N: Size>(window: &Tile, held: Vector<E, N>, line: usize) {
+    let mut out = OwnerLines::from_window(window.clone());
+    out.write::<E, N>(line, held);
 }

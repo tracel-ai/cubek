@@ -5,7 +5,10 @@ use cubecl::tile::Monoid;
 ///
 /// # Assumptions
 ///
-/// - `prologue` reads only input slot `0` (the loaded element `x` in `f32`).
+/// - `load` reads only input slots `0` (the input element) and `1` (the addend element), both in
+///   `f32`.
+/// - `writes_sum` is set only beside a `load`.
+/// - `prologue` reads only input slot `0` (the held element `x` in `f32`).
 /// - `scalar_post` reads only input slots `0` (reduced scalar), `1` (optional runtime `f32`
 ///   scalar `scalar0`, active when `has_scalar_input`), and `2` (row extent cast to `f32`).
 /// - `epilogue` reads only input slots `0` (held element `x` in `f32`), `1` (splatted
@@ -15,6 +18,11 @@ use cubecl::tile::Monoid;
 pub struct RowReduceProgram {
     /// Associative monoid combining `prologue` outputs along the reduced row dimension.
     pub monoid: Monoid,
+    /// Per-element program forming the held row from the input and a second input, rounded to the
+    /// input's element before anything reads it. Without it the held row is the input.
+    pub load: Option<MapProgram>,
+    /// Whether the held row is written too: a launch binds a second output exactly then.
+    pub writes_sum: bool,
     /// Per-element prologue evaluated in `f32` over `Input(0) = x` before reduction.
     pub prologue: MapProgram,
     /// Per-row scalar post-reduction program evaluated in `f32` over
@@ -30,15 +38,16 @@ pub struct RowReduceProgram {
 }
 
 impl RowReduceProgram {
-    /// Elementary floating-point operations executed per row element across prologue, monoid
-    /// reduction, and epilogue.
+    /// Elementary floating-point operations executed per row element across load, prologue,
+    /// monoid reduction, and epilogue.
     ///
     /// # Panics
     ///
-    /// Panics if `self.prologue` or `self.epilogue` violates [`MapProgram`]'s step-count
+    /// Panics if `self.load`, `self.prologue` or `self.epilogue` violates [`MapProgram`]'s step-count
     /// Assumption.
     pub fn per_element_operation_count(&self) -> usize {
-        self.prologue.operation_count() + 1 + self.epilogue.operation_count()
+        let load = self.load.map_or(0, |load| load.operation_count());
+        load + self.prologue.operation_count() + 1 + self.epilogue.operation_count()
     }
 }
 
@@ -71,6 +80,8 @@ impl RowReduceProgram {
         );
         Self {
             monoid: Monoid::Max,
+            load: None,
+            writes_sum: false,
             prologue: identity,
             scalar_post: MapProgram {
                 input_count: 3,

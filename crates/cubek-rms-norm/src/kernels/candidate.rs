@@ -6,14 +6,16 @@ use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
-use cubecl::tile::launch::{Bound, Buffered, Decline, DestinationLaunch, SinkLaunchVisitor};
+use cubecl::tile::launch::{
+    Bound, Buffered, Decline, DestinationLaunch, SinkLaunchVisitor, StoredTileOperand,
+};
 use cubek_compose::settings::{
     CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings, ScopeSettings,
 };
 use cubek_compose::{
     ENCODED_STORE_NEEDS_CUBE, KernelOperandsLaunch, LaunchOperands, PreparedLaunch, WorkspacePolicy,
 };
-use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
+use cubek_matmul::kernels::tensor::{EncodedRows, PlainTensor, StoredRead, StoredTensor};
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernelSettings, CubeRowReduceMicrokernelSettings,
 };
@@ -241,6 +243,63 @@ impl RmsNormCandidate {
         self.launch_rows(call, tensors)
     }
 
+    /// [`launch`](Self::launch) of `input + residual`, the sum written into `sum` where given.
+    ///
+    /// # Assumptions
+    ///
+    /// - `sum` shares no element with another operand.
+    ///
+    /// # Errors
+    ///
+    /// As [`launch`](Self::launch), and as [`RmsNormTensors::with_residual`].
+    pub fn launch_residual(
+        &self,
+        call: &RmsNormCall,
+        residual: PlainTensor,
+        sum: Option<TensorHandle>,
+    ) -> Result<TensorHandle, Decline> {
+        let tensors = RmsNormTensors::new(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+        )?
+        .with_residual(&self.hw, residual, sum)?;
+        self.launch_rows(call, tensors)
+    }
+
+    /// Launches over tensors already staged, allocating none.
+    ///
+    /// # Assumptions
+    ///
+    /// - `tensors` live on this candidate's device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when this setting cannot run on the device.
+    pub fn launch_staged(&self, tensors: &RmsNormTensors, epsilon: f32) -> Result<(), Decline> {
+        self.launch_buffered(epsilon, tensors, |prepared| tensors.bind_norm(prepared))
+    }
+
+    /// [`launch_staged`](Self::launch_staged) into an encoded output.
+    ///
+    /// # Assumptions
+    ///
+    /// - As [`launch_staged`](Self::launch_staged).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when this setting cannot encode on the device.
+    pub fn launch_staged_encoded(
+        &self,
+        tensors: &RmsNormTensors<EncodedRows>,
+        epsilon: f32,
+    ) -> Result<(), Decline> {
+        self.launch_on::<EncodedDestination, _>(epsilon, tensors, |prepared| {
+            tensors.bind_norm(prepared)
+        })
+    }
+
     /// Launches into a caller-allocated contiguous output buffer `out`.
     ///
     /// # Errors
@@ -274,7 +333,7 @@ impl RmsNormCandidate {
             call.weight.clone(),
             out,
         )?;
-        self.launch_buffered(call, &tensors, |prepared| tensors.bind(prepared))
+        self.launch_buffered(call.epsilon, &tensors, |prepared| tensors.bind(prepared))
     }
 
     /// Launches and encodes into a quantized [`StoredTensor`] output `out`.
@@ -290,7 +349,7 @@ impl RmsNormCandidate {
             call.weight.clone(),
             out,
         )?;
-        self.launch_on::<EncodedDestination, _>(call, &tensors, |prepared| tensors.bind(prepared))
+        self.launch_staged_encoded(&tensors, call.epsilon)
     }
 
     /// Dispatches to [`launch_tiled`](Self::launch_tiled) for floats and
@@ -368,44 +427,63 @@ impl RmsNormCandidate {
     ) -> Result<(), Decline> {
         let elem = tensors.problem().element;
         let accum = ElemType::Float(FloatKind::F32);
-        prepared.execute::<O>(
+        let (residual, sum) = tensors.bind_residual(&binding.launcher, prepared.width())?;
+        prepared.execute_with_input::<O, StoredTileOperand>(
             tensors.client(),
             LaunchOperands {
                 partitioning: binding.launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::two_inputs_with_f32_scalar(
-                    binding.input.arg(),
-                    binding.weight.arg(),
-                    epsilon,
+                operands: KernelOperandsLaunch::four_inputs_with_optional_f32_scalar(
+                    Some(binding.input.arg()),
+                    Some(binding.weight.arg()),
+                    residual,
+                    None,
+                    Some(epsilon),
                 ),
                 elements: [accum, elem, elem, elem],
                 output_width_count: prepared.width(),
             },
+            None,
             binding.out,
+            sum,
             None,
         )
     }
 
+    fn prepare_staged<Out>(
+        &self,
+        tensors: &RmsNormTensors<Out>,
+    ) -> Result<PreparedLaunch, Decline> {
+        match tensors.residual_problem() {
+            Some(problem) => PreparedLaunch::prepare_composable(
+                &self.hw,
+                &problem,
+                &self.settings.scope_settings(),
+            ),
+            None => self.prepare(tensors.problem()),
+        }
+    }
+
     fn launch_on<O: DestinationLaunch, Out>(
         &self,
-        call: &RmsNormCall,
+        epsilon: f32,
         tensors: &RmsNormTensors<Out>,
         bind: impl FnOnce(&PreparedLaunch) -> Result<RmsNormBinding<O::Operand>, Decline>,
     ) -> Result<(), Decline> {
         if tensors.problem().is_empty() {
             return Ok(());
         }
-        let prepared = self.prepare(tensors.problem())?;
+        let prepared = self.prepare_staged(tensors)?;
         let binding = bind(&prepared)?;
-        Self::dispatch_prepared::<O, _>(tensors, binding, &prepared, call.epsilon)
+        Self::dispatch_prepared::<O, _>(tensors, binding, &prepared, epsilon)
     }
 
     fn launch_buffered<Out>(
         &self,
-        call: &RmsNormCall,
+        epsilon: f32,
         tensors: &RmsNormTensors<Out>,
         bind: impl FnOnce(&PreparedLaunch) -> Result<RmsNormBinding<Bound>, Decline>,
     ) -> Result<(), Decline> {
-        self.launch_on::<Buffered, _>(call, tensors, |prepared| {
+        self.launch_on::<Buffered, _>(epsilon, tensors, |prepared| {
             bind(prepared).map(|binding| binding.map_out(|out| (out, Write::Replace)))
         })
     }
@@ -415,7 +493,7 @@ impl RmsNormCandidate {
         call: &RmsNormCall,
         tensors: RmsNormTensors,
     ) -> Result<TensorHandle, Decline> {
-        self.launch_buffered(call, &tensors, |prepared| tensors.bind(prepared))?;
+        self.launch_staged(&tensors, call.epsilon)?;
         Ok(tensors.into_out())
     }
 }

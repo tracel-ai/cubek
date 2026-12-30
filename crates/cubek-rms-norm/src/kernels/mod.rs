@@ -10,6 +10,7 @@ mod candidate;
 mod key;
 mod prepared;
 mod problem;
+mod residual;
 mod sink;
 mod tensors;
 

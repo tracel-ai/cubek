@@ -12,6 +12,8 @@ use cubek_std::operand::OperandBindingSpec;
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::Placement;
 
+use crate::kernels::residual::RmsNormResidualProblem;
+
 /// Per-operand value bundle for an RMS-norm launch (`input`, `weight`, and `out`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmsNormOperands<T> {
@@ -78,6 +80,18 @@ impl RmsNormRoutineProblem {
 impl Composable for RmsNormRoutineProblem {
     #[inline]
     fn describe(&self, recorder: &mut CompositionRecorder) {
+        self.describe_rows(None, recorder);
+    }
+}
+
+impl RmsNormRoutineProblem {
+    /// Records the norm of the input's rows, or of their sum with `residual`.
+    #[inline]
+    pub(crate) fn describe_rows(
+        &self,
+        residual: Option<&RmsNormResidualProblem>,
+        recorder: &mut CompositionRecorder,
+    ) {
         let out_scheme = match self.store.try_into_quant_scheme() {
             Ok(scheme) => scheme,
             Err(decline) => {
@@ -89,11 +103,15 @@ impl Composable for RmsNormRoutineProblem {
         let input = recorder.input(&[B, R, D]);
         let weight = recorder.input(&[D]);
         let eps = recorder.scalar();
-        let sq = recorder.map(MapOp::Mul, &[input, input]);
+        let row = match residual {
+            Some(residual) => residual.record_sum(input, recorder),
+            None => input,
+        };
+        let sq = recorder.map(MapOp::Mul, &[row, row]);
         let sum = recorder.reduce(sq, Monoid::Sum, &[D]);
         let mean = recorder.map(MapOp::DivExtent { dim: D }, &[sum]);
         let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
-        let norm = recorder.map(MapOp::Mul, &[input, rsqrt]);
+        let norm = recorder.map(MapOp::Mul, &[row, rsqrt]);
         let out = recorder.map(MapOp::Mul, &[norm, weight]);
         recorder.output(out).dynamic(&[B, R]);
 

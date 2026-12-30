@@ -49,6 +49,9 @@ use crate::routines::reduce_input::{serve_bias_tile, serve_reduce_input};
 /// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
 /// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
+///
+/// A row reduce reads its rows from `in0`, their weight from `in1` and a second input of their sum
+/// from `in2`, and writes that sum to `aux_out`, whatever the graph's input order.
 #[allow(
     clippy::extra_unused_type_parameters,
     clippy::needless_range_loop,
@@ -128,6 +131,7 @@ pub fn plane_composition_kernel<
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
                     &partitioning,
                     *microkernel,
                 );
@@ -338,12 +342,14 @@ fn apply_plane_epilogue<EO: Float>(
 fn run_plane_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    sum: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
     let aux = operands.optional_input1_tile(partitioning);
+    let addend = operands.optional_input2_tile(partitioning);
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
     let dim_count = comptime!(x.space().extent(D));
@@ -351,10 +357,14 @@ fn run_plane_row_reduce<S: ServedDestination>(
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         let aux_plane = window_optional(&aux, &plane);
+        let addend_plane = window_optional(&addend, &plane);
+        let sum_plane = window_optional(sum, &plane);
         microkernel.runtime().row_reduce::<EF>(
             &x.at(&plane),
+            &addend_plane,
             &aux_plane,
             &mut row_out,
+            &sum_plane,
             scalar0,
             dim_count,
         );

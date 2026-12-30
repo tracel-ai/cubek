@@ -63,32 +63,39 @@ impl PlaneRowReduceMicrokernel {
 
 #[cube]
 impl PlaneRowReduceMicrokernel {
-    /// Evaluates [`program`](Self::program) over the plane's run of `input` (and optional `aux`),
-    /// writing results into `out` with optional runtime scalar `scalar0` and row extent
-    /// `dim_count`.
+    /// Evaluates [`program`](Self::program) over the plane's run of `input` (and optional `addend`
+    /// and `aux`), writing results into `out`, and the held row into `sum` when given, with
+    /// optional runtime scalar `scalar0` and row extent `dim_count`.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out`) bind at `input`'s vector width, which
-    ///   divides [`run_element_count`](Self::run_element_count).
+    /// - Active operands (`addend`, `aux` and `sum` when `Some`, and `out`) bind at `input`'s
+    ///   vector width, which divides [`run_element_count`](Self::run_element_count).
+    /// - `addend` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s `load` is.
+    /// - `sum` is a window of `input`'s run that aliases no other operand.
     /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_aux_input` is true.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
     /// - Every lane of the plane calls this once in uniform control flow.
+    #[allow(clippy::too_many_arguments, reason = "each operand is its own tile")]
     pub fn row_reduce<E: Float>(
         &self,
         input: &Tile,
+        addend: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &mut OwnerLines,
+        sum: &ComptimeOption<Tile>,
         scalar0: ComptimeOption<f32>,
         dim_count: usize,
     ) {
         let size!(N) = input.vector_size();
         plane_row_reduce_microkernel::<E, N>(
             input,
+            addend,
             aux,
             out,
+            sum,
             scalar0,
             dim_count,
             comptime!(RunShare {
@@ -110,14 +117,16 @@ impl PlaneRowReduceMicrokernel {
         }))
     }
 
-    /// Loads each lane's lines of `input` into `row`, evaluates `program.prologue`, and reduces
-    /// across the plane under `program.monoid`.
+    /// Loads each lane's lines of `input` (and `addend`) into `row`, writes them to `sum` when
+    /// given, evaluates `program.prologue`, and reduces across the plane under `program.monoid`.
     pub(crate) fn reduce_run<E: Float, N: Size>(
         &self,
         row: &mut HeldRow<E, N>,
         input: &Tile,
+        addend: &ComptimeOption<Tile>,
+        sum: &ComptimeOption<Tile>,
     ) -> f32 {
-        plane_row_reduce_partial::<E, N>(row, input, self.program)
+        plane_row_reduce_partial::<E, N>(row, input, addend, sum, self.program)
     }
 
     /// Evaluates `program.scalar_post` on `(reduced, scalar0, dim_count)` and writes each lane's

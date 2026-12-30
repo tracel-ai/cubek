@@ -70,6 +70,9 @@ impl SinkLauncher {
     /// exchange buffers.
     pub fn try_new(hw: &Hardware, binding: SinkBinding) -> Result<Self, Decline> {
         let target = resolve_sink_target(hw, binding.scope, binding.hypercube)?;
+        binding.blueprint.node_at(0).map_or(Ok(()), |node| {
+            node.check_row_reduce_operands(binding.operands.has_in2(), false)
+        })?;
         let input = SinkValidationInput {
             contract: binding.contract,
             output_shape: binding.output_shape.clone(),
