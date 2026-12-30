@@ -6,7 +6,7 @@ use cubecl::tile::{Dimension, Semiring, Space};
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{NodeId, OperandSpec, TensorId};
 
-use crate::problem::ElementaryProblem;
+use crate::problem::{ElementaryProblem, MapOp};
 
 /// Borrowed view of an [`ElementaryProblem::Reduce`] payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,23 @@ impl ProblemNode {
             ([input], [output]) => Some((*input, *output)),
             _ => None,
         }
+    }
+
+    /// Returns the zero-dimensional operand of `operands` this node multiplies `value` by, when the
+    /// node is such a product.
+    pub fn scalar_factor_of(&self, value: TensorId, operands: &[OperandSpec]) -> Option<TensorId> {
+        let (lhs, rhs, _) = self
+            .binary_io()
+            .filter(|_| self.problem.as_map() == Some(MapOp::Mul))?;
+        let factor = match value {
+            v if v == lhs => Some(rhs),
+            v if v == rhs => Some(lhs),
+            _ => None,
+        }?;
+        operands
+            .iter()
+            .any(|spec| spec.id == factor && spec.dims.is_empty())
+            .then_some(factor)
     }
 
     /// Returns `(lhs, rhs, output)` when this node reads two inputs and produces one output.

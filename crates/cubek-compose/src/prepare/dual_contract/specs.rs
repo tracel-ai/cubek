@@ -5,7 +5,7 @@ use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Semiring, Space};
+use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{
     B, D, DV, DualContractCacheKind, DualContractOperands, DualContractReading,
@@ -20,7 +20,7 @@ use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
 use crate::planning::{ProblemNode, StagePlan};
 use crate::prepare::extract::{ExtractedOperand, StageExtractor};
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::problem::ElementaryProblem;
 
 /// Decline when a dual-contraction problem has an empty batch, head, row, or feature extent.
 pub const DUAL_CONTRACT_EXTENT_EMPTY: Decline = Decline::Unserved {
@@ -488,16 +488,18 @@ fn step_spine(
 ) -> Result<Spine, Decline> {
     let reads_scores = spine.scores.is_some() && node.inputs.first().copied() == spine.scores;
     match &node.problem {
-        p if spine.scores.is_none() && is_sum_prod_over(p, D) => Ok(Spine {
+        p if spine.scores.is_none() && p.is_sum_prod_over(&[D]) => Ok(Spine {
             score: Some(idx),
             scores: node.sole_output(),
             ..spine
         }),
-        p if p.as_map() == Some(MapOp::Mul)
-            && !spine.is_scaled
+        _ if !spine.is_scaled
             && spine.visibility.is_none()
             && spine.probs.is_none()
-            && is_scaling(node, spine.scores, operands) =>
+            && spine
+                .scores
+                .and_then(|scores| node.scalar_factor_of(scores, operands))
+                .is_some() =>
         {
             Ok(Spine {
                 is_scaled: true,
@@ -521,7 +523,7 @@ fn step_spine(
             ..spine
         }),
         p if spine.value.is_none()
-            && is_sum_prod_over(p, S)
+            && p.is_sum_prod_over(&[S])
             && spine.probs.is_some()
             && node.inputs.first().copied() == spine.probs =>
         {
@@ -534,25 +536,8 @@ fn step_spine(
     }
 }
 
-fn is_sum_prod_over(problem: &ElementaryProblem, dim: Dimension) -> bool {
-    problem
-        .as_contract()
-        .is_some_and(|c| c.semiring == Semiring::SumProd && c.dims == [dim])
-}
-
 fn is_step_softmax(problem: &ElementaryProblem) -> bool {
     problem.as_reduce().is_some_and(|r| {
         r.algebra == Algebra::OnlineSoftmax && r.dims == [S] && r.runtime_k_input.is_none()
-    })
-}
-
-fn is_scaling(node: &ProblemNode, scores: Option<TensorId>, operands: &[OperandSpec]) -> bool {
-    let is_scalar = |id| {
-        operands
-            .iter()
-            .any(|spec| spec.id == id && spec.dims.is_empty())
-    };
-    node.binary_io().is_some_and(|(lhs, rhs, _)| {
-        (Some(lhs) == scores && is_scalar(rhs)) || (Some(rhs) == scores && is_scalar(lhs))
     })
 }
