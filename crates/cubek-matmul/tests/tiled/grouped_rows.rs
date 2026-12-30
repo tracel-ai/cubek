@@ -1031,6 +1031,18 @@ fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
     })
 }
 
+/// On a one-unit plane, a step beside fp8 rows is 32 elements deep, past the 16 of an NVFP4 block:
+/// only a `K` in whole steps of 64 has a setting left.
+fn one_unit_plane_may_decline(hw: &Hardware, product: &GatheredRowsProduct) -> bool {
+    hw.plane_size() == Ok(1)
+        && matches!(
+            product.stack,
+            GatheredStack::Fp8Rows(PackedFormat::Nvfp4)
+                | GatheredStack::Fp8Pool(PackedFormat::Nvfp4)
+        )
+        && !product.k.is_multiple_of(64)
+}
+
 /// Every packed product the plane shuffle holds the rows of launches some setting: one refused of
 /// all of them reads nothing.
 fn every_packed_product_launches(stack: impl Fn(PackedFormat) -> GatheredStack) {
@@ -1041,8 +1053,13 @@ fn every_packed_product_launches(stack: impl Fn(PackedFormat) -> GatheredStack) 
             .into_iter()
             .filter(|product| product.max_rows <= PlaneShuffleMatmulMicrokernel::MAX_ROWS);
         for product in held {
+            let may_decline = one_unit_plane_may_decline(shuffle.hw(), &product);
             let (launched, refused) = shuffle.attempt_all(shuffle.at(settings.clone(), &[product]));
-            assert!(launched > 0, "{format:?}: no setting launched: {refused:?}");
+            let declined = may_decline && refused.iter().all(plane_shuffle_declines);
+            assert!(
+                launched > 0 || declined,
+                "{format:?}: no setting launched: {refused:?}"
+            );
         }
     }
 }

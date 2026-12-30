@@ -6,7 +6,7 @@ use cubek_matmul::kernels::{
     CubeStagedTmaStoredMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
     PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
 };
-use cubek_test_utils::ScopeChecker;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
 use crate::tiled::ByRoutine;
@@ -35,6 +35,38 @@ fn a_packed_activation_against_a_float_weight_answers_at_every_setting() {
     ]
     .concat();
     staged.check(staged.at(settings, &products));
+}
+
+/// An activation whose rows of words an allocator pads answers as a dense one does. A device that
+/// may fill a stage from it by its TMA engine declines it padded.
+#[test]
+fn a_packed_activation_in_padded_rows_answers_as_a_dense_one_does() {
+    let staged = ByRoutine::new(Declines::AsItStates);
+    if staged.hw().bulk_tensor_copy() {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "a padded activation is declined where the TMA engine may fill from it".to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let product = PackedProduct::of(
+        Stored::PackedPitchedWords {
+            format: PackedFormat::Nvfp4,
+            seed: 1,
+            word_pitch: 128,
+        },
+        Stored::F16,
+    )
+    .m(33)
+    .n(48)
+    .k(640);
+    staged.check_some(staged.at(
+        [
+            CubeStagedMatmulRoutineSettings::PACKED,
+            CubeStagedMatmulRoutineSettings::DEFAULT,
+        ],
+        &[product],
+    ));
 }
 
 /// Activations against a weight in the same block-scaled format, NVFP4, MXFP4 and MXFP8, a

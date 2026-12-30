@@ -340,7 +340,7 @@ fn execute_cube_col_grad_dispatch<EA: Numeric, Stage: Float, D: ServedDestinatio
     #[comptime] visibility: BandVisibility,
 ) {
     let rhs0_grad = served.tile();
-    if comptime!(atomic_sum) {
+    if atomic_sum {
         let raw = raw_outputs.as_mut().unwrap();
         let rhs1_grad = atomic_tile(&mut raw.atomic0, partitioning);
         execute_cube_col_grad::<f32, Stage>(
