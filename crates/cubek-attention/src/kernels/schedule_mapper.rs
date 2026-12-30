@@ -57,6 +57,14 @@ const COMPACT_DEFAULT_Q_GRID: &[(usize, usize, usize)] = &[
     (32, 2, 4),
     (32, 4, 2),
     (32, 4, 4),
+    (64, 1, 1),
+    (64, 1, 2),
+    (64, 1, 4),
+    (64, 2, 1),
+    (64, 2, 2),
+    (64, 2, 4),
+    (64, 4, 2),
+    (64, 4, 4),
 ];
 const COMPACT_MULTI_Q_GRID: &[(usize, usize, usize)] = &[
     (2, 4, 1),

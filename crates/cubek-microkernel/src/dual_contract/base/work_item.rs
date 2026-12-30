@@ -44,8 +44,42 @@ pub enum DualContractCacheKind {
     Sequences,
     /// In pools of pages of `page_size` positions of floats, each side in its own element.
     Pages { page_size: usize },
-    /// Codebook indices packed into words, which a stage's fill decodes as it reads them.
-    Packed,
+    /// Codebook indices packed into words, which a stage's fill decodes as it reads them, and a
+    /// plane shuffle where it uses them.
+    Packed(PackedCodes),
+}
+
+/// The codes a packed cache stores its keys and values as.
+///
+/// # Assumptions
+///
+/// - `key_lookups` is not zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackedCodes {
+    pub key_bits: u32,
+    pub value_bits: u32,
+    /// How many shares of the head dim read the same codes, each through a codebook of its own:
+    /// two under a QJL fix-up.
+    pub key_lookups: usize,
+}
+
+impl PackedCodes {
+    /// Bits the codes of `coords` elements of a key's head dim take.
+    pub(crate) fn code_bits_of_key_coords(self, coords: usize) -> usize {
+        coords.div_ceil(self.key_lookups) * self.key_bits as usize
+    }
+
+    /// Bytes of shared memory a cube that stages every codebook it reads holds them in: an `f32`
+    /// a code of the keys, of their fix-up and of the values.
+    pub fn staged_codebook_bytes(self) -> usize {
+        let entries = (self.key_lookups << self.key_bits) + (1 << self.value_bits);
+        entries * size_of::<f32>()
+    }
+
+    /// Bits the codes of `coords` elements of a value take.
+    pub(crate) fn code_bits_of_value_coords(self, coords: usize) -> usize {
+        coords * self.value_bits as usize
+    }
 }
 
 /// The elements an attention's operands reach its two matrix instructions in: the query and the
@@ -246,6 +280,20 @@ impl DualContractWorkItem {
 }
 
 impl DualContractWorkItem {
+    /// Bytes `operand` stores `elements` consecutive elements of one of its rows in, a packed
+    /// cache's their codes.
+    pub(crate) fn stored_bytes(&self, operand: DualContractOperand, elements: usize) -> usize {
+        match (operand, self.cache) {
+            (DualContractOperand::Rhs0, DualContractCacheKind::Packed(codes)) => {
+                codes.code_bits_of_key_coords(elements).div_ceil(8)
+            }
+            (DualContractOperand::Rhs1, DualContractCacheKind::Packed(codes)) => {
+                codes.code_bits_of_value_coords(elements).div_ceil(8)
+            }
+            _ => elements * self.elements.get(operand).size(),
+        }
+    }
+
     /// The elements its operands may reach its two matrix instructions in, the cache as stored
     /// first.
     pub(crate) fn readings_iter(&self) -> impl Iterator<Item = DualContractRead> {
@@ -287,7 +335,7 @@ impl DualContractWorkItem {
             (DualContractCacheKind::Sequences | DualContractCacheKind::Pages { .. }, true) => {
                 FragmentSource::Values(read)
             }
-            (DualContractCacheKind::Packed, _) | (_, false) => FragmentSource::Decoded,
+            (DualContractCacheKind::Packed(_), _) | (_, false) => FragmentSource::Decoded,
         };
         [
             source(self.elements.rhs0, read.score),

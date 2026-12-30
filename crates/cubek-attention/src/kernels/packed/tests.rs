@@ -20,8 +20,9 @@ const SEQUENCES_COUNT: usize = 3;
 const KV_HEADS_COUNT: usize = 2;
 /// Query heads a key head serves.
 const GROUP_HEADS_COUNT: usize = 2;
-/// Coordinates a packed key or value holds.
-const COORDS_COUNT: usize = 32;
+/// Coordinates a packed key or value holds: at four bits, several words to some units of a key and
+/// none to others.
+const COORDS_COUNT: usize = 160;
 const FOUR_BITS: KvBitWidths = KvBitWidths {
     key_bits: 4,
     value_bits: 4,

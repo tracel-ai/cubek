@@ -1,5 +1,5 @@
 use super::CubeUnstagedDualContractMicrokernel;
-use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand};
+use crate::codebook::CodebookStepReader;
 use crate::dual_contract::walkers::{
     PlaneShuffleDualContract, row_group, split_planes_in_slots, store_shuffle_plane_partials,
     walk_pages, walk_reading_ahead,
@@ -136,11 +136,12 @@ fn unstaged_walk<
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
 ) -> PlaneShuffleDualContract<EA, N> {
-    let mut planes = PlaneShuffleDualContract::<EA, N>::open::<E>(
+    let mut planes = PlaneShuffleDualContract::<EA, N>::open::<E, K, L>(
         walk,
         query,
+        key,
+        value,
         scale,
-        key.per_tensor_scale(),
         value_dim,
         microkernel.plane,
     );

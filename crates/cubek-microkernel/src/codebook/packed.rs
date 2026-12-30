@@ -1,30 +1,45 @@
-use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
-use cubecl::tile::kind::Decoded;
+use crate::codebook::base::{add_dot, lines_per_row};
+use crate::codebook::{
+    CodebookResidency, CodebookStepReader, CodebookStepReaderExpand, HeldRows, LineDeal, StepWalk,
+};
+use cubecl::tile::kind::{Decoded, HeldLines};
 use cubecl::tile::layout::PageEntry;
-use cubecl::tile::{Region, Tile};
+use cubecl::tile::{Monoid, Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// Step reader that decodes packed codebook words on the fly via [`Tile::decoded`], with an
-/// optional QJL sign-codebook residual tile appended as the second half of each row.
+/// Step reader over packed codebook words under each row's norm, with an optional QJL
+/// sign-codebook residual tile appended as the second half of each row. A unit holds its lines as
+/// the words that store them, eight 4-bit codes a register, and decodes a line where it uses it,
+/// once for all of the plane's rows.
 ///
 /// # Assumptions
 ///
 /// - The primary tile (and optional residual tile) carry codebook-packed words and per-row norms
 ///   readable through [`Tile::decoded`].
-/// - When a residual tile is present, `line_count` passed to [`CodebookStepReader::read_step`] is
-///   even, with the first half addressing the primary tile and the second half addressing the
-///   residual tile.
+/// - When a residual tile is present, a row of the primary tile's space is an even number of
+///   lines, the first half addressing the primary tile and the second half addressing the
+///   residual tile, the same words read through the sign codebook under each row's residual
+///   length.
 ///
 /// # Guarantees
 ///
-/// - Decodes each active line into `f32` under its row norm and returns `1.0` from
-///   [`CodebookStepReader::per_tensor_scale`].
+/// - Returns `1.0` from [`CodebookStepReader::per_tensor_scale`].
 #[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
 pub struct PackedCodebookStepReader {
     /// Primary codebook-packed operand tile.
     tile: Tile,
     /// Optional QJL residual sign-codebook tile sharing the same packed words and page table.
     fixup: ComptimeOption<Tile>,
+}
+
+/// One unit's part of the steps it has in flight ([`PackedCodebookStepReader`]).
+#[derive(CubeType)]
+pub struct PackedStepLines {
+    /// Each step's lines, zeros for a step past the active ones.
+    pub lines: Sequence<HeldLines>,
+    /// The same words as the fix-up reads them, none without it.
+    pub residuals: Sequence<HeldLines>,
 }
 
 #[cube]
@@ -33,56 +48,167 @@ impl PackedCodebookStepReader {
     pub fn new(tile: Tile, fixup: ComptimeOption<Tile>) -> PackedCodebookStepReader {
         PackedCodebookStepReader { tile, fixup }
     }
+
+    /// This reader, its codebooks read from `residency`: what a cube takes once, before its walk.
+    /// Its units synchronize after each copy they fill.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it.
+    pub fn with_codebooks_in(
+        &self,
+        #[comptime] residency: CodebookResidency,
+    ) -> PackedCodebookStepReader {
+        match residency {
+            CodebookResidency::Global => self.clone(),
+            CodebookResidency::Shared => PackedCodebookStepReader {
+                tile: self.tile.with_codebook_staged(),
+                fixup: self.fixup.clone().map(|fixup| fixup.with_codebook_staged()),
+            },
+        }
+    }
 }
 
 #[cube]
 impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
-    type Element = f32;
+    type Held = PackedStepLines;
+
+    fn deal(&self) -> comptime_type!(LineDeal) {
+        let qjl = self.fixup.is_some();
+        comptime!(LineDeal::Runs {
+            parts: 1 + usize::from(qjl)
+        })
+    }
 
     fn read_step(
         &self,
         step: &Region,
         walk: &StepWalk,
-        #[comptime] line_count: usize,
         #[comptime] checked: bool,
-    ) -> Array<Vector<f32, N>> {
+    ) -> PackedStepLines {
         let qjl = self.fixup.is_some();
-        let window = self.tile.at(step);
-        let fixup = resolve_fixup(&window, &self.fixup, step, qjl);
-
-        let (read, fixup) = (window.decoded::<f32, N>(), fixup.decoded::<f32, N>());
-        let half = comptime!(match qjl {
-            true => line_count / 2,
-            false => line_count,
-        });
-
-        // Where the units' lines tile the row exactly, every line a unit takes lies in it: only
-        // the step is tested, once, and a step's lines are read in one block, sharing its row.
+        let row_lines = lines_per_row::<N>(&self.tile);
+        let (teams, steps_in_flight) = comptime!((walk.team_count, walk.steps_in_flight_count));
         let units_per_step = comptime!(walk.units_per_step_count);
-        let whole_rows = line_count.is_multiple_of(units_per_step);
+        let vector_lines = comptime!(row_lines / (1 + usize::from(qjl)));
+        let run = vector_lines.div_ceil(units_per_step);
+        let end_line = (!vector_lines.is_multiple_of(units_per_step)).then_some(vector_lines);
 
-        if !checked && whole_rows {
-            // Hot path: caller's `!checked` assumption guarantees every step is
-            // `< walk.active_step_count` and `whole_rows` guarantees every lane's
-            // `line < line_count`, so bounds checks are skipped.
-            load_packed_unchecked::<N>(&read, &fixup, walk, line_count, half, qjl)
-        } else {
-            load_packed_checked::<N>(
-                &read,
-                &fixup,
-                step.origin(comptime!(walk.step_dim)),
-                walk,
-                line_count,
-                half,
-                qjl,
-                whole_rows,
-                checked,
-            )
+        let codes = self.tile.at(step).decoded::<f32, N>();
+        let first_step = step.origin(comptime!(walk.step_dim));
+        let mut lines = Sequence::<HeldLines>::new();
+        let mut residuals = Sequence::<HeldLines>::new();
+        #[unroll]
+        for c in 0..steps_in_flight {
+            let at = c * teams + walk.team;
+            // Hot path: the caller's `!checked` assumption puts every step before
+            // `walk.active_step_count`, so none is tested.
+            let seen = if checked {
+                ((first_step + at) as u32) < walk.active_step_count
+            } else {
+                true.runtime()
+            };
+            let held = codes.hold(at, walk.lane * run, run, seen, end_line);
+            #[comptime]
+            match &self.fixup {
+                ComptimeOption::Some(fixup) => {
+                    residuals.push(hold_residual::<N>(fixup, step, &held, at, seen))
+                }
+                ComptimeOption::None => {}
+            }
+            lines.push(held);
+        }
+        PackedStepLines { lines, residuals }
+    }
+
+    fn rows_met_together(&self, #[comptime] row_count: usize) -> comptime_type!(usize) {
+        row_count
+    }
+
+    fn partial_dots<EA: Float>(
+        &self,
+        held: &PackedStepLines,
+        queries: &HeldRows<EA, N>,
+        walk: &StepWalk,
+        #[comptime] first_row: usize,
+        #[comptime] met_row_count: usize,
+    ) -> Array<EA> {
+        let steps_in_flight = comptime!(walk.steps_in_flight_count);
+        let codes = self.tile.decoded::<f32, N>();
+        let mut dots = Array::<EA>::new(met_row_count * steps_in_flight);
+        #[unroll]
+        for c in 0..steps_in_flight {
+            let scored = dots_of_part::<EA, N>(
+                &codes,
+                held.lines.index(c),
+                queries,
+                0usize,
+                first_row,
+                met_row_count,
+            );
+            #[unroll]
+            for r in 0..met_row_count {
+                dots[r * steps_in_flight + c] = scored[r];
+            }
+
+            #[comptime]
+            match &self.fixup {
+                ComptimeOption::Some(fixup) => add_residual_dots::<EA, N>(
+                    &mut dots,
+                    fixup,
+                    held.residuals.index(c),
+                    queries,
+                    walk,
+                    c,
+                    first_row,
+                    met_row_count,
+                ),
+                ComptimeOption::None => {}
+            }
+        }
+        dots
+    }
+
+    fn add_weighted<EA: Float>(
+        &self,
+        held: &PackedStepLines,
+        weights: &Array<EA>,
+        corrections: &Array<EA>,
+        sums: &mut HeldRows<EA, N>,
+        walk: &StepWalk,
+    ) {
+        let (rows, steps_in_flight) = comptime!((sums.rows, walk.steps_in_flight_count));
+        let lines_per_unit = rows.lines_per_unit();
+        #[unroll]
+        for r in 0..rows.row_count {
+            #[unroll]
+            for p in 0..lines_per_unit {
+                let sum = r * lines_per_unit + p;
+                sums.lines[sum] = Monoid::Prod
+                    .combine::<Vector<EA, N>>(sums.lines[sum], Vector::cast_from(corrections[r]));
+            }
+        }
+
+        let codes = self.tile.decoded::<f32, N>();
+        #[unroll]
+        for c in 0..steps_in_flight {
+            #[unroll]
+            for p in 0..lines_per_unit {
+                let line = Vector::<EA, N>::cast_from(codes.held_line(held.lines.index(c), p));
+                #[unroll]
+                for r in 0..rows.row_count {
+                    let sum = r * lines_per_unit + p;
+                    sums.lines[sum] = Semiring::SumProd.step::<Vector<EA, N>>(
+                        line,
+                        Vector::cast_from(weights[r * steps_in_flight + c]),
+                        sums.lines[sum],
+                    );
+                }
+            }
         }
     }
 
-    /// Packed codebook entries are decoded under their stored per-row norms with no extra whole
-    /// tensor scale.
+    /// A packed cache is read under the norms it stores, and no scale besides.
     fn per_tensor_scale(&self) -> f32 {
         1.0
     }
@@ -91,8 +217,8 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         self.tile.read_page_entry(region)
     }
 
-    /// Binds `entry` to both the primary packed words and the QJL fix-up words, which share the
-    /// same page table while norms and residual lengths continue to address their own scales.
+    /// The entry places the words only. The norms and the fix-up's residual lengths are scales the
+    /// entry leaves alone: each of their reads looks its page up in the table.
     fn with_page_entry(&self, entry: &PageEntry) -> PackedCodebookStepReader {
         PackedCodebookStepReader {
             tile: self.tile.with_page_entry(entry),
@@ -108,147 +234,69 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
     }
 }
 
-/// Windows the QJL fix-up tile to `step` when present, or aliases `window` (never read when
-/// `!qjl`).
+/// The lines `held` of step `at` of `step` as `fixup` reads their words.
 #[cube]
-fn resolve_fixup(
-    window: &Tile,
-    fixup: &ComptimeOption<Tile>,
+fn hold_residual<N: Size>(
+    fixup: &Tile,
     step: &Region,
-    #[comptime] qjl: bool,
-) -> Tile {
-    if qjl {
-        fixup.clone().unwrap().at(step)
-    } else {
-        window.clone()
-    }
-}
-
-/// Unchecked straight-line load of all team lines when `!checked && whole_rows`.
-#[cube]
-fn load_packed_unchecked<N: Size>(
-    read: &Decoded<f32, N>,
-    fixup: &Decoded<f32, N>,
-    walk: &StepWalk,
-    #[comptime] line_count: usize,
-    #[comptime] half: usize,
-    #[comptime] qjl: bool,
-) -> Array<Vector<f32, N>> {
-    let (teams, steps_in_flight) = comptime!((walk.team_count, walk.steps_in_flight_count));
-    let units_per_step = comptime!(walk.units_per_step_count);
-    let per_step = line_count.div_ceil(units_per_step);
-
-    let mut loaded = Array::<Vector<f32, N>>::new(steps_in_flight * per_step);
-    #[unroll]
-    for c in 0..steps_in_flight {
-        let at = c * teams + walk.team;
-        #[unroll]
-        for p in 0..per_step {
-            let line = walk.lane + p * units_per_step;
-            loaded[c * per_step + p] = read_packed_line::<N>(read, fixup, at, line, half, qjl);
-        }
-    }
-    loaded
-}
-
-/// Checked load of team lines, zeroing lines past `line_count` (and steps past
-/// `walk.active_step_count` when `checked`).
-#[cube]
-fn load_packed_checked<N: Size>(
-    read: &Decoded<f32, N>,
-    fixup: &Decoded<f32, N>,
-    first_step: usize,
-    walk: &StepWalk,
-    #[comptime] line_count: usize,
-    #[comptime] half: usize,
-    #[comptime] qjl: bool,
-    #[comptime] whole_rows: bool,
-    #[comptime] checked: bool,
-) -> Array<Vector<f32, N>> {
-    let (teams, steps_in_flight) = comptime!((walk.team_count, walk.steps_in_flight_count));
-    let units_per_step = comptime!(walk.units_per_step_count);
-    let per_step = line_count.div_ceil(units_per_step);
-
-    let mut loaded = Array::<Vector<f32, N>>::new(steps_in_flight * per_step);
-    #[unroll]
-    for c in 0..steps_in_flight {
-        let at = c * teams + walk.team;
-        #[unroll]
-        for p in 0..per_step {
-            loaded[c * per_step + p] = Vector::<f32, N>::cast_from(0u32);
-        }
-        if !comptime!(checked) || ((first_step + at) as u32) < walk.active_step_count {
-            load_packed_step::<N>(
-                &mut loaded,
-                c * per_step,
-                read,
-                fixup,
-                at,
-                walk,
-                line_count,
-                half,
-                qjl,
-                whole_rows,
-            );
-        }
-    }
-    loaded
-}
-
-/// Load every active line of step `at` into `loaded[base..]`.
-#[cube]
-fn load_packed_step<N: Size>(
-    loaded: &mut Array<Vector<f32, N>>,
-    #[comptime] base: usize,
-    read: &Decoded<f32, N>,
-    fixup: &Decoded<f32, N>,
+    held: &HeldLines,
     at: usize,
+    seen: bool,
+) -> HeldLines {
+    let signs = fixup.at(step).decoded::<f32, N>();
+    signs.hold_again(held, at, seen)
+}
+
+/// Into `dots`, a dot a step in flight, a row's together, those of step `in_flight`'s lines
+/// `residual`, looked up as `fixup` reads them, with the second part of each of the
+/// `met_row_count` rows of `queries` from `first_row` on.
+#[cube]
+fn add_residual_dots<EA: Float, N: Size>(
+    dots: &mut Array<EA>,
+    fixup: &Tile,
+    residual: &HeldLines,
+    queries: &HeldRows<EA, N>,
     walk: &StepWalk,
-    #[comptime] line_count: usize,
-    #[comptime] half: usize,
-    #[comptime] qjl: bool,
-    #[comptime] whole_rows: bool,
+    #[comptime] in_flight: usize,
+    #[comptime] first_row: usize,
+    #[comptime] met_row_count: usize,
 ) {
-    let units_per_step = comptime!(walk.units_per_step_count);
-    let per_step = line_count.div_ceil(units_per_step);
+    let steps_in_flight = comptime!(walk.steps_in_flight_count);
+    let signs = fixup.decoded::<f32, N>();
+    let fixed = dots_of_part::<EA, N>(&signs, residual, queries, 1usize, first_row, met_row_count);
     #[unroll]
-    for p in 0..per_step {
-        let line = walk.lane + p * units_per_step;
-        if whole_rows || line < line_count {
-            loaded[base + p] = read_packed_line::<N>(read, fixup, at, line, half, qjl);
+    for r in 0..met_row_count {
+        let dot = r * steps_in_flight + in_flight;
+        dots[dot] = Monoid::Sum.combine::<EA>(dots[dot], fixed[r]);
+    }
+}
+
+/// The dot of one step's lines `held`, looked up as `codes` reads them, with part `part` of each of
+/// the `met_row_count` rows of `queries` from `first_row` on.
+#[cube]
+fn dots_of_part<EA: Float, N: Size>(
+    codes: &Decoded<f32, N>,
+    held: &HeldLines,
+    queries: &HeldRows<EA, N>,
+    #[comptime] part: usize,
+    #[comptime] first_row: usize,
+    #[comptime] met_row_count: usize,
+) -> Array<EA> {
+    let rows = comptime!(queries.rows);
+    let (run, lines_per_unit) = comptime!((rows.run_line_count(), rows.lines_per_unit()));
+    let mut dots = Array::<EA>::new(met_row_count);
+    #[unroll]
+    for r in 0..met_row_count {
+        dots[r] = Monoid::identity::<EA>(Monoid::Sum);
+    }
+    #[unroll]
+    for p in 0..run {
+        let line = Vector::<EA, N>::cast_from(codes.held_line(held, p));
+        #[unroll]
+        for r in 0..met_row_count {
+            let query = queries.lines[(first_row + r) * lines_per_unit + part * run + p];
+            dots[r] = add_dot::<EA, N>(dots[r], query, line);
         }
     }
-}
-
-/// Read one decoded line for step `at`, dispatching to the QJL fix-up half when `qjl` is enabled.
-#[cube]
-fn read_packed_line<N: Size>(
-    read: &Decoded<f32, N>,
-    fixup: &Decoded<f32, N>,
-    at: usize,
-    line: usize,
-    #[comptime] half: usize,
-    #[comptime] qjl: bool,
-) -> Vector<f32, N> {
-    if qjl {
-        read_qjl_line::<N>(read, fixup, at, line, half)
-    } else {
-        read.read_unchecked(at, line)
-    }
-}
-
-/// Read either the primary codebook line (`line < half`) or its QJL fix-up line (`line >= half`).
-#[cube]
-fn read_qjl_line<N: Size>(
-    read: &Decoded<f32, N>,
-    fixup: &Decoded<f32, N>,
-    at: usize,
-    line: usize,
-    #[comptime] half: usize,
-) -> Vector<f32, N> {
-    if line < half {
-        read.read_unchecked(at, line)
-    } else {
-        fixup.read_unchecked(at, line - half)
-    }
+    dots
 }

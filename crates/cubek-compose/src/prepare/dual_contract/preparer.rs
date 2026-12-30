@@ -3,13 +3,14 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{
     CopyEngine, Decline, MaskedExtent, MoveFill, VectorRequirement, Vectorization,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::UnitCube;
 use cubecl::tile::{Space, StageStorage};
+use cubek_microkernel::codebook::CodebookResidency;
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeStagedDualContractMicrokernelSettings,
     CubeUnstagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernelSettings,
@@ -23,7 +24,7 @@ use cubek_microkernel::dual_contract::unit::{
 };
 use cubek_microkernel::dual_contract::{
     CacheLines, CacheOrder, DualContractMicrokernel, DualContractOperand, DualContractOperands,
-    DualContractStagingCount, DualContractWorkItem, Q, S,
+    DualContractStagingCount, DualContractWorkItem, PackedCodes, Q, S,
 };
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
@@ -608,10 +609,18 @@ fn prepare_hypercube_unstaged(
         DualContractRowOrder::InOrder,
         ragged,
     );
+    let own_bytes = microkernel.shared_memory(&item) + usize::from(last_arrival) * size_of::<u32>();
+    let sink_bytes = contract.map_or(0, |contract| contract.extra_shared_memory_bytes);
+    let room_bytes = hw
+        .shared_memory_budget()
+        .saturating_sub(own_bytes.saturating_add(sink_bytes));
+    let (codebooks, codebook_bytes) = specs
+        .packed_codes()
+        .map(|codes| place_codebooks(codes, room_bytes))
+        .unzip();
     let resources = CubeResources {
         plane_width: hw.plane_dim()?,
-        shared_memory: microkernel.shared_memory(&item)
-            + usize::from(last_arrival) * size_of::<u32>(),
+        shared_memory: own_bytes + codebook_bytes.unwrap_or(0),
     };
     let grid =
         StageExtractor::grid_for_contract(hw, &partitioning.partitioning, resources, contract)?;
@@ -628,8 +637,7 @@ fn prepare_hypercube_unstaged(
         workspace,
     )?;
 
-    let packed = specs.is_packed_cache();
-    let kernel_elements = unstaged_kernel_elements(&item, packed);
+    let kernel_elements = unstaged_kernel_elements(&item, specs.is_packed_cache());
     let plane_queries = NonZeroUsize::MIN
         .saturating_add(usize::from(last_arrival) * box_row_count.saturating_sub(1));
     let merge = microkernel.cubes_merge(&item, partitioning.cubes_along_steps_count, plane_queries);
@@ -637,12 +645,12 @@ fn prepare_hypercube_unstaged(
         true => HypercubeDualContractKind::LastArrivalUnstaged {
             microkernel,
             merge,
-            packed,
+            codebooks,
         },
         false => HypercubeDualContractKind::PartialUnstaged {
             microkernel,
             cube_count: merge.plane().splits(),
-            packed,
+            codebooks,
         },
     };
     let meta = hypercube_meta(
@@ -1067,6 +1075,16 @@ fn hypercube_meta(
     }
 }
 
+/// Where a cube with `room_bytes` of shared memory left looks `codes` up, and the bytes of it the
+/// codebooks take: copies where they fit, the buffers they are bound in where they do not.
+fn place_codebooks(codes: PackedCodes, room_bytes: usize) -> (CodebookResidency, usize) {
+    let bytes = codes.staged_codebook_bytes();
+    match bytes <= room_bytes {
+        true => (CodebookResidency::Shared, bytes),
+        false => (CodebookResidency::Global, 0),
+    }
+}
+
 fn settle_widths<M: DualContractMicrokernel>(
     hw: &Hardware,
     specs: &DualContractSpecs,
@@ -1097,7 +1115,38 @@ fn settle_widths<M: DualContractMicrokernel>(
             hw.vector_ceiling(bindings.get(member).converted_elem().unwrap_or(stored))
         })
     });
+    let widths = match specs.packed_codes() {
+        Some(codes) => widths_over_words(hw, codes, &specs.work_item(), microkernel, widths),
+        None => widths,
+    };
     (widths, bindings, served)
+}
+
+/// `widths` with each side of a cache packed as `codes` served in the values its words hold: the
+/// widest vector of words the device reads that divides what a unit reads side by side.
+fn widths_over_words<M: DualContractMicrokernel>(
+    hw: &Hardware,
+    codes: PackedCodes,
+    item: &DualContractWorkItem,
+    microkernel: &M,
+    widths: DualContractOperands<usize>,
+) -> DualContractOperands<usize> {
+    let served = |operand: DualContractOperand, code_bits: u32| {
+        let mut vectorization = Vectorization::new();
+        vectorization.require(VectorRequirement::Access {
+            operand,
+            elements: microkernel.words_per_run(item, operand, widths.lhs),
+        });
+        let words = vectorization.width(operand, |_| {
+            hw.vector_ceiling(ElemType::UInt(UIntKind::U32))
+        });
+        words * (u32::BITS / code_bits) as usize
+    };
+    DualContractOperands {
+        rhs0: served(DualContractOperand::Rhs0, codes.key_bits),
+        rhs1: served(DualContractOperand::Rhs1, codes.value_bits),
+        ..widths
+    }
 }
 
 fn require_operand_vectorization(
@@ -1221,6 +1270,7 @@ mod tests {
 
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Semiring, Space};
+    use cubek_microkernel::codebook::CodebookResidency;
     use cubek_microkernel::dual_contract::cube::{
         CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
     };
@@ -1229,20 +1279,22 @@ mod tests {
         HypercubeUnstagedDualContractMicrokernelSettings,
     };
     use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
-    use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+    use cubek_microkernel::dual_contract::{B, D, DV, G, KV, PackedCodes, Q, S};
+    use cubek_std::Hardware;
     use cubek_std::algebra::Algebra;
     use cubek_std::band::{BandAnchor, BandVisibility};
     use cubek_std::devices;
     use cubek_std::operand::{CodebookSpec, OperandBindingSpec, ProjectionKind};
 
     use super::super::specs::{DualContractCacheLayout, DualContractQueryLayout};
+    use crate::launch::bind_meta::StageBindMeta;
     use crate::launch::prepared::PreparedLaunch;
     use crate::plan::ExecutionPlan;
     use crate::planning::{
         ContractMicrokernel, HypercubeDualContractKind, MicrokernelNode, StagePlan,
     };
     use crate::prepare::dual_contract::{DUAL_CONTRACT_WORKSPACE_ABSENT, DualContractSpecs};
-    use crate::prepare::stage::StagePreparer;
+    use crate::prepare::stage::{PreparedStage, StagePreparer};
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
     use crate::settings::{
@@ -1477,10 +1529,95 @@ mod tests {
         let packed_specs = DualContractSpecs::extract(&packed).expect("extracts codebook stage");
         assert_eq!(
             packed_specs.cache,
-            DualContractCacheLayout::Packed {
-                has_qjl_residual: true
-            }
+            DualContractCacheLayout::Packed(PackedCodes {
+                key_bits: 2,
+                value_bits: 2,
+                key_lookups: 2,
+            })
         );
+    }
+
+    /// One query against a cache of `code_bits`-wide codes under a fix-up, its keys and values of
+    /// 256 coordinates each, prepared for the last-arrival shuffle on `hw`.
+    fn prepared_packed_decode(hw: &Hardware, code_bits: u8) -> PreparedStage {
+        let stage = ForwardBuilder {
+            batch: 1,
+            seq_q: 1,
+            seq_kv: 4096,
+            head_dim: 512,
+            val_dim: 256,
+            codebook: Some(CodebookSpec {
+                value_bits: code_bits,
+                codebook_entry_count: 1 << code_bits,
+                has_qjl_residual: true,
+                qjl_coord_dim: Some(D),
+            }),
+            ..ForwardBuilder::default()
+        }
+        .build_stage(hw);
+        let settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
+                microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        StagePreparer::new()
+            .prepare(
+                hw,
+                &stage,
+                &settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                false,
+            )
+            .expect("the shuffle reads a packed cache on this device")
+    }
+
+    /// A cube looks its codes up in copies of the keys', the fix-up's and the values' codebooks
+    /// where its shared memory holds them beside the word it merges on, and a byte short of them,
+    /// where they are bound.
+    #[test]
+    fn codebooks_are_staged_where_shared_memory_holds_them() {
+        let merge_word = size_of::<u32>();
+        let bytes = (3 << 8) * size_of::<f32>() + merge_word;
+        let placed_in = |max_shared_memory_size| {
+            let mut hw = devices::m2_pro();
+            devices::topology(&mut hw).max_shared_memory_size = max_shared_memory_size;
+            let prepared = prepared_packed_decode(&hw, 8);
+            let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) =
+                prepared.blueprint.node_at(0)
+            else {
+                panic!("expected HypercubeDual");
+            };
+            let HypercubeDualContractKind::LastArrivalUnstaged { codebooks, .. } = &node.kind
+            else {
+                panic!("expected LastArrivalUnstaged");
+            };
+            (*codebooks, prepared.grid.shared_memory)
+        };
+        assert_eq!(placed_in(bytes), (Some(CodebookResidency::Shared), bytes));
+        assert_eq!(
+            placed_in(bytes - 1),
+            (Some(CodebookResidency::Global), merge_word)
+        );
+    }
+
+    /// One of sixteen units reads 16 of a vector's 256 codes side by side, under a fix-up too:
+    /// one word of 2-bit codes, two of 4-bit ones, four of 8-bit ones.
+    #[test]
+    fn a_packed_cache_is_loaded_as_wide_as_a_unit_reads_it() {
+        for code_bits in [2, 4, 8] {
+            let prepared = prepared_packed_decode(&devices::m2_pro(), code_bits);
+            let Some(StageBindMeta::DualContract(meta)) = prepared.bind_meta.as_deref() else {
+                panic!("expected dual-contract binding metadata");
+            };
+            assert_eq!(
+                (meta.widths.rhs0, meta.widths.rhs1),
+                (16, 16),
+                "{code_bits}-bit codes"
+            );
+        }
     }
 
     #[test]

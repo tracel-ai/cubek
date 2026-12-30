@@ -1435,6 +1435,23 @@ mod tests {
         );
     }
 
+    /// A decode step's cache is cut across two to sixty-four cubes on a device of tight registers.
+    #[test]
+    fn a_decode_step_reaches_every_split_of_its_keys() {
+        let hw = offering(devices::m2_pro(), 8);
+        let cubes: std::collections::BTreeSet<usize> =
+            AttentionExecutor::settings(&hw, AttentionKernel::HypercubeLastArrivalShuffle)
+                .into_iter()
+                .map(|settings| match settings {
+                    AttentionRoutineSettings::HypercubeLastArrivalShuffle(settings) => {
+                        settings.cubes_along_keys.get()
+                    }
+                    _ => panic!("{settings} is no last-arrival shuffle"),
+                })
+                .collect();
+        assert_eq!(cubes, [2, 4, 8, 16, 32, 64].into());
+    }
+
     #[test]
     fn six_head_and_four_head_candidates_fit_in_64k_shared_memory() {
         use crate::kernels::test_support::{

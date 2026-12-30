@@ -1,7 +1,8 @@
-use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
+use crate::codebook::base::{add_dot, lines_per_row};
+use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, HeldRows, LineDeal, StepWalk};
 use core::marker::PhantomData;
 use cubecl::tile::layout::PageEntry;
-use cubecl::tile::{Region, Tile};
+use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Dense floating-point tile reader that factors out any whole-tensor scale once and reads vector
@@ -41,18 +42,22 @@ impl<E: Float> TileStepReader<E> {
 
 #[cube]
 impl<E: Float, N: Size> CodebookStepReader<N> for TileStepReader<E> {
-    type Element = E;
+    type Held = Array<Vector<E, N>>;
+
+    fn deal(&self) -> comptime_type!(LineDeal) {
+        comptime!(LineDeal::InTurn)
+    }
 
     fn read_step(
         &self,
         step: &Region,
         walk: &StepWalk,
-        #[comptime] line_count: usize,
         #[comptime] checked: bool,
     ) -> Array<Vector<E, N>> {
         let window = self.tile.at(step);
+        let line_count = lines_per_row::<N>(&self.tile);
         let units_per_step = comptime!(walk.units_per_step_count);
-        let whole_rows = line_count.is_multiple_of(units_per_step);
+        let whole_rows = comptime!(line_count.is_multiple_of(units_per_step));
 
         if !checked && whole_rows {
             // Hot path: caller's `!checked` assumption guarantees every step is
@@ -67,6 +72,68 @@ impl<E: Float, N: Size> CodebookStepReader<N> for TileStepReader<E> {
                 line_count,
                 checked,
             )
+        }
+    }
+
+    fn rows_met_together(&self, #[comptime] _row_count: usize) -> comptime_type!(usize) {
+        1usize
+    }
+
+    fn partial_dots<EA: Float>(
+        &self,
+        held: &Array<Vector<E, N>>,
+        queries: &HeldRows<EA, N>,
+        walk: &StepWalk,
+        #[comptime] first_row: usize,
+        #[comptime] met_row_count: usize,
+    ) -> Array<EA> {
+        let (rows, steps_in_flight) = comptime!((queries.rows, walk.steps_in_flight_count));
+        let lines_per_unit = rows.lines_per_unit();
+        let mut dots = Array::<EA>::new(met_row_count * steps_in_flight);
+        #[unroll]
+        for r in 0..met_row_count {
+            #[unroll]
+            for c in 0..steps_in_flight {
+                let mut dot = Monoid::identity::<EA>(Monoid::Sum);
+                #[unroll]
+                for p in 0..lines_per_unit {
+                    let query = queries.lines[(first_row + r) * lines_per_unit + p];
+                    let line = Vector::<EA, N>::cast_from(held[c * lines_per_unit + p]);
+                    dot = add_dot::<EA, N>(dot, query, line);
+                }
+                dots[r * steps_in_flight + c] = dot;
+            }
+        }
+        dots
+    }
+
+    fn add_weighted<EA: Float>(
+        &self,
+        held: &Array<Vector<E, N>>,
+        weights: &Array<EA>,
+        corrections: &Array<EA>,
+        sums: &mut HeldRows<EA, N>,
+        walk: &StepWalk,
+    ) {
+        let (rows, steps_in_flight) = comptime!((sums.rows, walk.steps_in_flight_count));
+        let lines_per_unit = rows.lines_per_unit();
+        #[unroll]
+        for r in 0..rows.row_count {
+            #[unroll]
+            for p in 0..lines_per_unit {
+                let sum = r * lines_per_unit + p;
+                let mut line = Monoid::Prod
+                    .combine::<Vector<EA, N>>(sums.lines[sum], Vector::cast_from(corrections[r]));
+                #[unroll]
+                for c in 0..steps_in_flight {
+                    let weighted = Monoid::Prod.combine::<Vector<EA, N>>(
+                        Vector::cast_from(held[c * lines_per_unit + p]),
+                        Vector::cast_from(weights[r * steps_in_flight + c]),
+                    );
+                    line = Monoid::Sum.combine::<Vector<EA, N>>(line, weighted);
+                }
+                sums.lines[sum] = line;
+            }
         }
     }
 

@@ -4,7 +4,9 @@
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::codebook::{CodebookStepReader, PackedCodebookStepReader, TileStepReader};
+use cubek_microkernel::codebook::{
+    CodebookResidency, CodebookStepReader, PackedCodebookStepReader, TileStepReader,
+};
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
 };
@@ -794,7 +796,7 @@ pub fn execute_hypercube_dual_contract<
         HypercubeDualContractKind::LastArrivalUnstaged {
             microkernel,
             merge,
-            packed,
+            codebooks,
         } => {
             execute_hypercube_last_arrival_unstaged::<EA, EL, ER, E, VO>(
                 operands,
@@ -804,13 +806,13 @@ pub fn execute_hypercube_dual_contract<
                 microkernel,
                 merge,
                 node.visibility,
-                packed,
+                codebooks,
             );
         }
         HypercubeDualContractKind::PartialUnstaged {
             microkernel,
             cube_count,
-            packed,
+            codebooks,
         } => {
             execute_hypercube_partial_unstaged::<EA, EL, ER, VO>(
                 operands,
@@ -819,7 +821,7 @@ pub fn execute_hypercube_dual_contract<
                 microkernel,
                 cube_count,
                 node.visibility,
-                packed,
+                codebooks,
             );
         }
         HypercubeDualContractKind::PartialStaged {
@@ -894,7 +896,7 @@ fn execute_hypercube_last_arrival_unstaged<
     #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
     #[comptime] merge: HypercubeOnlineSoftmaxMergeMicrokernel,
     #[comptime] visibility: BandVisibility,
-    #[comptime] packed: bool,
+    #[comptime] codebooks: Option<CodebookResidency>,
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
@@ -904,65 +906,70 @@ fn execute_hypercube_last_arrival_unstaged<
     let mut slot_sum = raw.raw2_owned::<Sum>();
     let mut out = raw.raw3_owned::<Vector<Eo, Const<1>>>();
 
-    if packed {
-        let key = PackedCodebookStepReader::new(
-            operands.input1_tile(partitioning),
-            operands.optional_input3_tile(partitioning),
-        );
-        let value = PackedCodebookStepReader::new(
-            operands.input2_tile(partitioning),
-            ComptimeOption::new_None(),
-        );
-        let mut no_lse: ComptimeOption<RawTensor> = ComptimeOption::new_None();
-        execute_hypercube_last_arrival_reads::<
-            Sum,
-            Eq,
-            Eo,
-            N,
-            PackedCodebookStepReader,
-            PackedCodebookStepReader,
-        >(
-            operands,
-            &key,
-            &value,
-            &mut out,
-            &mut no_lse,
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            arrivals,
-            partitioning,
-            microkernel,
-            merge,
-            visibility,
-        );
-    } else {
-        let define!(Ek) = elem_type_of::<ER>();
-        let define!(Ev) = operands.input2_element();
-        let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
-        let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
-        execute_hypercube_last_arrival_reads::<
-            Sum,
-            Eq,
-            Eo,
-            N,
-            TileStepReader<Ek>,
-            TileStepReader<Ev>,
-        >(
-            operands,
-            &key,
-            &value,
-            &mut out,
-            &mut raw.raw4,
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            arrivals,
-            partitioning,
-            microkernel,
-            merge,
-            visibility,
-        );
+    match codebooks {
+        Some(residency) => {
+            let key = PackedCodebookStepReader::new(
+                operands.input1_tile(partitioning),
+                operands.optional_input3_tile(partitioning),
+            )
+            .with_codebooks_in(residency);
+            let value = PackedCodebookStepReader::new(
+                operands.input2_tile(partitioning),
+                ComptimeOption::new_None(),
+            )
+            .with_codebooks_in(residency);
+            let mut no_lse: ComptimeOption<RawTensor> = ComptimeOption::new_None();
+            execute_hypercube_last_arrival_reads::<
+                Sum,
+                Eq,
+                Eo,
+                N,
+                PackedCodebookStepReader,
+                PackedCodebookStepReader,
+            >(
+                operands,
+                &key,
+                &value,
+                &mut out,
+                &mut no_lse,
+                &mut slot_out,
+                &mut slot_max,
+                &mut slot_sum,
+                arrivals,
+                partitioning,
+                microkernel,
+                merge,
+                visibility,
+            );
+        }
+        None => {
+            let define!(Ek) = elem_type_of::<ER>();
+            let define!(Ev) = operands.input2_element();
+            let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
+            let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
+            execute_hypercube_last_arrival_reads::<
+                Sum,
+                Eq,
+                Eo,
+                N,
+                TileStepReader<Ek>,
+                TileStepReader<Ev>,
+            >(
+                operands,
+                &key,
+                &value,
+                &mut out,
+                &mut raw.raw4,
+                &mut slot_out,
+                &mut slot_max,
+                &mut slot_sum,
+                arrivals,
+                partitioning,
+                microkernel,
+                merge,
+                visibility,
+            );
+        }
     }
 }
 
@@ -1156,7 +1163,7 @@ fn execute_hypercube_partial_unstaged<EA: Numeric, EL: Numeric, ER: Numeric, N: 
     #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] visibility: BandVisibility,
-    #[comptime] packed: bool,
+    #[comptime] codebooks: Option<CodebookResidency>,
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
@@ -1164,50 +1171,55 @@ fn execute_hypercube_partial_unstaged<EA: Numeric, EL: Numeric, ER: Numeric, N: 
     let mut slot_max = raw.raw1_owned::<Sum>();
     let mut slot_sum = raw.raw2_owned::<Sum>();
 
-    if packed {
-        let key = PackedCodebookStepReader::new(
-            operands.input1_tile(partitioning),
-            operands.optional_input3_tile(partitioning),
-        );
-        let value = PackedCodebookStepReader::new(
-            operands.input2_tile(partitioning),
-            ComptimeOption::new_None(),
-        );
-        execute_hypercube_partial_reads::<
-            Sum,
-            Eq,
-            N,
-            PackedCodebookStepReader,
-            PackedCodebookStepReader,
-        >(
-            operands,
-            &key,
-            &value,
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            partitioning,
-            microkernel,
-            cubes,
-            visibility,
-        );
-    } else {
-        let define!(Ek) = elem_type_of::<ER>();
-        let define!(Ev) = operands.input2_element();
-        let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
-        let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
-        execute_hypercube_partial_reads::<Sum, Eq, N, TileStepReader<Ek>, TileStepReader<Ev>>(
-            operands,
-            &key,
-            &value,
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            partitioning,
-            microkernel,
-            cubes,
-            visibility,
-        );
+    match codebooks {
+        Some(residency) => {
+            let key = PackedCodebookStepReader::new(
+                operands.input1_tile(partitioning),
+                operands.optional_input3_tile(partitioning),
+            )
+            .with_codebooks_in(residency);
+            let value = PackedCodebookStepReader::new(
+                operands.input2_tile(partitioning),
+                ComptimeOption::new_None(),
+            )
+            .with_codebooks_in(residency);
+            execute_hypercube_partial_reads::<
+                Sum,
+                Eq,
+                N,
+                PackedCodebookStepReader,
+                PackedCodebookStepReader,
+            >(
+                operands,
+                &key,
+                &value,
+                &mut slot_out,
+                &mut slot_max,
+                &mut slot_sum,
+                partitioning,
+                microkernel,
+                cubes,
+                visibility,
+            );
+        }
+        None => {
+            let define!(Ek) = elem_type_of::<ER>();
+            let define!(Ev) = operands.input2_element();
+            let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
+            let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
+            execute_hypercube_partial_reads::<Sum, Eq, N, TileStepReader<Ek>, TileStepReader<Ev>>(
+                operands,
+                &key,
+                &value,
+                &mut slot_out,
+                &mut slot_max,
+                &mut slot_sum,
+                partitioning,
+                microkernel,
+                cubes,
+                visibility,
+            );
+        }
     }
 }
 

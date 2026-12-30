@@ -120,13 +120,12 @@ pub enum AttentionCacheLayout {
 }
 
 impl AttentionCacheLayout {
-    /// How a microkernel sees the keys and values lie: a packed cache's bit widths and fix-up are
-    /// its kernel's to read.
+    /// How a microkernel sees the keys and values lie.
     pub fn kind(&self) -> DualContractCacheKind {
         match *self {
             Self::Sequences => DualContractCacheKind::Sequences,
             Self::Pages { page_size } => DualContractCacheKind::Pages { page_size },
-            Self::Packed { .. } => DualContractCacheKind::Packed,
+            Self::Packed { layout, .. } => DualContractCacheKind::Packed(layout.codes()),
         }
     }
 

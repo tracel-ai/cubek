@@ -34,7 +34,7 @@ pub use cubek_microkernel::dual_contract::plane::{
 pub use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
 pub use cubek_microkernel::dual_contract::{
     B, CacheLines, CacheOrder, D, DV, DualContractCacheKind, DualContractOperand,
-    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
+    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, PackedCodes, Q, S,
 };
 pub use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
 pub use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;

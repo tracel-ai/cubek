@@ -18,6 +18,6 @@ pub(crate) use base::DualContractRead;
 pub use base::{
     B, CacheLines, CacheOrder, D, DV, DualContractCacheKind, DualContractMicrokernel,
     DualContractOperand, DualContractOperands, DualContractReading, DualContractStagingCount,
-    DualContractWorkItem, G, InterleavedStepTurn, KV, Q, S, StepBias, StepRange, StepSpan,
-    StepSplit, VisibleSteps,
+    DualContractWorkItem, G, InterleavedStepTurn, KV, PackedCodes, Q, S, StepBias, StepRange,
+    StepSpan, StepSplit, VisibleSteps,
 };

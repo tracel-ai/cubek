@@ -9,7 +9,7 @@ use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{
     B, D, DV, DualContractCacheKind, DualContractOperands, DualContractReading,
-    DualContractWorkItem, G, KV, Q, S,
+    DualContractWorkItem, G, KV, PackedCodes, Q, S,
 };
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
@@ -106,10 +106,7 @@ pub enum DualContractCacheLayout {
         page_size_count: usize,
     },
     /// Codebook-packed cache words with optional QJL residual fixup on `rhs0`.
-    Packed {
-        /// Whether `rhs0` carries a separate QJL residual fixup buffer.
-        has_qjl_residual: bool,
-    },
+    Packed(PackedCodes),
 }
 
 impl DualContractCacheLayout {
@@ -120,7 +117,7 @@ impl DualContractCacheLayout {
             Self::Pages { page_size_count } => DualContractCacheKind::Pages {
                 page_size: page_size_count,
             },
-            Self::Packed { .. } => DualContractCacheKind::Packed,
+            Self::Packed(codes) => DualContractCacheKind::Packed(codes),
         }
     }
 }
@@ -202,7 +199,7 @@ impl DualContractSpecs {
             .iter()
             .find_map(|node| node.problem.band_visibility())
             .unwrap_or(BandVisibility::All);
-        let cache = extract_cache_layout(rhs0, rhs0_b);
+        let cache = extract_cache_layout(rhs0, rhs0_b, rhs1_b)?;
         let queries = lhs
             .run_delimited()
             .map_or(DualContractQueryLayout::Dense, |(_, total_extent_count)| {
@@ -374,9 +371,17 @@ impl DualContractSpecs {
         }
     }
 
+    /// The codes the cache operands are stored as, where they are codebook-packed words.
+    pub fn packed_codes(&self) -> Option<PackedCodes> {
+        match self.cache {
+            DualContractCacheLayout::Packed(codes) => Some(codes),
+            DualContractCacheLayout::Sequences | DualContractCacheLayout::Pages { .. } => None,
+        }
+    }
+
     /// Returns whether the cache operands are stored as codebook-packed words.
     pub fn is_packed_cache(&self) -> bool {
-        matches!(self.cache.kind(), DualContractCacheKind::Packed)
+        self.packed_codes().is_some()
     }
 
     /// Returns whether left-hand rows use ragged `RunDelimited` layout.
@@ -403,14 +408,10 @@ impl DualContractSpecs {
     ///
     /// Returns [`DUAL_CONTRACT_STAGED_FIXUP_UNREAD`] when a codebook cache carries QJL fixup.
     pub fn admit_staged_cache(&self) -> Result<bool, Decline> {
-        match self.cache {
-            DualContractCacheLayout::Packed {
-                has_qjl_residual: true,
-            } => Err(DUAL_CONTRACT_STAGED_FIXUP_UNREAD),
-            DualContractCacheLayout::Packed {
-                has_qjl_residual: false,
-            } => Ok(true),
-            DualContractCacheLayout::Sequences | DualContractCacheLayout::Pages { .. } => Ok(false),
+        match self.packed_codes() {
+            Some(codes) if codes.key_lookups > 1 => Err(DUAL_CONTRACT_STAGED_FIXUP_UNREAD),
+            Some(_) => Ok(true),
+            None => Ok(false),
         }
     }
 }
@@ -429,20 +430,25 @@ fn extract_bound_operand<'a>(
 fn extract_cache_layout(
     rhs0: ExtractedOperand<'_>,
     rhs0_b: &OperandBindingSpec,
-) -> DualContractCacheLayout {
-    match (rhs0_b.codebook, &rhs0.spec.projection) {
-        (Some(cb), _) => DualContractCacheLayout::Packed {
-            has_qjl_residual: cb.has_qjl_residual,
-        },
+    rhs1_b: &OperandBindingSpec,
+) -> Result<DualContractCacheLayout, Decline> {
+    match (rhs0_b.codebook, rhs1_b.codebook, &rhs0.spec.projection) {
+        (Some(keys), Some(values), _) => Ok(DualContractCacheLayout::Packed(PackedCodes {
+            key_bits: keys.value_bits.into(),
+            value_bits: values.value_bits.into(),
+            key_lookups: 1 + usize::from(keys.has_qjl_residual),
+        })),
+        (Some(_), None, _) | (None, Some(_), _) => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
         (
+            None,
             None,
             ProjectionKind::Paged {
                 page_size_count, ..
             },
-        ) => DualContractCacheLayout::Pages {
+        ) => Ok(DualContractCacheLayout::Pages {
             page_size_count: *page_size_count as usize,
-        },
-        (None, _) => DualContractCacheLayout::Sequences,
+        }),
+        (None, None, _) => Ok(DualContractCacheLayout::Sequences),
     }
 }
 

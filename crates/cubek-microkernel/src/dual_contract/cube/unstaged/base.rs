@@ -408,6 +408,16 @@ impl DualContractMicrokernel for CubeUnstagedDualContractMicrokernel {
     fn served(&self, item: &DualContractWorkItem) -> DualContractWorkItem {
         self.plane.served(item)
     }
+
+    /// Its planes' microkernel's.
+    fn words_per_run(
+        &self,
+        item: &DualContractWorkItem,
+        operand: DualContractOperand,
+        width: usize,
+    ) -> usize {
+        self.plane.words_per_run(item, operand, width)
+    }
 }
 
 #[cfg(test)]

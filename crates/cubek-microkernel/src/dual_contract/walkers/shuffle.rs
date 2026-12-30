@@ -1,4 +1,6 @@
-use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
+use crate::codebook::{
+    CodebookStepReader, CodebookStepReaderExpand, DealtRows, HeldRows, StepWalk,
+};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel;
 use crate::dual_contract::{D, G, Q, S, StepRange, StepSpan, VisibleSteps};
 use cubecl::tile::layout::PageEntry;
@@ -9,61 +11,65 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One plane's rows in its units' registers while it walks the keys: each unit's lines of every
 /// row's query and unnormalized output, and its team's running max and sum of every row.
 ///
-/// A unit is team `unit / units_per_key` and holds lines `unit % units_per_key + i · units_per_key`
-/// of each row, of the query and of the output alike.
+/// A unit is team `unit / units_per_key` and holds the lines of each row that its operand deals it
+/// ([`HeldRows`]): of the query as the keys', of the output as the values'.
 #[derive(CubeType)]
 pub struct PlaneShuffleDualContract<EA: Float, N: Size> {
-    query: Array<Vector<EA, N>>,
-    sum: Array<Vector<EA, N>>,
+    query: HeldRows<EA, N>,
+    sum: HeldRows<EA, N>,
     max: Array<EA>,
     total: Array<EA>,
     #[cube(comptime)]
     microkernel: PlaneShuffleDualContractMicrokernel,
-    /// Elements of a line, the operands' one width.
-    #[cube(comptime)]
-    width: usize,
-    /// Lines of a row of the query.
-    #[cube(comptime)]
-    head_lines: usize,
-    /// Lines of a row of the output.
-    #[cube(comptime)]
-    value_lines: usize,
 }
 
 #[cube]
 impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     /// Every plane's rows over `walk` before any key: every team's state, the output at zero, and
     /// each plane's rows of `query`, in `E`, in its units' registers, read off the walk's first
-    /// step and pre-scaled by `scale * key_scale * LOG2_E` so every score dot-product lands
-    /// directly in log2-space. A value is `val_dim` elements.
+    /// step and pre-scaled by `scale`, the keys' per-tensor scale and `LOG2_E` so every score
+    /// dot-product lands directly in log2-space. A value is `val_dim` elements.
     ///
     /// # Assumptions
     ///
-    /// - `key_scale` is the per-tensor scale of the keys passed to subsequent
-    ///   [`PlaneShuffleDualContract::step`] calls (invariant across steps).
-    /// - `EA` has sufficient dynamic range (such as `f32`) that `query * scale * key_scale * LOG2_E`
-    ///   neither overflows nor underflows to subnormals before the dot product.
+    /// - `keys` and `values` are the ones passed to subsequent [`PlaneShuffleDualContract::step`]
+    ///   calls, or windows of them.
+    /// - `EA` has sufficient dynamic range (such as `f32`) that the pre-scaled query neither
+    ///   overflows nor underflows to subnormals before the dot product.
     ///
     /// # Guarantees
     ///
     /// - Starts every row with empty softmax state and zero output, with each plane's `query` rows
     ///   loaded and pre-scaled in registers (lanes past the head dimension zeroed).
-    pub fn open<E: Float>(
+    pub fn open<E: Float, K: CodebookStepReader<N>, L: CodebookStepReader<N>>(
         walk: &Walk,
         query: &Tile,
+        keys: &K,
+        values: &L,
         scale: EA,
-        key_scale: f32,
         #[comptime] val_dim: usize,
         #[comptime] microkernel: PlaneShuffleDualContractMicrokernel,
     ) -> Self {
-        let score_scale = scale * EA::cast_from(key_scale) * EA::new(core::f64::consts::LOG2_E);
+        let score_scale =
+            scale * EA::cast_from(keys.per_tensor_scale()) * EA::new(core::f64::consts::LOG2_E);
         let width = query.vector_size();
-        let head_lines = comptime!(query.space().extent(D) / width);
-        let value_lines = comptime!(val_dim / width);
-        let rows = microkernel.seq_q();
+        let (key_deal, value_deal) = (keys.deal(), values.deal());
         let units_per_key = microkernel.units_per_key();
-        let per_head = head_lines.div_ceil(units_per_key);
-        let per_value = value_lines.div_ceil(units_per_key);
+        let rows = microkernel.seq_q();
+        let query_rows = comptime!(DealtRows {
+            row_count: rows,
+            line_count: query.space().extent(D) / width,
+            deal: key_deal,
+            units_per_step_count: units_per_key,
+        });
+        let output_rows = comptime!(DealtRows {
+            row_count: rows,
+            line_count: val_dim / width,
+            deal: value_deal,
+            units_per_step_count: units_per_key,
+        });
+        let per_head = query_rows.lines_per_unit();
+        let per_value = output_rows.lines_per_unit();
 
         let mut sum = Array::<Vector<EA, N>>::new(rows * per_value);
         let mut max = Array::<EA>::new(rows);
@@ -80,14 +86,17 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         }
 
         let mut shuffle = PlaneShuffleDualContract::<EA, N> {
-            query: Array::<Vector<EA, N>>::new(rows * per_head),
-            sum,
+            query: HeldRows::<EA, N> {
+                lines: Array::<Vector<EA, N>>::new(rows * per_head),
+                rows: query_rows,
+            },
+            sum: HeldRows::<EA, N> {
+                lines: sum,
+                rows: output_rows,
+            },
             max,
             total,
             microkernel,
-            width,
-            head_lines,
-            value_lines,
         };
 
         for plane in walk.planes() {
@@ -105,8 +114,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     ///
     /// # Assumptions
     ///
-    /// - `keys.per_tensor_scale()` was already passed as `key_scale` to
-    ///   [`PlaneShuffleDualContract::open`].
+    /// - [`PlaneShuffleDualContract::open`] took `keys` and `values`, or what they are windows of.
     /// - When `!checked`, every key in `plane` is `< visible.attended()`, in bounds of `keys` and
     ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane.
     ///
@@ -126,13 +134,10 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         #[comptime] checked: bool,
     ) {
         let microkernel = comptime!(self.microkernel);
-        let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
         let rows = microkernel.seq_q();
         let teams = microkernel.teams();
         let in_flight = microkernel.keys_in_flight();
         let units_per_key = microkernel.units_per_key();
-        let per_head = head_lines.div_ceil(units_per_key);
-        let per_value = value_lines.div_ceil(units_per_key);
 
         let unit = UNIT_POS_PLANE as usize;
         let (team, lane) = (unit / units_per_key, unit % units_per_key);
@@ -149,94 +154,77 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             step_dim: S,
         };
 
-        let key_reads = keys.read_step(plane, &walk, head_lines, checked);
-        let value_reads = values.read_step(plane, &walk, value_lines, checked);
+        let key_reads = keys.read_step(plane, &walk, checked);
+        let value_reads = values.read_step(plane, &walk, checked);
         let value_scale = EA::cast_from(values.per_tensor_scale());
 
-        // The scores of the step's keys against each row, taken into the row's running max and
-        // sum: a key's dot is each unit's lines summed in its team.
         let team_share = comptime!(UnitShare::Group {
             unit_bits: units_per_key - 1
         });
-        let width = comptime!(self.width);
         let size!(W1) = 1usize;
 
         let mut weights = Array::<EA>::new(rows * in_flight);
         let mut corrections = Array::<EA>::new(rows);
+        // The scores of the step's keys against each row, taken into the row's running max and
+        // sum: a key's dot is each unit's lines summed in its team.
+        let together = keys.rows_met_together(rows);
         #[unroll]
-        for r in 0..rows {
-            let query = (first_query + r) as u32;
-            let mut scores = Array::<EA>::new(in_flight);
+        for met in 0..comptime!(rows / together) {
+            let first_row = comptime!(met * together);
+            let partial_dots =
+                keys.partial_dots::<EA>(&key_reads, &self.query, &walk, first_row, together);
             #[unroll]
-            for c in 0..in_flight {
-                let mut partial = EA::from_int(0);
+            for t in 0..comptime!(together) {
+                let r = first_row + t;
+                let query = (first_query + r) as u32;
+                let mut scores = Array::<EA>::new(in_flight);
                 #[unroll]
-                for p in 0..per_head {
-                    partial += Monoid::reduce::<EA, N>(
-                        self.query[r * per_head + p]
-                            * Vector::cast_from(key_reads[c * per_head + p]),
-                        width,
-                        Monoid::Sum,
+                for c in 0..in_flight {
+                    let partial = Vector::cast_from(partial_dots[t * in_flight + c]);
+                    scores[c] = team_share
+                        .reduce::<Vector<EA, W1>>(partial, Monoid::Sum)
+                        .extract(0usize);
+                }
+
+                let biased = visible.is_distance_biased();
+                if comptime!(biased) {
+                    add_distance_bias::<EA>(
+                        &mut scores,
+                        visible,
+                        head,
+                        query,
+                        first_key + team,
+                        teams,
+                        in_flight,
                     );
                 }
 
-                scores[c] = team_share
-                    .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
-                    .extract(0usize);
-            }
-
-            let biased = visible.is_distance_biased();
-            if comptime!(biased) {
-                add_distance_bias::<EA>(
-                    &mut scores,
-                    visible,
-                    head,
-                    query,
-                    first_key + team,
-                    teams,
-                    in_flight,
-                );
-            }
-
-            let before = self.max[r];
-            let mut after = before;
-            #[unroll]
-            for c in 0..in_flight {
-                let key = (first_key + c * teams + team) as u32;
-                after = step_max::<EA>(after, scores[c], visible, head, query, key, checked);
-            }
-
-            let mut added = EA::from_int(0);
-            #[unroll]
-            for c in 0..in_flight {
-                let key = (first_key + c * teams + team) as u32;
-                let weight =
-                    step_weight::<EA>(scores[c], after, visible, head, query, key, checked);
-                weights[r * in_flight + c] = weight * value_scale;
-                added += weight;
-            }
-
-            let correction = (before - after).exp2();
-            self.max[r] = after;
-            self.total[r] = self.total[r] * correction + added;
-            corrections[r] = correction;
-        }
-
-        // The values the step's keys weigh, added into each row's lines of the output.
-        #[unroll]
-        for r in 0..rows {
-            #[unroll]
-            for p in 0..per_value {
-                let mut line = self.sum[r * per_value + p] * Vector::cast_from(corrections[r]);
+                let before = self.max[r];
+                let mut after = before;
                 #[unroll]
                 for c in 0..in_flight {
-                    line += Vector::<EA, N>::cast_from(value_reads[c * per_value + p])
-                        * Vector::cast_from(weights[r * in_flight + c]);
+                    let key = (first_key + c * teams + team) as u32;
+                    after = step_max::<EA>(after, scores[c], visible, head, query, key, checked);
                 }
 
-                self.sum[r * per_value + p] = line;
+                let mut added = EA::from_int(0);
+                #[unroll]
+                for c in 0..in_flight {
+                    let key = (first_key + c * teams + team) as u32;
+                    let weight =
+                        step_weight::<EA>(scores[c], after, visible, head, query, key, checked);
+                    weights[r * in_flight + c] = weight * value_scale;
+                    added += weight;
+                }
+
+                let correction = (before - after).exp2();
+                self.max[r] = after;
+                self.total[r] = self.total[r] * correction + added;
+                corrections[r] = correction;
             }
         }
+
+        values.add_weighted::<EA>(&value_reads, &weights, &corrections, &mut self.sum, &walk);
     }
 
     /// The teams merged (`close`), then each plane's rows of `region` divided and written into
@@ -310,11 +298,11 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     /// pre-scaled by `score_scale` so every score dot-product lands directly in log2-space.
     fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
-        let head_lines = comptime!(self.head_lines);
-        let units_per_key = microkernel.units_per_key();
-        let per_head = head_lines.div_ceil(units_per_key);
+        let query_rows = comptime!(self.query.rows);
+        let head_lines = query_rows.line_count;
+        let per_head = query_rows.lines_per_unit();
 
-        let lane = UNIT_POS_PLANE as usize % units_per_key;
+        let lane = UNIT_POS_PLANE as usize % microkernel.units_per_key();
         let read = query.flat::<E, N>();
         let scale_vec = Vector::<EA, N>::cast_from(score_scale);
 
@@ -322,13 +310,13 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         for r in 0..microkernel.seq_q() {
             #[unroll]
             for p in 0..per_head {
-                let line = lane + p * units_per_key;
+                let line = self.query.line(lane, p);
                 let mut held = Vector::<EA, N>::cast_from(0u32);
                 if line < head_lines {
                     held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line)) * scale_vec;
                 }
 
-                self.query[r * per_head + p] = held;
+                self.query.lines[r * per_head + p] = held;
             }
         }
     }
@@ -341,7 +329,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         let rows = microkernel.seq_q();
         if microkernel.teams() > 1 {
             let units_per_key = microkernel.units_per_key();
-            let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
+            let per_value = comptime!(self.sum.rows.lines_per_unit());
             let teams = comptime!(UnitShare::Group {
                 unit_bits: (microkernel.units() - 1) & !(units_per_key - 1)
             });
@@ -365,8 +353,8 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
                 #[unroll]
                 for p in 0..per_value {
-                    self.sum[r * per_value + p] = teams.reduce::<Vector<EA, N>>(
-                        self.sum[r * per_value + p] * Vector::cast_from(weight),
+                    self.sum.lines[r * per_value + p] = teams.reduce::<Vector<EA, N>>(
+                        self.sum.lines[r * per_value + p] * Vector::cast_from(weight),
                         Monoid::Sum,
                     );
                 }
@@ -398,9 +386,10 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         rows: usize,
     ) {
         let microkernel = comptime!(self.microkernel);
-        let value_lines = comptime!(self.value_lines);
+        let output_rows = comptime!(self.sum.rows);
+        let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
-        let per_value = value_lines.div_ceil(units_per_key);
+        let per_value = output_rows.lines_per_unit();
 
         let unit = UNIT_POS_PLANE as usize;
 
@@ -411,9 +400,9 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
                 if unit < units_per_key {
                     #[unroll]
                     for p in 0..per_value {
-                        let line = unit + p * units_per_key;
+                        let line = self.sum.line(unit, p);
                         if line < value_lines {
-                            out[slot * value_lines + line] = self.sum[r * per_value + p];
+                            out[slot * value_lines + line] = self.sum.lines[r * per_value + p];
                         }
                     }
                 }
@@ -431,9 +420,10 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     /// writes zeros.
     fn store_rows<E: Float>(&self, out: &mut Tile) {
         let microkernel = comptime!(self.microkernel);
-        let value_lines = comptime!(self.value_lines);
+        let output_rows = comptime!(self.sum.rows);
+        let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
-        let per_value = value_lines.div_ceil(units_per_key);
+        let per_value = output_rows.lines_per_unit();
 
         let unit = UNIT_POS_PLANE as usize;
         let mut lines = out.flat_mut::<E, N>();
@@ -450,12 +440,12 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
                 #[unroll]
                 for p in 0..per_value {
-                    let line = unit + p * units_per_key;
+                    let line = self.sum.line(unit, p);
                     if line < value_lines {
                         lines.write(
                             r * value_lines + line,
                             Vector::cast_from(
-                                self.sum[r * per_value + p] * Vector::cast_from(recip),
+                                self.sum.lines[r * per_value + p] * Vector::cast_from(recip),
                             ),
                         );
                     }

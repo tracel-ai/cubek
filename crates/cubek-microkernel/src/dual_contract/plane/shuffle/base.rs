@@ -1,11 +1,11 @@
 mod microkernel;
 
-use crate::codebook::CodebookStepReader;
+use crate::codebook::{CodebookStepReader, LineDeal};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
 use crate::dual_contract::{
     CacheOrder, DualContractCacheKind, DualContractMicrokernel, DualContractOperand,
-    DualContractOperands, DualContractStagingCount, DualContractWorkItem, G, Q, S, StepRange,
-    VisibleSteps,
+    DualContractOperands, DualContractStagingCount, DualContractWorkItem, G, PackedCodes, Q, S,
+    StepRange, VisibleSteps,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
@@ -24,8 +24,8 @@ use cubek_std::microkernel::{
 /// What few rows against many keys want, a decode step's above all: the rows are too few to fill
 /// a matrix instruction, and each key is read by one plane only, so staging it buys nothing. The
 /// plane's units form teams of [`units_per_key`](PlaneShuffleDualContractMicrokernelSettings) units,
-/// each team scoring its own keys of every step: a unit holds every `units_per_key`-th line of
-/// each row's query and output, a key's score is its team's partial dots summed across the team,
+/// each team scoring its own keys of every step: a unit holds the lines of each row's query and
+/// output its operand deals it, a key's score is its team's partial dots summed across the team,
 /// and every team keeps its own softmax state until `close` merges them.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleDualContractMicrokernel {
@@ -216,6 +216,25 @@ impl DualContractMicrokernel for PlaneShuffleDualContractMicrokernel {
     fn cache_order(&self) -> CacheOrder {
         CacheOrder::AS_STORED
     }
+
+    /// Its run of each part of a row that is looked up in a codebook of its own.
+    fn words_per_run(
+        &self,
+        item: &DualContractWorkItem,
+        operand: DualContractOperand,
+        width: usize,
+    ) -> usize {
+        let DualContractCacheKind::Packed(codes) = item.cache else {
+            return 1;
+        };
+        let (elements, lookups, code_bits) = match operand {
+            DualContractOperand::Rhs0 => (item.head_dim, codes.key_lookups, codes.key_bits),
+            _ => (item.val_dim, 1, codes.value_bits),
+        };
+        let deal = LineDeal::Runs { parts: lookups };
+        let run = deal.run_line_count(elements / width, self.units_per_key) * width;
+        (run * code_bits as usize / u32::BITS as usize).max(1)
+    }
 }
 
 /// What a cube holding it on its planes reads of it.
@@ -314,21 +333,39 @@ fn plane_staging(seq_kv: usize, item: &DualContractWorkItem, cube_space: &Space)
 
 /// 32-bit registers one unit at `settings` keeps for `item`: its lines of every row's query and
 /// output and their softmax state, and the lines of each key in flight, a packed cache's as the
-/// `f32`s they decode to. The compiler adds addressing on top.
+/// words that store them beside the key's and the value's norms and the key's dot with every row.
+/// The compiler adds addressing on top.
 fn registers_per_unit(
     settings: PlaneShuffleDualContractMicrokernelSettings,
     item: &DualContractWorkItem,
 ) -> u32 {
     let units_per_key = settings.units_per_key.get();
     let held = settings.seq_q.get() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
-    let element_bytes = |stored: ElemType| match item.cache {
-        DualContractCacheKind::Packed => size_of::<f32>(),
-        DualContractCacheKind::Sequences | DualContractCacheKind::Pages { .. } => stored.size(),
+    let step_bytes = match item.cache {
+        DualContractCacheKind::Packed(codes) => packed_step_bytes(settings, item, codes),
+        DualContractCacheKind::Sequences | DualContractCacheKind::Pages { .. } => {
+            item.head_dim.div_ceil(units_per_key) * item.elements.rhs0.size()
+                + item.val_dim.div_ceil(units_per_key) * item.elements.rhs1.size()
+        }
     };
-    let key_bytes = item.head_dim.div_ceil(units_per_key) * element_bytes(item.elements.rhs0);
-    let value_bytes = item.val_dim.div_ceil(units_per_key) * element_bytes(item.elements.rhs1);
-    let in_flight = settings.keys_in_flight.get() * (key_bytes + value_bytes);
+    let in_flight = settings.keys_in_flight.get() * step_bytes;
     (held * item.sum.size() + in_flight).div_ceil(4) as u32
+}
+
+/// Bytes one unit at `settings` keeps of each key in flight of a cache packed as `codes`: the words
+/// that store its lines of the key and of the value, their two norms, and the key's dot with every
+/// row.
+fn packed_step_bytes(
+    settings: PlaneShuffleDualContractMicrokernelSettings,
+    item: &DualContractWorkItem,
+    codes: PackedCodes,
+) -> usize {
+    let units_per_key = settings.units_per_key.get();
+    let word_bytes = |code_bits: usize| code_bits.div_ceil(u32::BITS as usize) * size_of::<u32>();
+    word_bytes(codes.code_bits_of_key_coords(item.head_dim.div_ceil(units_per_key)))
+        + word_bytes(codes.code_bits_of_value_coords(item.val_dim.div_ceil(units_per_key)))
+        + 2 * size_of::<f32>()
+        + settings.seq_q.get() * item.sum.size()
 }
 
 #[cfg(test)]
@@ -367,36 +404,46 @@ mod tests {
         );
     }
 
-    /// A packed cache's lines in flight count as the `f32`s they decode to, whatever the element
-    /// of the query they meet.
+    /// A packed cache's lines in flight count as the words that store them, once for both halves
+    /// of a key that carries a fix-up.
     #[test]
-    fn packed_lines_in_flight_count_as_they_decode() {
+    fn packed_lines_in_flight_count_as_their_words() {
         let f16 = ElemType::Float(FloatKind::F16);
-        let item = |cache| DualContractWorkItem {
-            elements: DualContractOperands {
-                lhs: f16,
-                rhs0: f16,
-                rhs1: f16,
-                out: f16,
-            },
-            sum: ElemType::Float(FloatKind::F32),
-            reading: DualContractReading::Rounded,
-            cache,
-            group: 4,
-            head_dim: 128,
-            val_dim: 128,
+        let registers = |key_lookups, keys_in_flight| {
+            let item = DualContractWorkItem {
+                elements: DualContractOperands {
+                    lhs: f16,
+                    rhs0: f16,
+                    rhs1: f16,
+                    out: f16,
+                },
+                sum: ElemType::Float(FloatKind::F32),
+                reading: DualContractReading::Rounded,
+                cache: DualContractCacheKind::Packed(PackedCodes {
+                    key_bits: 4,
+                    value_bits: 8,
+                    key_lookups,
+                }),
+                group: 4,
+                head_dim: 128 * key_lookups,
+                val_dim: 128,
+            };
+            let settings = PlaneShuffleDualContractMicrokernelSettings {
+                keys_in_flight: NonZeroUsize::new(keys_in_flight).unwrap(),
+                ..PlaneShuffleDualContractMicrokernelSettings::DEFAULT
+            };
+            registers_per_unit(settings, &item)
         };
-        let registers = |cache| {
-            registers_per_unit(
-                PlaneShuffleDualContractMicrokernelSettings::DEFAULT,
-                &item(cache),
-            )
-        };
-        // Two keys in flight, each unit holding 8 of a key's and 8 of a value's 128 elements, two
-        // bytes more each.
-        assert_eq!(
-            registers(DualContractCacheKind::Packed) - registers(DualContractCacheKind::Sequences),
-            2 * (8 + 8) * 2 / 4
-        );
+        let rows = PlaneShuffleDualContractMicrokernelSettings::DEFAULT
+            .seq_q
+            .get() as u32;
+        // Each unit holds 8 of a key's 128 codes in one word, 8 of a value's in two, both norms
+        // and a dot a row.
+        for key_lookups in [1, 2] {
+            assert_eq!(
+                registers(key_lookups, 2) - registers(key_lookups, 1),
+                1 + 2 + 2 + rows
+            );
+        }
     }
 }

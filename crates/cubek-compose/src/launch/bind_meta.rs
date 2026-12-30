@@ -73,7 +73,8 @@ impl DualContractOperandBinding {
 /// stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DualContractBindMeta {
-    /// Settled vector widths (in elements) for `[lhs, rhs0, rhs1, out]`.
+    /// Settled vector widths (in elements) for `[lhs, rhs0, rhs1, out]`: of a codebook-packed
+    /// `rhs0` and `rhs1`, the values one load of their words holds.
     pub widths: DualContractOperands<usize>,
     /// Physical binding classification for each operand (`Plain`, `PackedWords`, or
     /// `ConvertedLhs`).

@@ -17,4 +17,6 @@ pub use visible_steps::{
 pub use work_item::DualContractRead;
 #[cfg(not(feature = "testing"))]
 pub(crate) use work_item::DualContractRead;
-pub use work_item::{DualContractCacheKind, DualContractReading, DualContractWorkItem};
+pub use work_item::{
+    DualContractCacheKind, DualContractReading, DualContractWorkItem, PackedCodes,
+};

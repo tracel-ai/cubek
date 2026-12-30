@@ -1,4 +1,4 @@
-use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand};
+use crate::codebook::CodebookStepReader;
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel;
 use crate::dual_contract::walkers::{PlaneShuffleDualContract, walk_reading_ahead};
 use crate::dual_contract::{Q, StepRange, VisibleSteps};
@@ -28,11 +28,12 @@ pub fn plane_shuffle_dual_contract_microkernel<
     #[comptime] microkernel: PlaneShuffleDualContractMicrokernel,
 ) {
     let walk = rows.walk().range(steps.first_step, steps.step_count);
-    let mut plane = PlaneShuffleDualContract::<EA, N>::open::<E>(
+    let mut plane = PlaneShuffleDualContract::<EA, N>::open::<E, K, L>(
         &walk,
         query,
+        key,
+        value,
         scale,
-        key.per_tensor_scale(),
         value_dim,
         microkernel,
     );
