@@ -69,6 +69,7 @@ impl AttentionRace {
             Self::ManyQueries => &[
                 AttentionKernel::Unit,
                 AttentionKernel::CubeStaged,
+                AttentionKernel::CubeStagedRegisters,
                 AttentionKernel::CubeShuffle,
             ],
         }

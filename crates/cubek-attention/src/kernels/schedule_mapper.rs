@@ -4,13 +4,14 @@
 use crate::kernels::{
     AttentionKernel, AttentionRoutineSettings, AttentionWorkspaceBytes,
     CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
-    HypercubeFragmentPartialAttentionRoutineSettings,
+    CubeStagedRegistersAttentionRoutineSettings, HypercubeFragmentPartialAttentionRoutineSettings,
     HypercubeLastArrivalFragmentAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
     HypercubeStreamFragmentAttentionRoutineSettings, QueryOrder, UnitAttentionRoutineSettings,
 };
 use core::num::NonZeroUsize;
 use cubek_compose::settings::{
     CubeCompositionSettings, CubeDualContractSettings, CubeStagedDualContractMicrokernelSettings,
+    CubeStagedRegistersDualContractMicrokernelSettings,
     CubeUnstagedDualContractMicrokernelSettings, DualContractRowOrder,
     HypercubeCompositionSettings, HypercubeDualContractSettings,
     HypercubeStagedDualContractMicrokernelSettings,
@@ -95,6 +96,15 @@ impl AttentionScheduleMapper {
             AttentionRoutineSettings::CubeStaged(s) => {
                 ScopeSettings::Cube(CubeCompositionSettings {
                     dual_contract: Some(CubeDualContractSettings::Staged {
+                        microkernel: s.microkernel,
+                        row_order: Self::map_row_order(s.queries),
+                    }),
+                    ..CubeCompositionSettings::DEFAULT
+                })
+            }
+            AttentionRoutineSettings::CubeStagedRegisters(s) => {
+                ScopeSettings::Cube(CubeCompositionSettings {
+                    dual_contract: Some(CubeDualContractSettings::StagedRegisters {
                         microkernel: s.microkernel,
                         row_order: Self::map_row_order(s.queries),
                     }),
@@ -249,6 +259,16 @@ impl AttentionScheduleMapper {
                 core::iter::once(CubeStagedAttentionRoutineSettings::DEFAULT)
                     .chain(last_first)
                     .map(AttentionRoutineSettings::CubeStaged)
+                    .collect()
+            }
+            AttentionKernel::CubeStagedRegisters => {
+                CubeStagedRegistersDualContractMicrokernelSettings::RACED
+                    .into_iter()
+                    .map(|microkernel| CubeStagedRegistersAttentionRoutineSettings {
+                        microkernel,
+                        ..CubeStagedRegistersAttentionRoutineSettings::DEFAULT
+                    })
+                    .map(AttentionRoutineSettings::CubeStagedRegisters)
                     .collect()
             }
             AttentionKernel::CubeShuffle => CubeUnstagedDualContractMicrokernelSettings::DEFAULT

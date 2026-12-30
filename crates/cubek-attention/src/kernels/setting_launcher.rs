@@ -820,15 +820,23 @@ fn unpack_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::test_support::{featureless, offering, problems};
-    use crate::kernels::{ATTENTION_EXTENT_EMPTY, AttentionExecutor};
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, problems, qwen, storing_fp8,
+    };
+    use crate::kernels::{
+        ATTENTION_EXTENT_EMPTY, AttentionExecutor, CubeStagedRegistersAttentionRoutineSettings,
+    };
     use cubecl::ir::FloatKind;
     use cubecl::prelude::*;
     use cubecl::std::tensor::TensorHandle;
     use cubecl::tile::layout::ElemAlignment;
     use cubecl::zspace::{Shape, Strides, shape};
     use cubecl::{self as cubecl, cube};
-    use cubek_compose::PackedTileRoute;
+    use cubek_compose::settings::CubeStagedRegistersDualContractMicrokernelSettings;
+    use cubek_compose::{
+        ContractMicrokernel, CubeDualContractKind, MicrokernelNode, PackedTileRoute,
+    };
+    use cubek_microkernel::dual_contract::cube::CubeStagedRegistersDualContractMicrokernel;
     use cubek_std::devices;
     use cubek_test_utils::{HostData, HostDataType, TestInput};
 
@@ -856,6 +864,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A cube staging for its units' registers reads no feature: a device lacking every one runs
+    /// the same cube at each setting as the device that has them, over a float cache and over every
+    /// FP8 one.
+    #[test]
+    fn staged_registers_prepare_alike_lacking_every_feature() {
+        let full = storing_fp8(devices::h100());
+        let lacking = featureless(full.clone());
+        let fp8 = FP8_CACHES.map(|(key, value)| cached(512, 8192, key, value));
+        for problem in problems().iter().chain(&fp8) {
+            for settings in AttentionExecutor::settings(&full, AttentionKernel::CubeStagedRegisters)
+            {
+                let [with, without] = [&full, &lacking].map(|hw| {
+                    AttentionSettingLauncher::prepare(hw, problem, settings)
+                        .unwrap_or_else(|why| panic!("{settings}: {why}"))
+                });
+                assert_eq!(
+                    staged_registers_cube(&with).to_string(),
+                    staged_registers_cube(&without).to_string(),
+                    "{settings}"
+                );
+            }
+        }
+    }
+
+    /// The staged registers microkernel `prepared` launches.
+    fn staged_registers_cube(
+        prepared: &AttentionPrepared,
+    ) -> &CubeStagedRegistersDualContractMicrokernel {
+        let node = prepared.prepared_launch().blueprint().node_at(0);
+        let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node))) = node else {
+            panic!("expected a CubeDual node");
+        };
+        let CubeDualContractKind::StagedRegisters(microkernel) = &node.kind else {
+            panic!("expected a StagedRegisters CubeDual node");
+        };
+        microkernel
+    }
+
+    #[test]
+    fn a_device_too_small_for_a_staged_registers_box_declines_it() {
+        let settings = CubeStagedRegistersAttentionRoutineSettings::DEFAULT.into();
+        let on_cpu =
+            AttentionSettingLauncher::prepare(&devices::cpu_12(), &qwen(512, 8192), settings);
+        assert!(
+            matches!(on_cpu, Err(Decline::CubePastDevice { most: 12, .. })),
+            "{on_cpu:?}"
+        );
+    }
+
+    /// The heads one cube of staged registers holds of a 32-head problem over 8 key heads of 64, at
+    /// `settings`, on a device whose cubes hold `kibibytes` of shared memory.
+    fn staged_registers_heads(
+        kibibytes: usize,
+        settings: CubeStagedRegistersAttentionRoutineSettings,
+    ) -> Result<usize, Decline> {
+        let mut hw = devices::h100();
+        devices::topology(&mut hw).max_shared_memory_size = kibibytes * 1024;
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let problem = AttentionRoutineProblem::dense((1, 32, 8), (512, 8192), (64, 64), bf16);
+        let prepared = AttentionSettingLauncher::prepare(&hw, &problem, settings.into())?;
+        Ok(staged_registers_cube(&prepared).layout().heads)
+    }
+
+    #[test]
+    fn a_staged_registers_cube_holds_the_heads_its_shared_memory_has_room_for() {
+        for (kibibytes, heads) in [(48, 4), (32, 2), (20, 1)] {
+            let held = staged_registers_heads(
+                kibibytes,
+                CubeStagedRegistersAttentionRoutineSettings::DEFAULT,
+            );
+            assert_eq!(held, Ok(heads), "{kibibytes} KiB");
+        }
+    }
+
+    /// One head whose stages overrun the shared memory is refused, and the shorter stages run in
+    /// the same room.
+    #[test]
+    fn staged_registers_stages_past_the_shared_memory_are_declined() {
+        let default = CubeStagedRegistersAttentionRoutineSettings::DEFAULT;
+        let long = staged_registers_heads(12, default);
+        assert!(
+            matches!(long, Err(Decline::SharedMemoryPastDevice { .. })),
+            "{long:?}"
+        );
+        let short = CubeStagedRegistersAttentionRoutineSettings {
+            microkernel: CubeStagedRegistersDualContractMicrokernelSettings::SHORT_STAGES,
+            ..default
+        };
+        assert_eq!(staged_registers_heads(12, short), Ok(1));
     }
 
     #[test]

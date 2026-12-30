@@ -12,6 +12,7 @@ use cubecl::tile::space::UnitCube;
 use cubecl::tile::{Space, StageStorage};
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeStagedDualContractMicrokernelSettings,
+    CubeStagedRegistersDualContractMicrokernel, CubeStagedRegistersDualContractMicrokernelSettings,
     CubeUnstagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernelSettings,
 };
 use cubek_microkernel::dual_contract::hypercube::{
@@ -105,6 +106,12 @@ impl DualContractPreparer {
                 microkernel,
                 row_order: DualContractRowOrder::LastFirst,
             });
+        let staged_registers = CubeStagedRegistersDualContractMicrokernel::settings(hw)
+            .into_iter()
+            .map(|microkernel| CubeDualContractSettings::StagedRegisters {
+                microkernel,
+                row_order: DualContractRowOrder::LastFirst,
+            });
         let unstaged = CubeUnstagedDualContractMicrokernelSettings::DEFAULT
             .listed()
             .into_iter()
@@ -112,7 +119,11 @@ impl DualContractPreparer {
                 microkernel,
                 row_order: DualContractRowOrder::InOrder,
             });
-        lead.chain(staged).chain(unstaged).map(wrap).collect()
+        lead.chain(staged)
+            .chain(staged_registers)
+            .chain(unstaged)
+            .map(wrap)
+            .collect()
     }
 
     /// Lists baseline hypercube-scope settings for a forward dual-contraction stage on `hw`.
@@ -238,7 +249,8 @@ impl DualContractPreparer {
         )
     }
 
-    /// Prepares a cube-scope forward dual-contraction stage (staged or unstaged) on `hw`.
+    /// Prepares a cube-scope forward dual-contraction stage (staged, staged for its units'
+    /// registers, or unstaged) on `hw`.
     ///
     /// # Errors
     ///
@@ -263,6 +275,18 @@ impl DualContractPreparer {
                 microkernel,
                 row_order,
             } => prepare_cube_staged(
+                hw,
+                stage,
+                specs,
+                &microkernel,
+                row_order,
+                contract,
+                include_estimate,
+            ),
+            CubeDualContractSettings::StagedRegisters {
+                microkernel,
+                row_order,
+            } => prepare_cube_staged_registers(
                 hw,
                 stage,
                 specs,
@@ -436,7 +460,10 @@ fn prepare_cube_staged(
         PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads)
             .into_cube_partitioning(specs, microkernel.tiling(), None, row_order);
     let storage = microkernel.stage_storage(&partitioning.stage);
-    let shared_memory = microkernel.shared_memory(hw, &item, &storage);
+    let resources = CubeResources {
+        plane_width: hw.plane_dim()?,
+        shared_memory: microkernel.shared_memory(hw, &item, &storage),
+    };
     let [sum, _, staged, probabilities] = microkernel.served(&item).served_kernel_elements();
     let compact = compact_count.is_some();
     finish_cube_launch(
@@ -447,13 +474,63 @@ fn prepare_cube_staged(
         &microkernel,
         partitioning,
         compact_count,
-        shared_memory,
+        resources,
         storage,
         [sum, staged, probabilities, specs.elements.out],
         microkernel.seq_q(),
         true,
         cube_dual_node(
             CubeDualContractKind::Staged(Box::new(microkernel)),
+            specs.visibility,
+            compact,
+        ),
+        contract,
+        include_estimate,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal cube-staged-registers helper"
+)]
+fn prepare_cube_staged_registers(
+    hw: &Hardware,
+    stage: &StagePlan,
+    specs: &DualContractSpecs,
+    mk_settings: &CubeStagedRegistersDualContractMicrokernelSettings,
+    row_order: DualContractRowOrder,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    specs.admit_base(hw)?;
+    specs.admit_staged_cache()?;
+    let item = specs.work_item();
+    let microkernel = CubeStagedRegistersDualContractMicrokernel::best(hw, &item, mk_settings)?;
+    let (partitioning, compact_count) =
+        PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads)
+            .into_cube_partitioning(specs, microkernel.tiling(), None, row_order);
+    let storage = microkernel.stage_storage(&partitioning.stage);
+    let resources = CubeResources {
+        plane_width: microkernel.plane_width() as u32,
+        shared_memory: microkernel.shared_memory(hw, &item),
+    };
+    let [sum, out, rhs0, rhs1] = microkernel.served(&item).served_kernel_elements();
+    let compact = compact_count.is_some();
+    finish_cube_launch(
+        hw,
+        stage,
+        specs,
+        &item,
+        &microkernel,
+        partitioning,
+        compact_count,
+        resources,
+        storage,
+        [sum, rhs0, rhs1, out],
+        microkernel.seq_q(),
+        true,
+        cube_dual_node(
+            CubeDualContractKind::StagedRegisters(Box::new(microkernel)),
             specs.visibility,
             compact,
         ),
@@ -484,7 +561,10 @@ fn prepare_cube_unstaged(
                 microkernel.page_steps(),
                 row_order,
             );
-    let shared_memory = microkernel.shared_memory(&item);
+    let resources = CubeResources {
+        plane_width: hw.plane_dim()?,
+        shared_memory: microkernel.shared_memory(&item),
+    };
     let [sum, eq, ek, _ev, eo] = item.operand_elements();
     let compact = compact_count.is_some();
     finish_cube_launch(
@@ -495,7 +575,7 @@ fn prepare_cube_unstaged(
         &microkernel,
         partitioning,
         compact_count,
-        shared_memory,
+        resources,
         StageStorage::STRIDED,
         [sum, eq, ek, eo],
         microkernel.seq_q(),
@@ -519,7 +599,7 @@ fn finish_cube_launch<M: DualContractMicrokernel>(
     microkernel: &M,
     partitioning: DualContractPartitioning,
     compact_count: Option<cubecl::prelude::CubeCount>,
-    shared_memory: usize,
+    resources: CubeResources,
     storage: StageStorage,
     kernel_elements: [ElemType; 4],
     seq_q: usize,
@@ -528,12 +608,9 @@ fn finish_cube_launch<M: DualContractMicrokernel>(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    let resources = CubeResources {
-        plane_width: hw.plane_dim()?,
-        shared_memory,
-    };
     let grid_resources = CubeResources {
-        shared_memory: shared_memory
+        shared_memory: resources
+            .shared_memory
             .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
         ..resources
     };
@@ -1222,7 +1299,9 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Semiring, Space};
     use cubek_microkernel::dual_contract::cube::{
-        CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+        CubeStagedDualContractMicrokernelSettings,
+        CubeStagedRegistersDualContractMicrokernelSettings,
+        CubeUnstagedDualContractMicrokernelSettings,
     };
     use cubek_microkernel::dual_contract::hypercube::{
         HypercubeStagedDualContractMicrokernelSettings,
@@ -1682,6 +1761,13 @@ mod tests {
                     dual_contract: Some(CubeDualContractSettings::Staged {
                         microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
                         row_order: DualContractRowOrder::InOrder,
+                    }),
+                    ..CubeCompositionSettings::DEFAULT
+                }),
+                ScopeSettings::Cube(CubeCompositionSettings {
+                    dual_contract: Some(CubeDualContractSettings::StagedRegisters {
+                        microkernel: CubeStagedRegistersDualContractMicrokernelSettings::DEFAULT,
+                        row_order: DualContractRowOrder::LastFirst,
                     }),
                     ..CubeCompositionSettings::DEFAULT
                 }),

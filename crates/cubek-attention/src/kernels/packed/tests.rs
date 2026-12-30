@@ -8,11 +8,9 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, HostDataVec, PackedVectors, TestInput, TestOutcome,
-    ValidationResult,
 };
 
 const SEQUENCES_COUNT: usize = 3;
@@ -42,15 +40,20 @@ const RUN_QUERIES: [usize; SEQUENCES_COUNT] = [4, 3, 1];
 const TOLERANCE: f32 = 5e-3;
 
 const STAGED_CUBE: AttentionKernel = AttentionKernel::CubeStaged;
+const STAGED_REGISTERS_CUBE: AttentionKernel = AttentionKernel::CubeStagedRegisters;
 const LAST_ARRIVAL_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeLastArrivalShuffle;
 const SECOND_LAUNCH_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeShufflePartial;
 /// The kernels that read round-only keys at a decode step.
-const ROUND_ONLY_DECODE_READERS: [AttentionKernel; 3] =
-    [STAGED_CUBE, LAST_ARRIVAL_SHUFFLE, SECOND_LAUNCH_SHUFFLE];
+const ROUND_ONLY_DECODE_READERS: [AttentionKernel; 4] = [
+    STAGED_CUBE,
+    STAGED_REGISTERS_CUBE,
+    LAST_ARRIVAL_SHUFFLE,
+    SECOND_LAUNCH_SHUFFLE,
+];
 /// The kernels that read keys under the QJL fix-up at a decode step.
 const QJL_DECODE_READERS: [AttentionKernel; 2] = [LAST_ARRIVAL_SHUFFLE, SECOND_LAUNCH_SHUFFLE];
 /// The kernels that read round-only keys under queries that lie end to end.
-const QUERY_RUN_READERS: [AttentionKernel; 1] = [STAGED_CUBE];
+const QUERY_RUN_READERS: [AttentionKernel; 2] = [STAGED_CUBE, STAGED_REGISTERS_CUBE];
 
 /// What a paged case reads: its keys' fix-up and how its queries are stated.
 #[derive(Clone, Copy, Debug)]
@@ -361,8 +364,8 @@ fn attention_attending(
 }
 
 /// `kernel`'s read of the paged pool `kind` states, against the host's attention over the
-/// vectors each query sees through the table. A kernel that declines on this device, and a
-/// device without the committed plane width every packed reader runs on, report a skip.
+/// vectors each query sees through the table. A kernel that declines on this device reports a
+/// skip.
 fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
     check_paged_read_looking_ahead(kind, kernel, &[]);
 }
@@ -371,11 +374,6 @@ fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
 /// are counts.
 fn check_paged_read_looking_ahead(kind: PagedCaseKind, kernel: AttentionKernel, counts: &[u32]) {
     let client: Client = cubecl::test_device().client();
-    let hw = Hardware::from_client(&client);
-    if let Err(decline) = hw.plane_dim() {
-        let why = format!("no packed reader runs on this device: {decline:?}");
-        return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-    }
     let pool = PagedPool::new();
     let (tensors, out) = paged_attention(&client, &pool, kind);
     let tensors = match counts {
@@ -410,6 +408,11 @@ fn the_staged_cube_reads_round_only_pages_at_a_decode_step() {
 }
 
 #[test]
+fn the_staged_registers_cube_reads_round_only_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, STAGED_REGISTERS_CUBE);
+}
+
+#[test]
 fn the_last_arrival_shuffle_reads_round_only_pages_at_a_decode_step() {
     check_paged_read(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE);
 }
@@ -434,8 +437,13 @@ fn the_staged_cube_reads_round_only_pages_under_query_runs() {
     check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE);
 }
 
+#[test]
+fn the_staged_registers_cube_reads_round_only_pages_under_query_runs() {
+    check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_REGISTERS_CUBE);
+}
+
 /// A length past the keys a sequence's row of the table reaches attends as a length of those
-/// keys, for every reader of every case: the staged cube, and both hypercube shuffles decoding
+/// keys, for every reader of every case: both staged cubes, and both hypercube shuffles decoding
 /// their keys at a decode step, round-only and under the QJL fix-up, and causal runs of
 /// queries end to end.
 #[test]
@@ -467,15 +475,10 @@ fn a_page_past_the_pool_reads_its_last_page() {
 /// Every reader of every case on the tensors `attend` states with a value past its range where
 /// told so, against the same within range
 /// ([`assert_past_reads_as_within`]).
-/// A device without the committed plane width every packed reader runs on reports a skip.
 fn check_past_reads(
     attend: impl Fn(&Client, PagedCaseKind, bool) -> (AttentionTensors, TensorHandle),
 ) {
     let client: Client = cubecl::test_device().client();
-    if let Err(decline) = Hardware::from_client(&client).plane_dim() {
-        let why = format!("no packed reader runs on this device: {decline:?}");
-        return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-    }
     for kind in PagedCaseKind::ALL {
         let readers: Vec<(String, AttentionStrategy)> = kind
             .readers()

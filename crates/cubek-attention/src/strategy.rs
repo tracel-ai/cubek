@@ -13,6 +13,9 @@ pub enum AttentionKernel {
     Unit,
     /// A cube a box of queries, its planes of fragments contracting the stages it fills.
     CubeStaged,
+    /// A cube a box of queries, its units contracting the stages it fills in their registers: it
+    /// asks for no matrix instruction and no plane operation.
+    CubeStagedRegisters,
     /// A cube a box of queries, its planes of shuffles reading the keys where they lie.
     CubeShuffle,
     /// Several cubes a box of queries, the last to arrive merging their partials.
@@ -30,9 +33,10 @@ pub enum AttentionKernel {
 
 impl AttentionKernel {
     /// Every kernel, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Unit,
         Self::CubeStaged,
+        Self::CubeStagedRegisters,
         Self::CubeShuffle,
         Self::HypercubeLastArrivalShuffle,
         Self::HypercubeShufflePartial,
@@ -42,10 +46,11 @@ impl AttentionKernel {
     ];
 
     /// The kernels that read a packed cache as it lies, decoding it as they read it.
-    pub const PACKED_READERS: [Self; 3] = [
+    pub const PACKED_READERS: [Self; 4] = [
         Self::HypercubeLastArrivalShuffle,
         Self::HypercubeShufflePartial,
         Self::CubeStaged,
+        Self::CubeStagedRegisters,
     ];
 
     /// What a rule that named this kernel runs where it declines: the next kernel of its scope,
@@ -56,7 +61,8 @@ impl AttentionKernel {
     /// Followed from any kernel a rule names, it reaches the unit schedule, every kernel once.
     pub fn instead_by_rule(self) -> Option<Self> {
         match self {
-            Self::CubeStaged => Some(Self::CubeShuffle),
+            Self::CubeStaged => Some(Self::CubeStagedRegisters),
+            Self::CubeStagedRegisters => Some(Self::CubeShuffle),
             Self::HypercubeLastArrivalShuffle => Some(Self::HypercubeShufflePartial),
             Self::HypercubeLastArrivalFragment => Some(Self::HypercubeFragmentPartial),
             Self::CubeShuffle | Self::HypercubeShufflePartial | Self::HypercubeFragmentPartial => {
@@ -72,6 +78,7 @@ impl Display for AttentionKernel {
         f.write_str(match self {
             Self::Unit => "unit-attention",
             Self::CubeStaged => "cube-staged-attention",
+            Self::CubeStagedRegisters => "cube-staged-registers-attention",
             Self::CubeShuffle => "cube-shuffle-attention",
             Self::HypercubeLastArrivalShuffle => "hypercube-last-arrival-shuffle-attention",
             Self::HypercubeShufflePartial => "hypercube-shuffle-partial-attention",

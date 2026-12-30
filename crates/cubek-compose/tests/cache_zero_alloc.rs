@@ -26,7 +26,8 @@ use cubek_compose::{
     PreparedLaunch, WorkspaceBudget, WorkspacePolicy,
 };
 use cubek_microkernel::dual_contract::cube::{
-    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+    CubeStagedDualContractMicrokernelSettings, CubeStagedRegistersDualContractMicrokernelSettings,
+    CubeUnstagedDualContractMicrokernelSettings,
 };
 use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernelSettings,
@@ -1417,6 +1418,17 @@ fn cache_hits_allocate_zero_heap_memory_for_dual_contract_and_dual_contract_grad
             ScopeSettings::Cube(CubeCompositionSettings {
                 dual_contract: Some(CubeDualContractSettings::Staged {
                     microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
+                    row_order: DualContractRowOrder::LastFirst,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+            WorkspacePolicy::Absent,
+        ),
+        (
+            "dual_contract_cube_staged_registers",
+            ScopeSettings::Cube(CubeCompositionSettings {
+                dual_contract: Some(CubeDualContractSettings::StagedRegisters {
+                    microkernel: CubeStagedRegistersDualContractMicrokernelSettings::DEFAULT,
                     row_order: DualContractRowOrder::LastFirst,
                 }),
                 ..CubeCompositionSettings::DEFAULT

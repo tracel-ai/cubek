@@ -6,7 +6,8 @@ use cubecl::tile::{Partitioning, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::codebook::{CodebookStepReader, PackedCodebookStepReader, TileStepReader};
 use cubek_microkernel::dual_contract::cube::{
-    CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
+    CubeStagedDualContractMicrokernel, CubeStagedRegistersDualContractMicrokernel,
+    CubeUnstagedDualContractMicrokernel,
 };
 use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernel, HypercubeUnstagedDualContractMicrokernel,
@@ -199,7 +200,38 @@ fn execute_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
     }
 }
 
-/// Runs a cube-scope [`CubeDualContractNode`] (staged or unstaged).
+/// The microkernel a cube-staged dual contraction runs on each cube's box.
+#[derive(Debug, Clone, Copy)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a compile-time argument handed down by copy, which a box is not"
+)]
+enum StagedCubeKind {
+    /// Plane fragments contract the stages.
+    Fragments(CubeStagedDualContractMicrokernel),
+    /// Units contract the stages in their registers.
+    Registers(CubeStagedRegistersDualContractMicrokernel),
+}
+
+impl StagedCubeKind {
+    /// Rows of one group head in a cube's box.
+    fn seq_q(&self) -> usize {
+        match self {
+            Self::Fragments(microkernel) => microkernel.seq_q(),
+            Self::Registers(microkernel) => microkernel.seq_q(),
+        }
+    }
+
+    /// Steps one stage holds.
+    fn seq_kv(&self) -> usize {
+        match self {
+            Self::Fragments(microkernel) => microkernel.seq_kv(),
+            Self::Registers(microkernel) => microkernel.seq_kv(),
+        }
+    }
+}
+
+/// Runs a cube-scope [`CubeDualContractNode`] of any [`CubeDualContractKind`].
 #[cube]
 pub fn execute_cube_dual_contract<
     EA: Numeric,
@@ -225,7 +257,21 @@ pub fn execute_cube_dual_contract<
                 served,
                 logsumexp,
                 partitioning,
-                *microkernel,
+                comptime!(StagedCubeKind::Fragments(*microkernel)),
+                storage,
+                node.visibility,
+                node.compact,
+            );
+        }
+        CubeDualContractKind::StagedRegisters(microkernel) => {
+            let define!(Sum) = elem_type_of::<EA>();
+            let define!(Prob) = elem_type_of::<ER>();
+            execute_cube_staged_entry::<Sum, Prob, D>(
+                operands,
+                served,
+                logsumexp,
+                partitioning,
+                comptime!(StagedCubeKind::Registers(*microkernel)),
                 storage,
                 node.visibility,
                 node.compact,
@@ -256,7 +302,7 @@ fn execute_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     served: &D,
     lse: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] microkernel: StagedCubeKind,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: BandVisibility,
     #[comptime] compact: bool,
@@ -334,7 +380,7 @@ fn execute_cube_staged_compact<Sum: Float, Prob: Float>(
     max_row_blocks: u32,
     steps_total: u32,
     scale: f32,
-    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] microkernel: StagedCubeKind,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: BandVisibility,
 ) {
@@ -390,7 +436,7 @@ fn execute_cube_staged_one<Sum: Float, Prob: Float>(
     rows: u32,
     steps_total: u32,
     scale: f32,
-    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] microkernel: StagedCubeKind,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: BandVisibility,
     #[comptime] check_box_in_bounds: bool,
@@ -452,7 +498,7 @@ fn execute_cube_staged_checked<Sum: Float, Prob: Float>(
     lse: &ComptimeOption<Tile>,
     visible: &VisibleSteps,
     scale: f32,
-    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] microkernel: StagedCubeKind,
     #[comptime] storage: StageStorage,
 ) {
     if box_in_bounds(cube, visible) {
@@ -483,29 +529,47 @@ fn execute_cube_staged_active<Sum: Float, Prob: Float>(
     lse: &ComptimeOption<Tile>,
     visible: &VisibleSteps,
     scale: f32,
-    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] microkernel: StagedCubeKind,
     #[comptime] storage: StageStorage,
 ) {
     let attended = visible.attended() as usize;
     let k = rhs0.within(S, 0, attended);
     let v = rhs1.within(S, 0, attended);
     let (seq_q, seq_kv) = comptime!((microkernel.seq_q(), microkernel.seq_kv()));
-    let bias = visible.step_bias::<Sum>(partitioning, cube, seq_q, seq_kv);
     let steps = visible.key_steps(cube, seq_q, seq_kv);
     let lse_cube = window_optional(lse, cube);
     let scale = Sum::cast_from(scale);
-    microkernel.runtime().dual_contract::<Sum, Prob>(
-        cube,
-        &out.at(cube),
-        &lse_cube,
-        &lhs.at(cube),
-        &k.at(cube),
-        &v.at(cube),
-        &bias.at(cube),
-        steps,
-        scale,
-        storage,
-    );
+    match microkernel {
+        StagedCubeKind::Fragments(microkernel) => {
+            let bias = visible.step_bias::<Sum>(partitioning, cube, seq_q, seq_kv);
+            microkernel.runtime().dual_contract::<Sum, Prob>(
+                cube,
+                &out.at(cube),
+                &lse_cube,
+                &lhs.at(cube),
+                &k.at(cube),
+                &v.at(cube),
+                &bias.at(cube),
+                steps,
+                scale,
+                storage,
+            );
+        }
+        StagedCubeKind::Registers(microkernel) => {
+            microkernel.runtime().dual_contract::<Sum>(
+                cube,
+                &out.at(cube),
+                &lse_cube,
+                &lhs.at(cube),
+                &k.at(cube),
+                &v.at(cube),
+                visible,
+                steps,
+                scale,
+                storage,
+            );
+        }
+    }
 }
 
 #[cube]

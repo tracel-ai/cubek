@@ -6,7 +6,8 @@ use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::Dimension;
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::dual_contract::cube::{
-    CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
+    CubeStagedDualContractMicrokernel, CubeStagedRegistersDualContractMicrokernel,
+    CubeUnstagedDualContractMicrokernel,
 };
 use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernel, HypercubeUnstagedDualContractMicrokernel,
@@ -200,6 +201,8 @@ pub struct UnitDualContractNode {
 pub enum CubeDualContractKind {
     /// Staged cube dual contraction with plane fragments reading shared-memory stages.
     Staged(Box<CubeStagedDualContractMicrokernel>),
+    /// Staged cube dual contraction with units contracting the stages in their registers.
+    StagedRegisters(Box<CubeStagedRegistersDualContractMicrokernel>),
     /// Unstaged cube dual contraction with plane shuffles reading steps directly.
     Unstaged {
         /// Resolved cube unstaged dual-contraction microkernel.

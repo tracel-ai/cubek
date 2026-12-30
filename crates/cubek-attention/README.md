@@ -72,9 +72,9 @@ takes it, so a backward pass that reads it computes wrong gradients.
 |---|---|---|---|---|
 | `Dense` | float | either | none | read |
 | `Dense` | float | either | a list | read as pages of one block each, at `Attended` visibility (else `INDEXED_VISIBILITY_UNREAD`), a block within one page (else `KEY_BLOCK_SPLITS_A_PAGE`) |
-| `Dense` | packed | either | none | read by the staged cube (round-only keys) and the hypercube shuffles |
+| `Dense` | packed | either | none | read by the staged cubes (round-only keys) and the hypercube shuffles |
 | `Packed` | float | either | none | read by the cube routines; the unit and hypercube routines decline (`PACKED_QUERIES_UNREAD`) |
-| `Packed` | packed | either | none | read by the staged cube, round-only keys only (`STAGED_FIXUP_UNREAD`) |
+| `Packed` | packed | either | none | read by the staged cubes, round-only keys only (`STAGED_FIXUP_UNREAD`) |
 
 A packed cache in pages is read where it lies: its words, its norms and the keys' residual lengths
 are each a pool `[pages, kv, page_size, ·]` placed by the one table. The norms are paged by the

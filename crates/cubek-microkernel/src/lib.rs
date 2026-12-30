@@ -19,7 +19,7 @@
 //!   `HypercubeStagedMatmulResolved`, `BiasEpilogue`, and `MatmulMicrokernel`.
 //! - `dual_contract`: `UnitDualContractMicrokernel`, `PlaneFragmentDualContractMicrokernel`,
 //!   `PlaneShuffleDualContractMicrokernel`, `CubeStagedDualContractMicrokernel`,
-//!   `CubeUnstagedDualContractMicrokernel`, `HypercubeStagedDualContractMicrokernel`,
+//!   `CubeStagedRegistersDualContractMicrokernel`, `CubeUnstagedDualContractMicrokernel`, `HypercubeStagedDualContractMicrokernel`,
 //!   `HypercubeUnstagedDualContractMicrokernel`, `VisibleSteps`, `StepBias`, and
 //!   `DualContractMicrokernel`.
 //! - `online_softmax_merge`: `PlaneOnlineSoftmaxMergeMicrokernel` and

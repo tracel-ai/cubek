@@ -1,6 +1,7 @@
 use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel;
 use crate::dual_contract::{D, G, Q, S, StepRange, StepSpan, VisibleSteps};
+use crate::online_softmax_merge::row_normalizer;
 use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
@@ -441,12 +442,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         if unit < units_per_key {
             #[unroll]
             for r in 0..microkernel.seq_q() {
-                let total = self.total[r];
-                let recip = select(
-                    total > EA::from_int(0),
-                    EA::from_int(1) / total,
-                    EA::from_int(0),
-                );
+                let recip = row_normalizer::<EA>(self.total[r]);
 
                 #[unroll]
                 for p in 0..per_value {
@@ -488,7 +484,7 @@ fn add_distance_bias<EA: Float>(
 /// Update `after` with `score` if `key` is visible to `(head, query)` (or unconditionally on the
 /// unchecked hot path).
 #[cube]
-fn step_max<EA: Float>(
+pub fn step_max<EA: Float>(
     after: EA,
     score: EA,
     visible: &VisibleSteps,
@@ -508,7 +504,7 @@ fn step_max<EA: Float>(
 /// Softmax weight `2^(score - after)` if `key` is visible to `(head, query)` (or unconditionally
 /// on the unchecked hot path).
 #[cube]
-fn step_weight<EA: Float>(
+pub fn step_weight<EA: Float>(
     score: EA,
     after: EA,
     visible: &VisibleSteps,
@@ -535,7 +531,7 @@ fn step_weight<EA: Float>(
 /// Assumes `region` spans `S`, `step_width > 0`, `len > 0`, and
 /// `region.origin(S) + len <= usize::MAX`.
 #[cube]
-fn is_region_unmasked(
+pub fn is_region_unmasked(
     visible: &VisibleSteps,
     seen_by_all: &StepSpan,
     region: &Region,

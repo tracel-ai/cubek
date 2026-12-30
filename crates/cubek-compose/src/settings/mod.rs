@@ -22,7 +22,8 @@ pub use cube::{
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
 };
 pub use cubek_microkernel::dual_contract::cube::{
-    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+    CubeStagedDualContractMicrokernelSettings, CubeStagedRegistersDualContractMicrokernelSettings,
+    CubeUnstagedDualContractMicrokernelSettings,
 };
 pub use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernelSettings,

@@ -19,10 +19,12 @@
 
 mod base;
 mod cube_planes;
+mod divisor;
 mod estimate;
 mod staging;
 
 pub use base::*;
 pub use cube_planes::*;
+pub use divisor::greatest_common_divisor;
 pub use estimate::*;
 pub use staging::*;

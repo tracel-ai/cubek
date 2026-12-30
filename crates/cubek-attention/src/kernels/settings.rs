@@ -6,8 +6,8 @@ use core::fmt::{Display, Formatter};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubek_compose::settings::{
-    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
-    HypercubeStagedDualContractMicrokernelSettings,
+    CubeStagedDualContractMicrokernelSettings, CubeStagedRegistersDualContractMicrokernelSettings,
+    CubeUnstagedDualContractMicrokernelSettings, HypercubeStagedDualContractMicrokernelSettings,
     HypercubeUnstagedDualContractMicrokernelSettings, UnitDualContractMicrokernelSettings,
 };
 use cubek_compose::{
@@ -23,7 +23,7 @@ pub const HYPERCUBE_CUBES_UNMET: Decline = DUAL_CONTRACT_CUBES_UNMET;
 /// What a split-keys hypercube schedule declines when asked to place one cube on a box.
 pub const HYPERCUBE_ONE_CUBE: Decline = DUAL_CONTRACT_ONE_CUBE;
 
-/// What the cube staged schedule declines on a packed cache whose keys carry the QJL fix-up.
+/// What the cube staged schedules decline on a packed cache whose keys carry the QJL fix-up.
 pub const STAGED_FIXUP_UNREAD: Decline = DUAL_CONTRACT_STAGED_FIXUP_UNREAD;
 
 /// What the cube staged schedule declines when its planes transpose a packed cache along steps.
@@ -101,6 +101,30 @@ impl CubeStagedAttentionRoutineSettings {
 }
 
 impl Display for CubeStagedAttentionRoutineSettings {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}{}", self.microkernel, self.queries)
+    }
+}
+
+/// Knobs for the cube-scope attention schedule staging for its units' registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeStagedRegistersAttentionRoutineSettings {
+    /// Underlying cube-staged-registers dual-contraction microkernel settings.
+    pub microkernel: CubeStagedRegistersDualContractMicrokernelSettings,
+    /// Order cubes take query boxes in.
+    pub queries: QueryOrder,
+}
+
+impl CubeStagedRegistersAttentionRoutineSettings {
+    /// The microkernel's default, its boxes taken last first: under a causal mask a later box sees
+    /// more keys, so the heaviest start first; without one the order changes nothing.
+    pub const DEFAULT: Self = Self {
+        microkernel: CubeStagedRegistersDualContractMicrokernelSettings::DEFAULT,
+        queries: QueryOrder::LastFirst,
+    };
+}
+
+impl Display for CubeStagedRegistersAttentionRoutineSettings {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}{}", self.microkernel, self.queries)
     }
@@ -256,6 +280,7 @@ impl Display for HypercubeStreamFragmentAttentionRoutineSettings {
 pub enum AttentionRoutineSettings {
     Unit(UnitAttentionRoutineSettings),
     CubeStaged(CubeStagedAttentionRoutineSettings),
+    CubeStagedRegisters(CubeStagedRegistersAttentionRoutineSettings),
     CubeShuffle(CubeShuffleAttentionRoutineSettings),
     HypercubeLastArrivalShuffle(HypercubeLastArrivalShuffleAttentionRoutineSettings),
     HypercubeShufflePartial(HypercubeShufflePartialAttentionRoutineSettings),
@@ -270,6 +295,7 @@ impl AttentionRoutineSettings {
         match self {
             Self::Unit(_) => AttentionKernel::Unit,
             Self::CubeStaged(_) => AttentionKernel::CubeStaged,
+            Self::CubeStagedRegisters(_) => AttentionKernel::CubeStagedRegisters,
             Self::CubeShuffle(_) => AttentionKernel::CubeShuffle,
             Self::HypercubeLastArrivalShuffle(_) => AttentionKernel::HypercubeLastArrivalShuffle,
             Self::HypercubeShufflePartial(_) => AttentionKernel::HypercubeShufflePartial,
@@ -286,6 +312,7 @@ impl Display for AttentionRoutineSettings {
         let knobs: &dyn Display = match self {
             Self::Unit(settings) => settings,
             Self::CubeStaged(settings) => settings,
+            Self::CubeStagedRegisters(settings) => settings,
             Self::CubeShuffle(settings) => settings,
             Self::HypercubeLastArrivalShuffle(settings)
             | Self::HypercubeShufflePartial(settings) => settings,
@@ -306,6 +333,12 @@ impl From<UnitAttentionRoutineSettings> for AttentionRoutineSettings {
 impl From<CubeStagedAttentionRoutineSettings> for AttentionRoutineSettings {
     fn from(settings: CubeStagedAttentionRoutineSettings) -> Self {
         Self::CubeStaged(settings)
+    }
+}
+
+impl From<CubeStagedRegistersAttentionRoutineSettings> for AttentionRoutineSettings {
+    fn from(settings: CubeStagedRegistersAttentionRoutineSettings) -> Self {
+        Self::CubeStagedRegisters(settings)
     }
 }
 

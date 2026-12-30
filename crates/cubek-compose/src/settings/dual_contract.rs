@@ -4,7 +4,8 @@ use core::num::NonZeroUsize;
 
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::dual_contract::cube::{
-    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+    CubeStagedDualContractMicrokernelSettings, CubeStagedRegistersDualContractMicrokernelSettings,
+    CubeUnstagedDualContractMicrokernelSettings,
 };
 use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernelSettings,
@@ -71,6 +72,13 @@ pub enum CubeDualContractSettings {
     Staged {
         /// Underlying cube-staged dual-contraction microkernel knobs.
         microkernel: CubeStagedDualContractMicrokernelSettings,
+        /// Order in which cubes traverse row boxes.
+        row_order: DualContractRowOrder,
+    },
+    /// Staged dual contraction with units contracting shared-memory stages in their registers.
+    StagedRegisters {
+        /// Underlying cube-staged-registers dual-contraction microkernel knobs.
+        microkernel: CubeStagedRegistersDualContractMicrokernelSettings,
         /// Order in which cubes traverse row boxes.
         row_order: DualContractRowOrder,
     },

@@ -147,6 +147,10 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
             AttentionStrategy::Configured(last_first.into()),
         ),
         (
+            "cube staged registers",
+            AttentionStrategy::Specific(AttentionKernel::CubeStagedRegisters),
+        ),
+        (
             "cube shuffle",
             AttentionStrategy::Specific(AttentionKernel::CubeShuffle),
         ),
@@ -458,6 +462,10 @@ fn many_packed_sequences_match_a_batch() {
     };
     let routines = [
         ("cube staged", AttentionKernel::CubeStaged),
+        (
+            "cube staged registers",
+            AttentionKernel::CubeStagedRegisters,
+        ),
         ("cube shuffle", AttentionKernel::CubeShuffle),
     ];
     for (name, kernel) in routines {
@@ -637,8 +645,12 @@ fn query_ends_past_the_queries_read_the_queries_there_are() {
     let client: Client = cubecl::test_device().client();
     let count = RUNS.iter().sum::<u32>() as usize;
     let cache_shape = [RUNS.len(), KV_HEAD_COUNT, KEY_COUNT, HEAD_DIM];
-    let launches = [AttentionKernel::CubeStaged, AttentionKernel::CubeShuffle]
-        .map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)));
+    let launches = [
+        AttentionKernel::CubeStaged,
+        AttentionKernel::CubeStagedRegisters,
+        AttentionKernel::CubeShuffle,
+    ]
+    .map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)));
     let cases = [
         AttentionVisibility::All,
         AttentionVisibility::new(true, None, QueryPlacement::Last),

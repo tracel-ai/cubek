@@ -894,6 +894,10 @@ mod tests {
                 .sum(),
             fleet
                 .iter()
+                .map(|hw| assert_steps_divide(hw, AttentionKernel::CubeStagedRegisters))
+                .sum(),
+            fleet
+                .iter()
                 .map(|hw| assert_steps_divide(hw, AttentionKernel::HypercubeLastArrivalShuffle))
                 .sum(),
             fleet
@@ -1013,10 +1017,10 @@ mod tests {
         assert!(microkernel.seq_kv().is_multiple_of(stage_s));
     }
 
-    /// Every schedule but the two hypercube shuffles and the staged cube declines a packed cache,
-    /// at every setting it lists; each of those three prepares a round-only one.
+    /// Every schedule but the two hypercube shuffles and the two staged cubes declines a packed
+    /// cache, at every setting it lists; each of those four prepares a round-only one.
     #[test]
-    fn only_the_hypercube_shuffles_and_the_staged_cube_read_a_packed_cache() {
+    fn only_the_hypercube_shuffles_and_the_staged_cubes_read_a_packed_cache() {
         fn reads(
             hw: &Hardware,
             kernel: AttentionKernel,
@@ -1058,11 +1062,12 @@ mod tests {
             &packed
         ));
         assert!(reads(&hw, AttentionKernel::CubeStaged, &packed));
+        assert!(reads(&hw, AttentionKernel::CubeStagedRegisters, &packed));
         declines(&hw, AttentionKernel::Unit, &packed);
         declines(&hw, AttentionKernel::CubeShuffle, &packed);
         declines(&hw, AttentionKernel::HypercubeFragmentPartial, &packed);
 
-        // The staged cube stages its keys from one tile, which a QJL fix-up's second is not.
+        // A staged cube stages its keys from one tile, which a QJL fix-up's second is not.
         let qjl = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
                 fixup: crate::kernels::KeyFixup::Qjl,
@@ -1070,12 +1075,17 @@ mod tests {
             }),
             ..packed
         };
-        for settings in AttentionExecutor::settings(&hw, AttentionKernel::CubeStaged) {
-            assert_eq!(
-                AttentionExecutor::prepare(&hw, &settings, &qjl).err(),
-                Some(STAGED_FIXUP_UNREAD),
-                "{settings}"
-            );
+        for kernel in [
+            AttentionKernel::CubeStaged,
+            AttentionKernel::CubeStagedRegisters,
+        ] {
+            for settings in AttentionExecutor::settings(&hw, kernel) {
+                assert_eq!(
+                    AttentionExecutor::prepare(&hw, &settings, &qjl).err(),
+                    Some(STAGED_FIXUP_UNREAD),
+                    "{settings}"
+                );
+            }
         }
     }
 
@@ -1108,6 +1118,7 @@ mod tests {
                         cubek_compose::ContractMicrokernel::CubeDual(node),
                     )) => match &node.kind {
                         cubek_compose::CubeDualContractKind::Staged(mk) => mk.seq_kv(),
+                        cubek_compose::CubeDualContractKind::StagedRegisters(mk) => mk.seq_kv(),
                         cubek_compose::CubeDualContractKind::Unstaged { microkernel, .. } => {
                             microkernel.seq_kv()
                         }

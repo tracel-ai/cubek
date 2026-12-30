@@ -20,7 +20,7 @@ use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, KB};
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, RingLayout, StagedOperand,
-    UnitWork,
+    UnitWork, greatest_common_divisor,
 };
 use cubek_std::{Hardware, UNIT_REGISTERS};
 
@@ -354,13 +354,6 @@ fn stage_depth_in(item: &MatmulWorkItem, stage_depth: NonZeroUsize) -> NonZeroUs
         .map_or(stage_depth, |block| {
             greatest_common_divisor(stage_depth, block)
         })
-}
-
-fn greatest_common_divisor(left: NonZeroUsize, right: NonZeroUsize) -> NonZeroUsize {
-    match NonZeroUsize::new(left.get() % right) {
-        None => right,
-        Some(rest) => greatest_common_divisor(right, rest),
-    }
 }
 
 /// The unit microkernel summing one cell of `item`, `depth` deep, its rhs lined as `layout` says.

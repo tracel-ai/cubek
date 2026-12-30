@@ -1,5 +1,5 @@
 use super::PlaneOnlineSoftmaxMergeMicrokernel;
-use crate::online_softmax_merge::{SplitStateBox, merged_logsumexp};
+use crate::online_softmax_merge::{SplitStateBox, merged_logsumexp, row_normalizer};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -835,11 +835,7 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
 
     /// The unit's lines divided by the row's sum: the row's output, zero where no slot saw a key.
     fn normalized(&mut self) -> Array<Vector<EA, N>> {
-        let recip = select(
-            self.sum > EA::from_int(0),
-            EA::from_int(1) / self.sum,
-            EA::from_int(0),
-        );
+        let recip = row_normalizer::<EA>(self.sum);
 
         #[unroll]
         for e in 0..self.lines.len() {
