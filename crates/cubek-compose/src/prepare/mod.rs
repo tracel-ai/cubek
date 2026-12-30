@@ -17,5 +17,5 @@ pub mod stage;
 pub mod window_reduce;
 pub mod workspace;
 
-pub use stage::PreparedStage;
+pub use stage::{PreparedStage, StagePreparer};
 pub use workspace::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

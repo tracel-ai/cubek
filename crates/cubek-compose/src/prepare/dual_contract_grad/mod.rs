@@ -1,10 +1,10 @@
 //! Pure structural extraction, ring staging, analytical walk estimation, and launch preparation
 //! for recomputed-probability adjoint dual-contraction stages (`RowGrad`, `ColGrad`, `JointGrad`).
 
-pub mod estimate;
-pub mod preparer;
-pub mod specs;
-pub mod stages;
+mod estimate;
+mod preparer;
+mod specs;
+mod stages;
 
 pub use preparer::DualContractGradPreparer;
 pub use specs::{

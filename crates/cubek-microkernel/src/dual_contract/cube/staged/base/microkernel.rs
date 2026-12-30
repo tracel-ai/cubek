@@ -1,11 +1,14 @@
 use super::CubeStagedDualContractMicrokernel;
+use crate::dual_contract::cube::CubePlaneLayout;
+use crate::dual_contract::plane::{LhsHolder, ScoreHolder};
 use crate::dual_contract::walkers::{
     PlaneFragmentDualContract, plane_dv_origin_and_is_first, plane_slot_box, query_for_planes,
-    store_fragment_plane_partials,
+    row_group, store_fragment_plane_partials,
 };
-use crate::dual_contract::{DV, InterleavedStepTurn, S, StepBias, StepRange, StepSplit};
-use crate::online_softmax_merge::SplitStateBox;
+use crate::dual_contract::{DV, G, InterleavedStepTurn, Q, S, StepBias, StepRange, StepSplit};
 use crate::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
+use crate::online_softmax_merge::{SplitStateBox, merged_logsumexp};
+use core::f64::consts::LOG2_E;
 use cubecl::tile::stage::OperandPair;
 use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -88,7 +91,21 @@ pub fn cube_staged_dual_contract_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    store_box_rows(&mut planes, cube, out, logsumexp);
+    if comptime!(
+        microkernel.layout.planes_along_keys > 1
+            && microkernel.plane.score_holder_kind() == ScoreHolder::Fragments
+    ) {
+        store_merged_fragment_box_rows::<EA, EV>(
+            &mut planes,
+            cube,
+            out,
+            logsumexp,
+            microkernel.layout,
+            microkernel.plane.seq_q(),
+        );
+    } else {
+        store_box_rows(&mut planes, cube, out, logsumexp);
+    }
 }
 
 /// The body of [`CubeStagedDualContractMicrokernel::dual_contract_partial`]: the cube's run walked with
@@ -260,7 +277,21 @@ pub fn cube_staged_dual_contract_shared_microkernel<EA: Float, EV: Float, E: Flo
     );
 
     if holders == 1 {
-        store_box_rows(&mut planes, cube, out, logsumexp);
+        if comptime!(
+            microkernel.layout.planes_along_keys > 1
+                && microkernel.plane.score_holder_kind() == ScoreHolder::Fragments
+        ) {
+            store_merged_fragment_box_rows::<EA, EV>(
+                &mut planes,
+                cube,
+                out,
+                logsumexp,
+                microkernel.layout,
+                microkernel.plane.seq_q(),
+            );
+        } else {
+            store_box_rows(&mut planes, cube, out, logsumexp);
+        }
     } else {
         record_shared_holder_partial::<EA, EV, E, N>(
             &mut planes,
@@ -467,7 +498,8 @@ fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
         splits,
     );
 
-    // The partial lands at device scope before the cube counts itself in.
+    // Full cube barrier + device fence: every plane's partial lands at device scope before unit 0
+    // counts the cube in.
     sync_storage();
 
     let box_queries = microkernel.seq_q();
@@ -524,7 +556,8 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
         splits,
     );
 
-    // The partial lands at device scope before the cube counts itself in.
+    // Full cube barrier + device fence: every plane's partial lands at device scope before unit 0
+    // counts the cube in.
     sync_storage();
 
     let arrived = count_shared_arrival(arrivals, counter);
@@ -549,6 +582,13 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
 }
 
 /// Atomically increment `arrivals[counter]` from unit 0 and broadcast the prior count to the cube.
+///
+/// # Assumptions
+///
+/// - `counter < arrivals.len()`.
+/// - Every unit in the cube calls this function uniformly.
+/// - Every unit in the cube either terminates the launch or executes `sync_cube()` before calling
+///   this function again or reusing its shared-memory slot.
 #[cube]
 fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
     let mut arrived = Shared::<[u32]>::new_slice(1usize);
@@ -556,9 +596,7 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
         arrived[0] = arrivals[counter].fetch_add(1u32);
     }
     sync_cube();
-    let count = arrived[0];
-    sync_cube();
-    count
+    arrived[0]
 }
 
 /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
@@ -649,7 +687,7 @@ fn staged_walk<EA: Float, EV: Float>(
     let walk = make_walk();
     let mut planes = open_fragment_planes::<EA, EV>(&walk, query, out, key, value, microkernel);
 
-    sync_cube();
+    sync_staged_query(microkernel.plane.query_holder());
 
     let decoded = comptime!(Some(microkernel.plane.decoded_stage()));
     let cache = planes.cache();
@@ -694,6 +732,19 @@ fn staged_walk<EA: Float, EV: Float>(
     planes
 }
 
+/// Synchronize the cube after opening fragment planes only when the query was staged into shared
+/// memory; register-held queries write nothing to shared memory.
+///
+/// # Assumptions
+///
+/// - When `holder == LhsHolder::Stage`, every unit in the cube calls this function uniformly.
+#[cube]
+fn sync_staged_query(#[comptime] holder: LhsHolder) {
+    if comptime!(holder == LhsHolder::Stage) {
+        sync_cube();
+    }
+}
+
 /// Every plane's rows of `cube` normalized and written into `out`, `cube`'s window of the
 /// output. The softmax and the output read how many planes share a plane's rows off the
 /// plane's region of the walk's first step, whether or not the walk took one. Planes that split
@@ -715,4 +766,393 @@ fn store_fragment_rows<EA: Float, EV: Float>(
     }
 
     output.write();
+}
+
+/// Merge and normalize `ScoreHolder::Fragments` planes that split keys within one cube
+/// (`layout.planes_along_keys > 1`), supporting arbitrary `layout.planes_along_values >= 1` and
+/// `layout.row_groups() >= 1`: each key-split plane publishes its per-row softmax `(max, sum)`
+/// into shared memory, every plane rescales its fragment accumulator in registers to the merged
+/// normalizer, `PlanesOutput` sums the rescaled partials cyclically in shared memory without
+/// atomics and writes vectorized outputs into `out`, and the `(coord(S) == 0, DV == 0)` plane
+/// writes `logsumexp` when requested.
+///
+/// # Assumptions
+///
+/// - `layout.planes_along_keys > 1`, `cube`'s immediate child level is plane-scoped matching
+///   `planes`, `out` (and `logsumexp` when present) matches `cube`, and every unit in the cube
+///   calls this function uniformly.
+#[cube]
+fn store_merged_fragment_box_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentDualContract<EA, EV>,
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] seq_q: usize,
+) {
+    let splits = layout.planes_along_keys;
+    let first = cube.walk().region(0);
+    let max_plane =
+        Tile::scratch::<EA>(&first.walk(), comptime!(vec![G, Q]), StageStorage::STRIDED);
+    let sum_plane =
+        Tile::scratch::<EA>(&first.walk(), comptime!(vec![G, Q]), StageStorage::STRIDED);
+    let mut shared_max = Shared::<[EA]>::new_slice(layout.row_groups() * splits * seq_q);
+    let mut shared_sum = Shared::<[EA]>::new_slice(layout.row_groups() * splits * seq_q);
+
+    publish_plane_softmax_rows::<EA, EV>(
+        planes,
+        cube,
+        &max_plane,
+        &sum_plane,
+        &mut shared_max,
+        &mut shared_sum,
+        layout,
+        seq_q,
+    );
+
+    // Publish every plane's softmax state in `shared_max` and `shared_sum` across the cube before
+    // any plane reads another split's state.
+    sync_cube();
+
+    let mut output = out.planes_output::<EA>(cube);
+    let with_lse = comptime!(logsumexp.is_some());
+
+    for plane in cube.planes() {
+        let group = row_group(&plane, layout);
+        let own_split = plane.coord(S);
+        let (factors, merged_lse) = merged_fragment_row_scales_and_lse::<EA>(
+            &shared_max,
+            &shared_sum,
+            group,
+            own_split,
+            splits,
+            seq_q,
+            with_lse,
+        );
+        let sum = planes.rescale_sum_rows(&plane, &factors);
+        output.drain(&sum, &plane);
+        write_merged_fragment_logsumexp::<EA>(
+            logsumexp,
+            &plane,
+            &merged_lse,
+            own_split,
+            layout.planes_along_values,
+            seq_q,
+        );
+    }
+
+    output.write();
+}
+
+/// Publish each `(row_group, coord(S))` plane's running `(max, sum)` rows into `shared_max` and
+/// `shared_sum` through plane-scoped scratch tiles.
+///
+/// # Assumptions
+///
+/// - `max_plane` and `sum_plane` are plane-scoped shared-memory tiles of `seq_q` elements at `EA`,
+///   `shared_max` and `shared_sum` hold at least `layout.row_groups() * layout.planes_along_keys
+///   * seq_q` entries, and every unit in the cube calls this function uniformly.
+#[cube]
+fn publish_plane_softmax_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentDualContract<EA, EV>,
+    cube: &Region,
+    max_plane: &Tile,
+    sum_plane: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] seq_q: usize,
+) {
+    for plane in cube.planes() {
+        let (_, is_first_dv) = plane_dv_origin_and_is_first(&plane, layout.planes_along_values);
+        let mut max_tile = max_plane.clone();
+        let mut sum_tile = sum_plane.clone();
+        store_first_dv_softmax_rows::<EA, EV>(
+            planes,
+            &plane,
+            &mut max_tile,
+            &mut sum_tile,
+            is_first_dv,
+        );
+        sync_plane();
+        copy_first_dv_softmax_rows::<EA>(
+            &max_tile,
+            &sum_tile,
+            shared_max,
+            shared_sum,
+            &plane,
+            is_first_dv,
+            layout,
+            seq_q,
+        );
+    }
+}
+
+/// Store `plane`'s running softmax `(max, sum)` rows into `max_tile` and `sum_tile` when
+/// `is_first_dv` holds.
+///
+/// # Assumptions
+///
+/// - `plane` is a plane region of the walk `planes` was opened over, `max_tile` and `sum_tile`
+///   are plane-scoped shared-memory tiles of `seq_q` elements at `EA`, and every unit of `plane`
+///   passes the same `is_first_dv`.
+#[cube]
+fn store_first_dv_softmax_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentDualContract<EA, EV>,
+    plane: &Region,
+    max_tile: &mut Tile,
+    sum_tile: &mut Tile,
+    is_first_dv: bool,
+) {
+    if is_first_dv {
+        planes.store_softmax_rows(plane, max_tile, sum_tile);
+    }
+}
+
+/// Copy `plane`'s `seq_q` per-row `(max, sum)` entries into `shared_max` and `shared_sum` when
+/// `is_first_dv` holds.
+///
+/// # Assumptions
+///
+/// - `max_tile` and `sum_tile` hold `plane`'s published `(max, sum)` rows after `sync_plane()`,
+///   `shared_max` and `shared_sum` hold at least `layout.row_groups() * layout.planes_along_keys
+///   * seq_q` entries, and every unit of `plane` passes the same `is_first_dv`.
+#[cube]
+fn copy_first_dv_softmax_rows<EA: Float>(
+    max_tile: &Tile,
+    sum_tile: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    plane: &Region,
+    is_first_dv: bool,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] seq_q: usize,
+) {
+    let base = (row_group(plane, layout) * layout.planes_along_keys + plane.coord(S)) * seq_q;
+    if is_first_dv {
+        copy_plane_softmax_rows::<EA>(max_tile, sum_tile, shared_max, shared_sum, base, seq_q);
+    }
+}
+
+/// Copy `seq_q` per-row `(max, sum)` entries from plane-scoped scratch tiles into `shared_max` and
+/// `shared_sum` starting at `base`.
+///
+/// # Assumptions
+///
+/// - `base + seq_q <= shared_max.len()`, `base + seq_q <= shared_sum.len()`, and `max_tile` and
+///   `sum_tile` hold `seq_q` published `EA` entries.
+#[cube]
+fn copy_plane_softmax_rows<EA: Float>(
+    max_tile: &Tile,
+    sum_tile: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    base: usize,
+    #[comptime] seq_q: usize,
+) {
+    if seq_q == 1 {
+        copy_single_plane_softmax_row::<EA>(max_tile, sum_tile, shared_max, shared_sum, base);
+    } else {
+        copy_multi_plane_softmax_rows::<EA>(
+            max_tile, sum_tile, shared_max, shared_sum, base, seq_q,
+        );
+    }
+}
+
+/// Fast path for `seq_q == 1`: lane 0 copies the single `(max, sum)` entry directly without a
+/// strided loop.
+///
+/// # Assumptions
+///
+/// - `base < shared_max.len()` and `base < shared_sum.len()`.
+#[cube]
+fn copy_single_plane_softmax_row<EA: Float>(
+    max_tile: &Tile,
+    sum_tile: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    base: usize,
+) {
+    if UNIT_POS_PLANE == 0 {
+        copy_plane_softmax_row_at::<EA>(max_tile, sum_tile, shared_max, shared_sum, base, 0usize);
+    }
+}
+
+/// Strided plane copy of `seq_q` per-row `(max, sum)` entries into `shared_max` and `shared_sum`.
+///
+/// # Assumptions
+///
+/// - `base + seq_q <= shared_max.len()` and `base + seq_q <= shared_sum.len()`.
+#[cube]
+fn copy_multi_plane_softmax_rows<EA: Float>(
+    max_tile: &Tile,
+    sum_tile: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    base: usize,
+    #[comptime] seq_q: usize,
+) {
+    let mut r = UNIT_POS_PLANE as usize;
+    while r < seq_q {
+        copy_plane_softmax_row_at::<EA>(max_tile, sum_tile, shared_max, shared_sum, base, r);
+        r += PLANE_DIM as usize;
+    }
+}
+
+/// Copy row `r` from plane-scoped `(max_tile, sum_tile)` into `shared_max[base + r]` and
+/// `shared_sum[base + r]`.
+///
+/// # Assumptions
+///
+/// - `r < seq_q` and `base + r` is in bounds of `shared_max` and `shared_sum`.
+#[cube]
+fn copy_plane_softmax_row_at<EA: Float>(
+    max_tile: &Tile,
+    sum_tile: &Tile,
+    shared_max: &mut Shared<[EA]>,
+    shared_sum: &mut Shared<[EA]>,
+    base: usize,
+    r: usize,
+) {
+    let max_flat = max_tile.flat::<EA, Const<1>>();
+    let sum_flat = sum_tile.flat::<EA, Const<1>>();
+    shared_max[base + r] = max_flat.read(r).extract(0usize);
+    shared_sum[base + r] = sum_flat.read(r).extract(0usize);
+}
+
+/// Exponential rescale weight `exp(split_max - merged_max)` for one key-split partial, or zero
+/// when `split_sum <= 0`.
+#[cube]
+fn split_row_weight<EA: Float>(split_max: EA, split_sum: EA, merged_max: EA) -> EA {
+    let log2_e = EA::new(LOG2_E);
+    let zero = EA::from_int(0);
+    select(
+        split_sum > zero,
+        ((split_max - merged_max) * log2_e).exp2(),
+        zero,
+    )
+}
+
+/// Merged `(max, sum)` for row `r` of `group` across `0..splits`.
+///
+/// # Assumptions
+///
+/// - `group_base + splits * seq_q <= shared_max.len()` and `<= shared_sum.len()`, and `r < seq_q`.
+#[cube]
+fn merged_fragment_row_state<EA: Float>(
+    shared_max: &Shared<[EA]>,
+    shared_sum: &Shared<[EA]>,
+    group_base: usize,
+    r: usize,
+    #[comptime] splits: usize,
+    #[comptime] seq_q: usize,
+) -> (EA, EA) {
+    let mut merged_max = EA::min_value();
+    #[unroll]
+    for s in 0..splits {
+        merged_max = max(merged_max, shared_max[group_base + s * seq_q + r]);
+    }
+    let mut merged_sum = EA::from_int(0);
+    #[unroll]
+    for s in 0..splits {
+        let idx = group_base + s * seq_q + r;
+        let split_sum = shared_sum[idx];
+        let weight = split_row_weight::<EA>(shared_max[idx], split_sum, merged_max);
+        merged_sum += weight * split_sum;
+    }
+    (merged_max, merged_sum)
+}
+
+/// Compute `factors[r] = exp(m_own - M) / L` (zero where `l_own == 0` or `L == 0`) and, when
+/// `with_lse` holds, `merged_lse[r] = M + ln(L)` (or `EA::min_value()` where `L == 0`) for every
+/// row `0..seq_q` of `group` across `0..splits` in one pass.
+///
+/// # Assumptions
+///
+/// - `own_split < splits` and `(group + 1) * splits * seq_q` fits in `shared_max` and `shared_sum`.
+#[cube]
+fn merged_fragment_row_scales_and_lse<EA: Float>(
+    shared_max: &Shared<[EA]>,
+    shared_sum: &Shared<[EA]>,
+    group: usize,
+    own_split: usize,
+    #[comptime] splits: usize,
+    #[comptime] seq_q: usize,
+    #[comptime] with_lse: bool,
+) -> (Array<EA>, Array<EA>) {
+    let mut factors = Array::<EA>::new(seq_q);
+    let lse_len = comptime!(match with_lse {
+        true => seq_q,
+        false => 1usize,
+    });
+    let mut merged_lse = Array::<EA>::new(lse_len);
+    let group_base = group * splits * seq_q;
+    let zero = EA::from_int(0);
+
+    #[unroll]
+    for r in 0..seq_q {
+        let (merged_max, merged_sum) =
+            merged_fragment_row_state::<EA>(shared_max, shared_sum, group_base, r, splits, seq_q);
+        let own_idx = group_base + own_split * seq_q + r;
+        let own_weight =
+            split_row_weight::<EA>(shared_max[own_idx], shared_sum[own_idx], merged_max);
+        factors[r] = select(merged_sum > zero, own_weight / merged_sum, zero);
+        if with_lse {
+            merged_lse[r] = merged_logsumexp::<EA>(merged_max, merged_sum);
+        }
+    }
+
+    (factors, merged_lse)
+}
+
+/// Write precomputed `merged_lse` into `logsumexp` from the `(coord(S) == 0, DV == 0)` plane when
+/// `logsumexp` is present.
+///
+/// # Assumptions
+///
+/// - When `logsumexp` is `Some`, `merged_lse` holds `seq_q` merged logsumexp values for `plane`'s
+///   row group.
+#[cube]
+fn write_merged_fragment_logsumexp<EA: Float>(
+    logsumexp: &ComptimeOption<Tile>,
+    plane: &Region,
+    merged_lse: &Array<EA>,
+    own_split: usize,
+    #[comptime] planes_along_values: usize,
+    #[comptime] seq_q: usize,
+) {
+    #[comptime]
+    match logsumexp {
+        ComptimeOption::Some(logsumexp) => write_merged_fragment_logsumexp_rows::<EA>(
+            logsumexp,
+            plane,
+            merged_lse,
+            own_split,
+            planes_along_values,
+            seq_q,
+        ),
+        ComptimeOption::None => {}
+    }
+}
+
+/// Write `merged_lse` for `plane`'s row group from the `(coord(S) == 0, DV == 0)` plane into
+/// `logsumexp`.
+///
+/// # Assumptions
+///
+/// - `merged_lse` holds `seq_q` merged logsumexp values for `plane`'s row group, and `logsumexp`
+///   spans `plane`.
+#[cube]
+fn write_merged_fragment_logsumexp_rows<EA: Float>(
+    logsumexp: &Tile,
+    plane: &Region,
+    merged_lse: &Array<EA>,
+    own_split: usize,
+    #[comptime] planes_along_values: usize,
+    #[comptime] seq_q: usize,
+) {
+    let (_, is_first_dv) = plane_dv_origin_and_is_first(plane, planes_along_values);
+    if own_split == 0usize && is_first_dv {
+        logsumexp.at(plane).set_cells(merged_lse, seq_q);
+    }
 }

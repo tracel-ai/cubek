@@ -231,52 +231,19 @@ impl Microkernel for CubeStagedDualContractMicrokernel {
     }
 
     /// The plane fragments' candidates, a plane each for every head the cube holds along every
-    /// plane of its queries and of their keys, the ring resolved against the stages the cube's
-    /// units fill. Planes that split the keys merge their rows' softmax state: they hold one group
-    /// of rows, and the candidates end at the first plane that keeps its score in its fragments,
-    /// each unit holding the state of its own rows.
+    /// plane of its queries, keys, and values, the ring resolved against the stages the cube's
+    /// units fill. Windowed-score planes (`ScoreHolder::Window`) hold all values in one plane and
+    /// require one row group when splitting keys; fragment-score planes (`ScoreHolder::Fragments`)
+    /// compose splitting along keys (up to
+    /// [`CubeStagedDualContractMicrokernelSettings::MAX_FRAGMENT_SPLIT_KEYS_COUNT`] planes and
+    /// [`CubeStagedDualContractMicrokernelSettings::MAX_FRAGMENT_MERGE_QUERY_COUNT`] queries per
+    /// plane), values, and row groups freely.
     fn candidates(
         hw: &Hardware,
         item: &DualContractWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let layout = settings.plane_layout().within_group(item.group);
-        let merges = layout.planes_along_keys > 1;
-        let splits_values = layout.planes_along_values > 1;
-        let divisible = item.val_dim.is_multiple_of(layout.planes_along_values);
-        let units = hw
-            .plane_dim()
-            .ok()
-            .filter(|_| (!merges || layout.row_groups() == 1) && !(merges && splits_values))
-            .filter(|_| divisible);
-        let plane_item = if divisible {
-            layout.plane_item(*item)
-        } else {
-            *item
-        };
-        let (pipelining, stage_layout) = (settings.pipelining, settings.layout);
-        let planes: Vec<_> = if units.is_some() {
-            PlaneFragmentDualContractMicrokernel::candidates(hw, &plane_item, &settings.plane)
-                .take_while(|plane| !merges || plane.merges_rows().is_ok())
-                .filter(|plane| {
-                    !splits_values || plane.score_holder_kind() == ScoreHolder::Fragments
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        planes.into_iter().filter_map(move |plane| {
-            let cube = Self {
-                plane,
-                layout,
-                pipelining,
-                stage_layout,
-                ring: DualContractStagingCount::UNPIPELINED,
-                engine: CopyEngine::Units,
-                units: units? as usize,
-            };
-            Some(cube.placed_on(hw, item))
-        })
+        CubeStagedDualContractPlan::candidates(hw, item, settings)
     }
 
     /// Why its planes that split the keys cannot merge their rows at `settings`, else the plane
@@ -519,7 +486,8 @@ impl CubeStagedDualContractMicrokernel {
     /// # Guarantees
     ///
     /// - Returns the cube's total shared-memory byte budget computed at `self.served(item)`, with
-    ///   `after` overlapping the freed stage ring.
+    ///   `after` aligned up to 128 bytes past the persistent walk allocations and overlapping the
+    ///   freed stage ring.
     pub(crate) fn walk_then_shared_memory(
         &self,
         hw: &Hardware,
@@ -540,9 +508,11 @@ impl CubeStagedDualContractMicrokernel {
         self.planes_merge_over(item.val_dim)
     }
 
-    /// Bytes of shared memory its planes leave their rows in slots through: fragments drain in
-    /// turns through one single-plane window over the value dim plus per-row scratch cells for
-    /// each row group's softmax max and sum, each allocation aligned to 128 bytes.
+    /// Bytes of shared memory its planes leave their rows in slots through: a single row group
+    /// drains all value planes in parallel through one cube-scoped `[1, seq_q, val_dim]` window;
+    /// multiple row groups drain in turns through one single-plane `smem_box()` window plus
+    /// per-row scratch cells for each row group's softmax max and sum, each allocation aligned to
+    /// 128 bytes.
     ///
     /// # Assumptions
     ///
@@ -550,9 +520,11 @@ impl CubeStagedDualContractMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Returns the sum of `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()` plus the
-    ///   128-byte-aligned single-plane output window bytes and two 128-byte-aligned per-row-group
-    ///   softmax state scratch buffers.
+    /// - When `layout.row_groups() == 1`, returns the 128-byte-aligned `[1, seq_q, val_dim]`
+    ///   output window bytes plus two 128-byte-aligned softmax state scratch buffers.
+    /// - When `layout.row_groups() > 1`, returns `CopyEngine::TMA_STAGE_ALIGNMENT` slack for
+    ///   `smem_box()` plus the 128-byte-aligned single-plane output window bytes and two
+    ///   128-byte-aligned per-row-group softmax state scratch buffers.
     pub(crate) fn partial_bytes(&self, item: &DualContractWorkItem) -> usize {
         self.plan().partial_bytes(item)
     }
@@ -596,6 +568,53 @@ struct CubeStagedDualContractPlan<'a> {
 }
 
 impl CubeStagedDualContractPlan<'_> {
+    /// [`CubeStagedDualContractMicrokernel::candidates`].
+    fn candidates(
+        hw: &Hardware,
+        item: &DualContractWorkItem,
+        settings: &CubeStagedDualContractMicrokernelSettings,
+    ) -> impl Iterator<Item = CubeStagedDualContractMicrokernel> {
+        let layout = settings.plane_layout().within_group(item.group);
+        let units = hw
+            .plane_dim()
+            .ok()
+            .filter(|_| item.val_dim.is_multiple_of(layout.planes_along_values));
+        let (pipelining, stage_layout) = (settings.pipelining, settings.layout);
+        let planes = units
+            .map(|units| {
+                let plane_item = layout.plane_item(*item);
+                PlaneFragmentDualContractMicrokernel::candidates(hw, &plane_item, &settings.plane)
+                    .filter(|plane| Self::admits_plane(plane, layout))
+                    .map(|plane| {
+                        CubeStagedDualContractMicrokernel {
+                            plane,
+                            layout,
+                            pipelining,
+                            stage_layout,
+                            ring: DualContractStagingCount::UNPIPELINED,
+                            engine: CopyEngine::Units,
+                            units: units as usize,
+                        }
+                        .placed_on(hw, item)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        planes.into_iter()
+    }
+
+    /// Whether `plane` can run under `layout` within the unrolled intra-cube fragment-merge bounds.
+    fn admits_plane(plane: &PlaneFragmentDualContractMicrokernel, layout: CubePlaneLayout) -> bool {
+        let holder = plane.score_holder_kind();
+        let within_unroll_bound = layout.planes_along_keys == 1
+            || holder != ScoreHolder::Fragments
+            || (layout.planes_along_keys
+                <= CubeStagedDualContractMicrokernelSettings::MAX_FRAGMENT_SPLIT_KEYS_COUNT
+                && plane.seq_q()
+                    <= CubeStagedDualContractMicrokernelSettings::MAX_FRAGMENT_MERGE_QUERY_COUNT);
+        layout.admits_score_holder(holder) && within_unroll_bound
+    }
+
     /// [`CubeStagedDualContractMicrokernel::tiling`].
     fn tiling(&self) -> Levels {
         self.cube
@@ -671,7 +690,13 @@ impl CubeStagedDualContractPlan<'_> {
         let planes =
             cube.layout.planes() * cube.plane.window_bytes(&cube.layout.plane_item(served));
         let query = self.staged_query_bytes(hw, &served);
-        planes + query + self.ring(hw, item, storage).bytes().max(after)
+        let prefix = planes + query;
+        let ring = self.ring(hw, item, storage).bytes();
+        if after == 0 {
+            prefix + ring
+        } else {
+            (prefix + ring).max(prefix.next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES) + after)
+        }
     }
 
     /// Bytes of shared memory the cube holds for its staged query on `hw`, or none where its
@@ -691,29 +716,62 @@ impl CubeStagedDualContractPlan<'_> {
     }
 
     /// Bytes of shared memory its planes that split the same rows' keys meet in once the walk
-    /// ends; none where no planes split them: the sum of the products of the planes holding the
-    /// same rows, and the maxima and sums of every plane's softmax state, beside the stages, since
-    /// the compiler does not hand a freed stage's bytes to what is declared after it.
+    /// ends; none where no planes split them. Windowed-score planes allocate their softmax state
+    /// and cyclic output accumulator; fragment-score planes additionally hold per-plane scratch
+    /// tiles used to publish each unit's rows into the shared softmax arrays.
     fn merge_bytes(&self, item: &DualContractWorkItem) -> usize {
-        let layout = self.cube.layout;
-        if layout.planes_along_keys == 1 {
+        if self.cube.layout.planes_along_keys == 1 {
             return 0;
         }
-        let rows = layout.row_groups() * self.cube.plane.seq_q();
-        let softmax = 2 * layout.planes_along_keys * self.cube.plane.seq_q();
+        match self.cube.plane.score_holder_kind() {
+            ScoreHolder::Window => self.window_merge_bytes(item),
+            ScoreHolder::Fragments => self.fragment_merge_bytes(item),
+        }
+    }
+
+    /// Merge shared-memory bytes for windowed-score planes splitting keys.
+    fn window_merge_bytes(&self, item: &DualContractWorkItem) -> usize {
+        let layout = self.cube.layout;
+        let seq_q = self.cube.plane.seq_q();
+        let rows = layout.row_groups() * seq_q;
+        let softmax = 2 * layout.planes_along_keys * seq_q;
         (rows * item.val_dim + softmax) * item.sum.size()
+    }
+
+    /// Merge shared-memory bytes for fragment-score planes splitting keys.
+    fn fragment_merge_bytes(&self, item: &DualContractWorkItem) -> usize {
+        let layout = self.cube.layout;
+        let seq_q = self.cube.plane.seq_q();
+        let elem = item.sum.size();
+        let rows = layout.row_groups() * seq_q;
+        let per_plane =
+            layout.planes() * (seq_q * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let shared_state = (layout.row_groups() * layout.planes_along_keys * seq_q * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let sums = (rows * item.val_dim * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        2 * per_plane + 2 * shared_state + sums
     }
 
     /// [`CubeStagedDualContractMicrokernel::partial_bytes`].
     fn partial_bytes(&self, item: &DualContractWorkItem) -> usize {
         let elem = item.sum.size();
-        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
-        let out = CopyEngine::TMA_STAGE_ALIGNMENT
-            + (self.cube.plane.seq_q() * plane_val_dim * elem)
-                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         let state = (self.cube.layout.row_groups() * self.cube.plane.seq_q() * elem)
             .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let out = if self.cube.layout.row_groups() == 1 {
+            (self.cube.plane.seq_q() * item.val_dim * elem)
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES)
+        } else {
+            self.multi_group_partial_out_bytes(item)
+        };
         out + 2 * state
+    }
+
+    /// Output scratch bytes for multi-row-group turn-by-turn partial drains through `smem_box()`.
+    fn multi_group_partial_out_bytes(&self, item: &DualContractWorkItem) -> usize {
+        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
+        CopyEngine::TMA_STAGE_ALIGNMENT
+            + (self.cube.plane.seq_q() * plane_val_dim * item.sum.size())
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES)
     }
 
     /// The settings it was resolved from.
@@ -1214,9 +1272,9 @@ mod tests {
         assert_eq!(slots(&widened), Ok(2));
     }
 
-    /// Fragment partial scratch includes `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()`
-    /// and rounds both the single-plane output window and each softmax state buffer up to
-    /// 128-byte alignment.
+    /// Single-row-group fragment partial scratch allocates one cube-scoped `[1, seq_q, val_dim]`
+    /// output window (no `TMA_STAGE_ALIGNMENT` slack) and two 128-byte-aligned softmax state
+    /// buffers so every value plane drains in parallel.
     #[test]
     fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
         let hw = offering_f16(devices::bare_strix_halo(), 16);
@@ -1232,12 +1290,8 @@ mod tests {
         };
         let cube = CubeStagedDualContractMicrokernel::best(&hw, &item, &settings)
             .expect("the device runs a 16x16 f16 fragment cube");
-        // TMA slack (1024) + 16 * 256 * 4 = 16384 (already 128-byte aligned);
-        // state = 16 * 4 = 64 -> 128 each.
-        assert_eq!(
-            cube.partial_bytes(&item),
-            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 128
-        );
+        // 16 * 256 * 4 = 16384 (already 128-byte aligned); state = 16 * 4 = 64 -> 128 each.
+        assert_eq!(cube.partial_bytes(&item), 16_384 + 2 * 128);
     }
 
     /// Adding head or query planes scales only the aligned softmax state buffers while keeping
@@ -1320,35 +1374,222 @@ mod tests {
         );
     }
 
-    /// Splitting both keys and values across planes declines with `SPLIT_KEYS_AND_VALUES`, and
-    /// `planes_along_values` that does not divide `val_dim` yields no candidate.
+    fn manual_mma_rtx_pro_6000() -> Hardware {
+        let shape = |m, n, k| MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        };
+        devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [shape(16, 8, 16), shape(16, 8, 8)],
+        )
+    }
+
+    /// Fragment-score planes compose splitting keys and values within one cube on manual-MMA
+    /// hardware.
     #[test]
-    fn planes_along_values_declines_split_keys_and_indivisible_dim() {
-        let hw = offering_f16(devices::bare_strix_halo(), 16);
+    fn fragment_score_composes_split_keys_and_values_on_manual_mma() {
+        let manual_hw = manual_mma_rtx_pro_6000();
         let both = CubeStagedDualContractMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
             planes_along_values: NonZeroUsize::new(2).unwrap(),
             ..CubeStagedDualContractMicrokernelSettings::DEFAULT
         };
-        assert_eq!(
-            CubeStagedDualContractMicrokernel::decline(&both),
-            CubeStagedDualContractMicrokernelSettings::SPLIT_KEYS_AND_VALUES
-        );
-        assert!(CubeStagedDualContractMicrokernel::best(&hw, &f16_item(), &both).is_err());
+        let resolved = CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &both)
+            .expect("manual-MMA fragment attention composes split keys and values");
+        assert_eq!(resolved.plane().score_holder_kind(), ScoreHolder::Fragments);
+        assert_eq!(resolved.layout().planes_along_keys, 2);
+        assert_eq!(resolved.layout().planes_along_values, 2);
+    }
 
+    /// Fragment-score planes compose splitting keys across multiple row groups (`heads > 1`) and
+    /// values simultaneously.
+    #[test]
+    fn fragment_score_composes_split_keys_across_multiple_row_groups() {
+        let manual_hw = manual_mma_rtx_pro_6000();
+        let multi_group = CubeStagedDualContractMicrokernelSettings {
+            heads: NonZeroUsize::new(2).unwrap(),
+            planes_along_keys: NonZeroUsize::new(2).unwrap(),
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        let resolved =
+            CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &multi_group).expect(
+                "manual-MMA fragment attention composes multi-row-group split keys and values",
+            );
+        assert_eq!(resolved.plane().score_holder_kind(), ScoreHolder::Fragments);
+        assert_eq!(resolved.layout().row_groups(), 2);
+        assert_eq!(resolved.layout().planes_along_keys, 2);
+        assert_eq!(resolved.layout().planes_along_values, 2);
+    }
+
+    /// Windowed-score planes decline splitting values across planes whether keys are split or not,
+    /// both when requested explicitly on manual-MMA hardware and when forced on CMMA-only hardware.
+    #[test]
+    fn window_score_declines_split_values_on_cmma_and_manual_mma() {
+        let cmma_hw = offering_f16(devices::bare_strix_halo(), 16);
+        let manual_hw = manual_mma_rtx_pro_6000();
+        let window_split_values = CubeStagedDualContractMicrokernelSettings {
+            plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
+                .held_in(ScoreHolder::Window),
+            heads: NonZeroUsize::MIN,
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        let window_both = CubeStagedDualContractMicrokernelSettings {
+            planes_along_keys: NonZeroUsize::new(2).unwrap(),
+            ..window_split_values
+        };
+        assert_eq!(
+            CubeStagedDualContractMicrokernel::decline(&window_split_values),
+            CubeStagedDualContractMicrokernelSettings::WINDOW_SPLITS_VALUES
+        );
+        assert_eq!(
+            CubeStagedDualContractMicrokernel::decline(&window_both),
+            CubeStagedDualContractMicrokernelSettings::WINDOW_SPLITS_VALUES
+        );
+        assert!(
+            CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &window_split_values)
+                .is_err()
+        );
+        assert!(
+            CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &window_both).is_err()
+        );
+        let default_split_values = CubeStagedDualContractMicrokernelSettings {
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        assert!(
+            CubeStagedDualContractMicrokernel::best(&cmma_hw, &f16_item(), &default_split_values)
+                .is_err()
+        );
+    }
+
+    /// `planes_along_values` that does not divide `val_dim` yields no candidate.
+    #[test]
+    fn planes_along_values_not_dividing_val_dim_declines() {
+        let manual_hw = manual_mma_rtx_pro_6000();
         let indivisible = CubeStagedDualContractMicrokernelSettings {
             planes_along_values: NonZeroUsize::new(3).unwrap(),
             ..CubeStagedDualContractMicrokernelSettings::DEFAULT
         };
-        assert!(CubeStagedDualContractMicrokernel::best(&hw, &f16_item(), &indivisible).is_err());
+        assert!(
+            CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &indivisible).is_err()
+        );
+    }
 
-        // CMMA-only device (no manual MMA) falls back to ScoreHolder::Window, which declines
-        // `planes_along_values > 1` because its score scratch is indexed by `[G, Q, S]`.
-        let window_only = CubeStagedDualContractMicrokernelSettings {
+    /// Fragment-score intra-cube split-keys past the unroll bound declines cleanly.
+    #[test]
+    fn fragment_split_keys_past_unroll_bound_declines() {
+        let manual_hw = manual_mma_rtx_pro_6000();
+        let past_bound = CubeStagedDualContractMicrokernelSettings {
+            plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
+                .querying(LhsHolder::Registers),
+            heads: NonZeroUsize::MIN,
+            planes_along_keys: NonZeroUsize::new(
+                CubeStagedDualContractMicrokernelSettings::MAX_FRAGMENT_SPLIT_KEYS_COUNT + 1,
+            )
+            .unwrap(),
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        assert_eq!(
+            CubeStagedDualContractMicrokernel::best(&manual_hw, &f16_item(), &past_bound).err(),
+            Some(Decline::Unserved {
+                why: CubeStagedDualContractMicrokernelSettings::FRAGMENT_SPLIT_KEYS_PAST_BOUND
+            })
+        );
+    }
+
+    /// Fragment-score intra-cube merge shared memory counts per-plane scratch tiles, shared
+    /// softmax state across all row groups and splits, and the cyclic output buffer, each aligned
+    /// to 128 bytes, and `shared_memory` includes it on top of the walk budget.
+    #[test]
+    fn fragment_merge_bytes_counts_per_plane_shared_state_and_sums() {
+        let manual_hw = manual_mma_rtx_pro_6000();
+        let item = f16_item();
+        let settings = CubeStagedDualContractMicrokernelSettings {
+            heads: NonZeroUsize::new(2).unwrap(),
+            planes_along_keys: NonZeroUsize::new(2).unwrap(),
             planes_along_values: NonZeroUsize::new(2).unwrap(),
             ..CubeStagedDualContractMicrokernelSettings::DEFAULT
         };
-        assert!(CubeStagedDualContractMicrokernel::best(&hw, &f16_item(), &window_only).is_err());
+        let mk = CubeStagedDualContractMicrokernel::best(&manual_hw, &item, &settings)
+            .expect("multi-group fragment split-keys resolves");
+        let seq_q = mk.plane.seq_q();
+        let elem = item.sum.size();
+        let per_plane =
+            mk.layout.planes() * (seq_q * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let shared_state = (mk.layout.row_groups() * mk.layout.planes_along_keys * seq_q * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let sums = (mk.layout.row_groups() * seq_q * item.val_dim * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let expected_merge = 2 * per_plane + 2 * shared_state + sums;
+        assert_eq!(mk.plan().merge_bytes(&item), expected_merge);
+
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk.seq_kv()),
+            (D, item.head_dim),
+            (DV, item.val_dim),
+        ]);
+        let storage = mk.stage_storage(&stage);
+        assert_eq!(
+            mk.shared_memory(&manual_hw, &item, &storage),
+            mk.walk_then_shared_memory(&manual_hw, &item, &storage, 0) + expected_merge
+        );
+    }
+
+    /// When `planes + query` is not a multiple of 128 bytes and `after > 0`,
+    /// `walk_then_shared_memory` rounds the prefix up to 128 bytes before adding `after`.
+    #[test]
+    fn walk_then_shared_memory_aligns_prefix_before_after_bytes() {
+        let hw = devices::offering_cmma(
+            devices::without_matrix_instructions(devices::bare_strix_halo()),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 4,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let item = DualContractWorkItem {
+            group: 1,
+            head_dim: 16,
+            val_dim: 16,
+            ..f16_item()
+        };
+        let settings = CubeStagedDualContractMicrokernelSettings {
+            plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
+                .held_in(ScoreHolder::Window),
+            heads: NonZeroUsize::MIN,
+            layout: StageLayout::Strided,
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        let mk = CubeStagedDualContractMicrokernel::best(&hw, &item, &settings)
+            .expect("4x8x8 f16 strided window cube resolves");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk.seq_kv()),
+            (D, item.head_dim),
+            (DV, item.val_dim),
+        ]);
+        let storage = mk.stage_storage(&stage);
+        let ring = mk.ring(&hw, &item, &storage).bytes();
+        let prefix = mk.walk_then_shared_memory(&hw, &item, &storage, 0) - ring;
+        assert_ne!(prefix % PARTIAL_SCRATCH_ALIGNMENT_BYTES, 0);
+        let after = ring;
+        assert_eq!(
+            mk.walk_then_shared_memory(&hw, &item, &storage, after),
+            prefix.next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES) + after
+        );
     }
 }

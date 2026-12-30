@@ -81,46 +81,35 @@ impl CompositionWriter {
     /// Records a coordinate-space dimension and its extent.
     #[inline]
     pub fn dim(&mut self, dim: Dimension, extent: usize) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_dim(dim, extent),
-            CompositionWriterDispatch::Materialize(m) => m.record_dim(dim, extent),
-        }
+        self.dispatch(|e| e.record_dim(dim, extent), |m| m.record_dim(dim, extent));
     }
 
     /// Marks `dims` as runtime-dynamic dimensions.
     #[inline]
     pub fn dynamic(&mut self, dims: &[Dimension]) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_dynamic(dims),
-            CompositionWriterDispatch::Materialize(m) => m.record_dynamic(dims),
-        }
+        self.dispatch(|e| e.record_dynamic(dims), |m| m.record_dynamic(dims));
     }
 
     /// Declares an external input tensor over `dims`.
     #[inline]
     pub fn input(&mut self, dims: &[Dimension]) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_input(dims),
-            CompositionWriterDispatch::Materialize(m) => m.record_input(dims),
-        }
+        self.dispatch(|e| e.record_input(dims), |m| m.record_input(dims))
     }
 
     /// Sets the [`ColumnRoles`] carried by operand `id`.
     #[inline]
     pub fn set_roles(&mut self, id: TensorId, roles: ColumnRoles) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_roles(id, roles),
-            CompositionWriterDispatch::Materialize(m) => m.record_roles(id, roles),
-        }
+        self.dispatch(|e| e.record_roles(id, roles), |m| m.record_roles(id, roles));
     }
 
     /// Sets the coordinate-to-buffer [`ProjectionKind`] of operand `id`.
     #[inline]
     pub fn set_projection(&mut self, id: TensorId, projection: ProjectionKind) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_projection(id, &projection),
-            CompositionWriterDispatch::Materialize(m) => m.record_projection(id, projection),
-        }
+        self.dispatch_with(
+            projection,
+            |e, projection| e.record_projection(id, &projection),
+            |m, projection| m.record_projection(id, projection),
+        );
     }
 
     /// Sets a windowed projection with explicit `direction` and `is_phased` on operand `id`
@@ -135,8 +124,8 @@ impl CompositionWriter {
         direction: WindowDirection,
         is_phased: bool,
     ) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
+        self.dispatch(
+            |e| {
                 e.record_windowed_projection(
                     id,
                     stride_counts,
@@ -145,8 +134,8 @@ impl CompositionWriter {
                     direction,
                     is_phased,
                 );
-            }
-            CompositionWriterDispatch::Materialize(m) => {
+            },
+            |m| {
                 m.record_windowed_projection(
                     id,
                     stride_counts,
@@ -155,8 +144,8 @@ impl CompositionWriter {
                     direction,
                     is_phased,
                 );
-            }
-        }
+            },
+        );
     }
 
     /// Sets a resampled projection on operand `id` without allocating in encoding mode.
@@ -167,41 +156,34 @@ impl CompositionWriter {
         mode: ResampleMode,
         axes: &[ResampleAxis],
     ) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_resampled_projection(id, mode, axes);
-            }
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_resampled_projection(id, mode, axes);
-            }
-        }
+        self.dispatch(
+            |e| e.record_resampled_projection(id, mode, axes),
+            |m| m.record_resampled_projection(id, mode, axes),
+        );
     }
 
     /// Appends a pointwise [`MapOp`] node.
     #[inline]
     pub fn map(&mut self, op: MapOp, inputs: &[TensorId]) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_map(op, inputs),
-            CompositionWriterDispatch::Materialize(m) => m.record_map(op, inputs),
-        }
+        self.dispatch(|e| e.record_map(op, inputs), |m| m.record_map(op, inputs))
     }
 
     /// Appends a pointwise [`MapOp`] node with explicit output dimensions.
     #[inline]
     pub fn map_into(&mut self, op: MapOp, inputs: &[TensorId], out_dims: &[Dimension]) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_map_into(op, inputs, out_dims),
-            CompositionWriterDispatch::Materialize(m) => m.record_map_into(op, inputs, out_dims),
-        }
+        self.dispatch(
+            |e| e.record_map_into(op, inputs, out_dims),
+            |m| m.record_map_into(op, inputs, out_dims),
+        )
     }
 
     /// Appends a reduction of `input` along `dims` under `algebra`.
     #[inline]
     pub fn reduce(&mut self, input: TensorId, algebra: Algebra, dims: &[Dimension]) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_reduce(input, algebra, dims),
-            CompositionWriterDispatch::Materialize(m) => m.record_reduce(input, algebra, dims),
-        }
+        self.dispatch(
+            |e| e.record_reduce(input, algebra, dims),
+            |m| m.record_reduce(input, algebra, dims),
+        )
     }
 
     /// Appends a reduction of `input` along `dims` with explicit output dimensions and optional
@@ -215,14 +197,10 @@ impl CompositionWriter {
         out_dims: &[Dimension],
         runtime_k: Option<TensorId>,
     ) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_reduce_into(input, algebra, dims, out_dims, runtime_k)
-            }
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_reduce_into(input, algebra, dims, out_dims, runtime_k)
-            }
-        }
+        self.dispatch(
+            |e| e.record_reduce_into(input, algebra, dims, out_dims, runtime_k),
+            |m| m.record_reduce_into(input, algebra, dims, out_dims, runtime_k),
+        )
     }
 
     /// Appends a two-output `(values, indices)` reduction of `input` along `dims`.
@@ -235,14 +213,10 @@ impl CompositionWriter {
         out_dims: &[Dimension],
         runtime_k: Option<TensorId>,
     ) -> (TensorId, TensorId) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_reduce_indexed(input, algebra, dims, out_dims, runtime_k)
-            }
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_reduce_indexed(input, algebra, dims, out_dims, runtime_k)
-            }
-        }
+        self.dispatch(
+            |e| e.record_reduce_indexed(input, algebra, dims, out_dims, runtime_k),
+            |m| m.record_reduce_indexed(input, algebra, dims, out_dims, runtime_k),
+        )
     }
 
     /// Appends a contraction of `lhs` and `rhs` along `dims` under `semiring`.
@@ -254,12 +228,10 @@ impl CompositionWriter {
         semiring: Semiring,
         dims: &[Dimension],
     ) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_contract(lhs, rhs, semiring, dims),
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_contract(lhs, rhs, semiring, dims)
-            }
-        }
+        self.dispatch(
+            |e| e.record_contract(lhs, rhs, semiring, dims),
+            |m| m.record_contract(lhs, rhs, semiring, dims),
+        )
     }
 
     /// Appends a single-output irreducible domain transform node.
@@ -270,14 +242,10 @@ impl CompositionWriter {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> TensorId {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_domain_transform(kind, inputs, out_dims)
-            }
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_domain_transform(kind, inputs, out_dims)
-            }
-        }
+        self.dispatch(
+            |e| e.record_domain_transform(kind, inputs, out_dims),
+            |m| m.record_domain_transform(kind, inputs, out_dims),
+        )
     }
 
     /// Appends a two-output irreducible domain transform node.
@@ -288,66 +256,80 @@ impl CompositionWriter {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> (TensorId, TensorId) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_domain_transform_pair(kind, inputs, out_dims)
-            }
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_domain_transform_pair(kind, inputs, out_dims)
-            }
-        }
+        self.dispatch(
+            |e| e.record_domain_transform_pair(kind, inputs, out_dims),
+            |m| m.record_domain_transform_pair(kind, inputs, out_dims),
+        )
     }
 
     /// Marks `id` as an external output of this composition.
     #[inline]
     pub fn output(&mut self, id: TensorId) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_output(id),
-            CompositionWriterDispatch::Materialize(m) => m.record_output(id),
-        }
+        self.dispatch(|e| e.record_output(id), |m| m.record_output(id));
     }
 
     /// Records physical binding metadata for an operand.
     #[inline(always)]
     pub fn bind(&mut self, binding: OperandBindingSpec) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_binding(&binding),
-            CompositionWriterDispatch::Materialize(m) => m.record_binding(binding),
-        }
+        self.dispatch(
+            |e| e.record_binding(&binding),
+            |m| m.record_binding(binding),
+        );
     }
 
     /// Records a plain unquantized binding with default placement directly.
     #[inline(always)]
     pub fn bind_plain(&mut self, id: TensorId, storage_elem: ElemType) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_plain_binding(id, storage_elem),
-            CompositionWriterDispatch::Materialize(m) => {
-                m.record_binding(OperandBindingSpec::plain(id, storage_elem));
-            }
-        }
+        self.dispatch(
+            |e| e.record_plain_binding(id, storage_elem),
+            |m| m.record_binding(OperandBindingSpec::plain(id, storage_elem)),
+        );
     }
 
     /// Records a plain unquantized binding with explicit [`Placement`] directly.
     #[inline(always)]
     pub fn bind_placed(&mut self, id: TensorId, storage_elem: ElemType, placement: Placement) {
-        match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => {
-                e.record_placed_binding(id, storage_elem, placement);
-            }
-            CompositionWriterDispatch::Materialize(m) => {
+        self.dispatch(
+            |e| e.record_placed_binding(id, storage_elem, placement),
+            |m| {
                 m.record_binding(
                     OperandBindingSpec::plain(id, storage_elem).with_placement(placement),
                 );
-            }
-        }
+            },
+        );
     }
 
     /// Records an early decline raised while describing the problem.
     #[inline]
     pub fn decline(&mut self, decline: Decline) {
+        self.dispatch_with(
+            decline,
+            DigestEncoder::record_decline,
+            GraphMaterializer::record_decline,
+        );
+    }
+}
+
+impl CompositionWriter {
+    #[inline(always)]
+    fn dispatch<R>(
+        &mut self,
+        encode: impl FnOnce(&mut DigestEncoder) -> R,
+        materialize: impl FnOnce(&mut GraphMaterializer) -> R,
+    ) -> R {
+        self.dispatch_with((), |e, ()| encode(e), |m, ()| materialize(m))
+    }
+
+    #[inline(always)]
+    fn dispatch_with<T, R>(
+        &mut self,
+        arg: T,
+        encode: impl FnOnce(&mut DigestEncoder, T) -> R,
+        materialize: impl FnOnce(&mut GraphMaterializer, T) -> R,
+    ) -> R {
         match &mut self.dispatch {
-            CompositionWriterDispatch::Encode(e) => e.record_decline(decline),
-            CompositionWriterDispatch::Materialize(m) => m.record_decline(decline),
+            CompositionWriterDispatch::Encode(encoder) => encode(encoder, arg),
+            CompositionWriterDispatch::Materialize(materializer) => materialize(materializer, arg),
         }
     }
 }

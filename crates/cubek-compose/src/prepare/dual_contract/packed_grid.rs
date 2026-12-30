@@ -30,6 +30,11 @@ impl PackedQueryGrid {
     /// # Assumptions
     ///
     /// - `q_block >= 1`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns the exact upper bound on `q_block`-sized tiles a single sequence can occupy,
+    ///   saturated to `u32::MAX`.
     pub fn max_q_blocks(longest: usize, total_queries: usize, q_block: usize) -> u32 {
         longest
             .min(total_queries)
@@ -79,37 +84,22 @@ impl PackedQueryGrid {
         ))
     }
 
-    /// Builds the cube partitioning, concrete launch cube count, and compaction flag for `specs`.
+    /// Builds the cube partitioning and optional compacted launch cube count for `specs`.
     pub(crate) fn into_cube_partitioning(
         self,
         specs: &DualContractSpecs,
         tiling: Levels,
         page_steps: Option<NonZeroUsize>,
         row_order: DualContractRowOrder,
-    ) -> (DualContractPartitioning, CubeCount, bool) {
-        match self {
-            Self::FromPartitioning => {
-                let partitioning = DualContractPartitioning::new(
-                    specs.space(),
-                    tiling,
-                    page_steps,
-                    DualContractPartitioning::ONE_CUBE_A_BOX,
-                    row_order,
-                );
-                let count = partitioning.as_tile().cube_count();
-                (partitioning, count, false)
-            }
-            Self::Compact(count) => (
-                DualContractPartitioning::compact_packed_rows(
-                    specs.space(),
-                    tiling,
-                    page_steps,
-                    row_order,
-                ),
-                count,
-                true,
-            ),
-        }
+    ) -> (DualContractPartitioning, Option<CubeCount>) {
+        let (compact, count) = match self {
+            Self::FromPartitioning => (false, None),
+            Self::Compact(count) => (true, Some(count)),
+        };
+        (
+            DualContractPartitioning::cube(specs.space(), tiling, page_steps, row_order, compact),
+            count,
+        )
     }
 }
 
@@ -135,7 +125,7 @@ mod tests {
     use cubek_std::band::BandVisibility;
     use cubek_std::devices;
 
-    use crate::prepare::dual_contract::specs::{DualContractCacheLayout, DualContractQueryLayout};
+    use super::super::specs::{DualContractCacheLayout, DualContractQueryLayout};
 
     fn base_specs() -> DualContractSpecs {
         let f16 = ElemType::Float(FloatKind::F16);
