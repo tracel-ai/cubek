@@ -102,8 +102,8 @@ pub trait MatmulLaunch: Debug {
         MatmulLayout::Row
     }
 
-    /// `out = lhs · rhs`, `lhs` laid as [`lhs_layout`](Self::lhs_layout) says, `rhs` laid as [`rhs_layout`](Self::rhs_layout)
-    /// says and `out` `m × n`.
+    /// `out = lhs · rhs`, `lhs` laid as [`lhs_layout`](Self::lhs_layout) says, `rhs` as
+    /// [`rhs_layout`](Self::rhs_layout) says and `out` `m × n`.
     ///
     /// # Errors
     ///

@@ -147,13 +147,15 @@ mod tests {
     use cubek_compose::{ContractMicrokernel, MicrokernelNode, PreparedLaunch};
     use cubek_std::devices;
 
-    /// The layer the tests share in `f32`, which most devices have no matrix instruction for.
+    /// The layer the tests share as the launcher prepares it, in `f32`, which most devices have no
+    /// matrix instruction for.
     fn on(operation: ConvolutionOperation) -> ConvProblem {
         ConvProblem::from(&Conv2dProblem {
             operation,
             element: Conv2dElement::F32,
             ..dense()
         })
+        .flattened_if_flattenable()
     }
 
     fn contracts_in_units(prepared: &PreparedLaunch) -> bool {

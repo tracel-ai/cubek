@@ -1,5 +1,6 @@
 use super::tensors::ConvOperands;
-use super::{ConvPhasing, ConvProblem, ConvTensors};
+use super::tensors::axes::Axis;
+use super::{ConvPhasing, ConvProblem, ConvRoles, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::{Boundary, Write};
 use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled};
@@ -69,6 +70,25 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
         .collect()
 }
 
+/// Whether `prepared`'s kernel walks the output of `roles` rows before columns although it is stored
+/// columns before rows, as a weight gradient is. The units' kernel contracts the transposed
+/// product instead, and walks it as it is stored.
+fn walks_against_storage(prepared: &PreparedLaunch, roles: &ConvRoles) -> bool {
+    let contracts_transposed = match prepared.blueprint().node_at(0) {
+        Some(MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node))) => {
+            node.microkernel.is_transposed()
+        }
+        _ => false,
+    };
+    roles.inner.out == roles.dimensions().m && !contracts_transposed
+}
+
+/// `axes`, one entry an axis of the output, its last two exchanged.
+fn exchange_last_two<T>(axes: &mut [T]) {
+    let last = axes.len() - 1;
+    axes.swap(last - 1, last);
+}
+
 impl ConvBinding {
     /// Whether `prepared`'s stage fill converts both inputs on the fly (e.g. `f32` to `tf32`).
     pub fn converts_inputs(prepared: &PreparedLaunch) -> bool {
@@ -134,7 +154,8 @@ impl ConvBinding {
     ///
     /// # Errors
     ///
-    /// A width the binding cannot serve one of the operands at.
+    /// A width the binding cannot serve one of the operands at, or a tiled output `prepared` walks
+    /// in another order than it is stored.
     pub fn bind(
         launcher: Launcher,
         operands: ConvOperands,
@@ -184,16 +205,23 @@ impl ConvBinding {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
-        let out = launcher.arg(operands.out, problem.elements.out);
-        let out_axes = roles.out_axes();
+        let mut out_axes = roles.out_axes();
+        let mut out_coordinates: Vec<_> = roles.out_coordinates().collect();
+        let mut out = operands.out;
+        if walks_against_storage(prepared, &roles) {
+            exchange_last_two(&mut out_axes);
+            exchange_last_two(&mut out_coordinates);
+            out = Axis::rewrite(out, |axes| exchange_last_two(axes))?;
+        }
+        let out = launcher.arg(out, problem.elements.out);
         let mut out = match phased {
             true => out.gathered(problem.phased_output_projection()),
             false => out.dimensions(&out_axes),
         }
         .vectorize(out_width)
         .build()?;
-        let masked: Vec<_> = roles
-            .out_coordinates()
+        let masked: Vec<_> = out_coordinates
+            .into_iter()
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
         out = match prepared.masks_out() && !out.spec().is_checked() {

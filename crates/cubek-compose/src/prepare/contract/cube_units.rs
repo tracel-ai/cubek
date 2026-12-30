@@ -198,7 +198,7 @@ impl<'a> UnitsTiles<'a> {
         })
     }
 
-    /// Bytes of a stage of `steps`. Its tiles cover it unpadded, so it takes what it would strided.
+    /// Bytes of a stage of `steps`, whose tiles take what its rows would: they cover it unpadded.
     fn stage_bytes(&self, hw: &Hardware, steps: &StageSteps) -> usize {
         let item = self.specs.work_item();
         self.block(steps).stage(self.specs).bytes(
@@ -418,6 +418,38 @@ mod tests {
     /// `[position, n]`, `f16` inputs summed into an `f32` output.
     struct HalfWeightGradient;
 
+    /// A 1D window over each channel alone, `[position, n]` out of `[position, tap, n]` and
+    /// `[tap, n]`.
+    struct Depthwise;
+
+    impl Composable for Depthwise {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            recorder.dims(&[(POSITION, 64), (N, 32), (TAP, 3)]);
+            let lhs = recorder.input(&[POSITION, TAP, N]);
+            recorder.set_windowed_projection_with(
+                lhs,
+                &[1],
+                &[1],
+                &[0],
+                WindowDirection::Forward,
+                false,
+            );
+            let rhs = recorder.input(&[TAP, N]);
+            let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[TAP]);
+            recorder.output(out);
+            for operand in [lhs, rhs, out] {
+                recorder.bind(
+                    OperandBindingSpec::plain(operand, F32)
+                        .with_placement(Placement {
+                            elem_alignment: ElemAlignment::dense_rows(32),
+                            start_bytes: 0,
+                        })
+                        .with_inner_dim(N),
+                );
+            }
+        }
+    }
+
     impl Composable for HalfWeightGradient {
         fn describe(&self, recorder: &mut CompositionRecorder) {
             recorder.dims(&[(POSITION, 64), (TAP, 3), (M, 32), (N, 32)]);
@@ -455,19 +487,21 @@ mod tests {
 
     fn prepared(
         hw: &Hardware,
+        problem: &impl Composable,
         settings: CubeUnitsMatmulMicrokernelSettings,
     ) -> Result<PreparedLaunch, Decline> {
         let scope = ScopeSettings::Cube(CubeCompositionSettings {
             contract: Some(CubeWindowedContractSettings::Units(settings)),
             ..CubeCompositionSettings::DEFAULT
         });
-        PreparedLaunch::prepare_composable(hw, &HalfWeightGradient, &scope)
+        PreparedLaunch::prepare_composable(hw, problem, &scope)
     }
 
     /// An `f16` input is read in lines no wider than those of the `f32` output it is lined with.
     #[test]
     fn an_input_lined_with_a_wider_output_takes_its_width() {
-        let launch = prepared(&devices::bare_h100(), SETTINGS).expect("a cube holds the setting");
+        let launch = prepared(&devices::bare_h100(), &HalfWeightGradient, SETTINGS)
+            .expect("a cube holds the setting");
         let [lhs, _, out] = launch
             .operand_widths()
             .expect("a contraction binds its widths");
@@ -476,12 +510,21 @@ mod tests {
     }
 
     #[test]
+    fn a_depthwise_contraction_is_declined() {
+        let declined = prepared(&devices::bare_h100(), &Depthwise, SETTINGS).err();
+        assert!(
+            matches!(declined, Some(Decline::Unserved { why }) if why.contains("depthwise")),
+            "{declined:?}"
+        );
+    }
+
+    #[test]
     fn a_setting_larger_than_a_cube_is_declined() {
         let settings = CubeUnitsMatmulMicrokernelSettings {
             planes: MatmulPlaneLayout::new(64, 64),
             ..SETTINGS
         };
-        let declined = prepared(&devices::bare_h100(), settings).err();
+        let declined = prepared(&devices::bare_h100(), &HalfWeightGradient, settings).err();
         assert!(
             matches!(declined, Some(Decline::CubePastDevice { .. })),
             "{declined:?}"
@@ -492,7 +535,7 @@ mod tests {
     fn a_stage_past_the_shared_memory_is_declined() {
         let mut hw = devices::bare_h100();
         devices::topology(&mut hw).max_shared_memory_size = 64;
-        let declined = prepared(&hw, SETTINGS).err();
+        let declined = prepared(&hw, &HalfWeightGradient, SETTINGS).err();
         assert!(
             matches!(declined, Some(Decline::SharedMemoryPastDevice { .. })),
             "{declined:?}"

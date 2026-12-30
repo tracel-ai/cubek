@@ -11,8 +11,10 @@ use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_std::Hardware;
 
 /// The routines a caller names, each at a setting or at the first of its own that serves. None
-/// measures: a caller that does races every
-/// [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate) the device lists.
+/// measures: a caller that does races the
+/// settings a device lists: every
+/// [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate), every
+/// [`CubeUnitsConvSettings`] and every [`SplitWeightGrad`](crate::kernels::tiled::SplitWeightGrad).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConvRoutineKind {
     /// `CubeStagedConvRoutine` at the setting named, or at the first of its unflattened settings
