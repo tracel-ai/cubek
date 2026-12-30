@@ -14,18 +14,19 @@ pub use kernels::{backward_data, backward_weight, forward};
 
 // Top-level launcher: the single public entry point.
 pub use launch::{
-    AcceleratedTileKind, ConvAlgorithm, ConvolutionArgs, ConvolutionInputs, SpatialExtent,
-    SpatialPosition, SpatialWindow, Strategy, TapCount, TapIndex, UnitStrategy, UnitTiling,
-    launch_ref,
+    ConvolutionArgs, ConvolutionInputs, SpatialExtent, SpatialPosition, SpatialWindow, Strategy,
+    TapCount, TapIndex, UnitStrategy, UnitTiling, launch_ref,
 };
 
-// The depthwise routine is its own entry point rather than a `ConvAlgorithm`: it shares no
-// blueprint with the accelerated routines, so there is nothing for `Strategy` to select.
+// The depthwise routine is its own entry point: it shares nothing with the routines a `Strategy`
+// selects.
 pub use kernels::forward::{
     DepthwiseStrategy, DepthwiseTensors, DepthwiseTiling, launch_depthwise,
 };
 
 pub use kernels::forward::{DirectTensors, launch_direct};
+
+pub use kernels::backward_weight::split::AcceleratedTileKind;
 
 pub use kernels::im2col::{Im2colTensors, launch_im2col};
 

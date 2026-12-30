@@ -1,16 +1,18 @@
 //! Plane-scope composition launch function ([`plane_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Semiring, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::MatmulOperands;
+use cubek_microkernel::map::plane::{PlaneCopyCastMicrokernel, PlaneMapMicrokernel};
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands};
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
+use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernel;
 use cubek_microkernel::row_reduce::{D, window_optional};
 use cubek_microkernel::row_store::OwnerLines;
 
@@ -19,10 +21,11 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    ContractMicrokernel, MapMicrokernel, MicrokernelNode, PlaneWindowContractNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::run_plane_split_keys_merge;
-use crate::routines::attention_backward::run_plane_attention_backward;
+use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
+use crate::routines::dual_contract_grad::execute_plane_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -85,6 +88,42 @@ pub fn plane_composition_kernel<
                     *microkernel,
                 );
             }
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneWindow(node)) => {
+                run_plane_window_contract::<E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneDualGrad(node)) => {
+                execute_plane_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
+                run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
+            }
+            MicrokernelNode::Map(MapMicrokernel::PlaneTileCast) => {
+                run_plane_tile_cast::<O::Served<E>>(operands, &served, &partitioning);
+            }
+            MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)) => {
+                run_plane_copy_cast::<O::Served<E>>(operands, &served, &aux0, &partitioning);
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneOnlineSoftmaxMerge(microkernel)) => {
+                execute_plane_online_softmax_merge::<EA, E, VO>(
+                    raw_outputs,
+                    &partitioning,
+                    *microkernel,
+                );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(_)) => {
+                run_plane_row_dot::<EA, O::Served<E>>(operands, &served, &partitioning);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
@@ -103,25 +142,99 @@ pub fn plane_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Attention(attention) => {
-                if let AttentionMicrokernel::PlaneSplitKeysMerge(merge) = *attention {
-                    run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
-                }
-            }
-            MicrokernelNode::AttentionBackward(node) => {
-                run_plane_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *node,
-                );
-            }
             _ => {}
         }
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_plane_map<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: PlaneMapMicrokernel,
+) {
+    let dim = comptime!(partitioning.space().dimension_at(0));
+    let param0 = operands.f32_scalar_at(0usize);
+    let param1 = operands.f32_scalar_at(1usize);
+    let seed0 = operands.u32_scalar(0usize);
+    let seed1 = operands.u32_scalar(1usize);
+    let seed2 = operands.u32_scalar(2usize);
+    let seed3 = operands.u32_scalar(3usize);
+    let o = served.tile();
+    for plane in partitioning {
+        microkernel.runtime().map_generate::<E>(
+            &plane,
+            &o.at(&plane),
+            dim,
+            param0,
+            param1,
+            seed0,
+            seed1,
+            seed2,
+            seed3,
+        );
+    }
+}
+
+#[cube]
+fn run_plane_tile_cast<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let packed = operands.input0_tile(partitioning);
+    let out = served.tile();
+    for plane in partitioning {
+        let mut dst = out.at(&plane);
+        dst.dequantize_from(&packed.at(&plane));
+    }
+}
+
+#[cube]
+fn run_plane_copy_cast<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    dst1: &ComptimeOption<Tile>,
+    partitioning: &Partitioning,
+) {
+    let src0 = operands.input0_tile(partitioning);
+    let src1 = operands.optional_input1_tile(partitioning);
+    let dst0 = served.tile();
+    for plane in partitioning {
+        PlaneCopyCastMicrokernel::copy_cast(&plane, &src0, &dst0, &src1, dst1);
+    }
+}
+
+#[cube]
+fn run_plane_row_dot<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let define!(Sum) = elem_type_of::<EA>();
+    run_plane_row_dot_typed::<Sum, D>(operands, served, partitioning);
+}
+
+#[cube]
+fn run_plane_row_dot_typed<Sum: Float, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let lhs = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    for plane in partitioning {
+        PlaneRowDotMicrokernel::row_dot::<Sum>(
+            &plane,
+            &out.at(&plane),
+            &lhs.at(&plane),
+            &rhs.at(&plane),
+        );
+    }
 }
 
 #[cube]
@@ -152,6 +265,69 @@ fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
         sum.mul(&a_scale)
             .mul(&b_scale)
             .consumed_by::<D>(served, &plane);
+    }
+}
+
+#[allow(
+    clippy::needless_range_loop,
+    reason = "each bounded dimension index reads its corresponding runtime extent scalar"
+)]
+#[cube]
+fn plane_in_bounds(
+    operands: &KernelOperands,
+    plane: &Region,
+    #[comptime] bounded_dims: Vec<Dimension>,
+) -> bool {
+    let mut inside = true;
+    #[unroll]
+    for i in 0..bounded_dims.len() {
+        let dimension = comptime!(bounded_dims[i]);
+        let extent = operands.u32_scalar(i) as usize;
+        inside = inside && plane.origin(dimension) < extent;
+    }
+    inside
+}
+
+#[cube]
+fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] node: PlaneWindowContractNode,
+) {
+    let define!(EO) = elem_type_of::<E>();
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    let bias: ComptimeOption<Tile> = match node.epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
+                operands.input2_tensor(),
+                partitioning,
+                node.bias_dims.clone(),
+            ))
+        }
+        ContractEpilogue::None => ComptimeOption::new_None(),
+    };
+
+    for plane in partitioning {
+        let inside = plane_in_bounds(operands, &plane, node.bounded_dims.clone());
+        if inside {
+            node.microkernel
+                .runtime()
+                .matmul(&plane, &input, &rhs, &out);
+        }
+        #[comptime]
+        match node.epilogue {
+            ContractEpilogue::BiasAdd { dim } => {
+                let epilogue = comptime!(BiasEpilogue::new(dim));
+                epilogue
+                    .runtime()
+                    .apply_plane_bias_in_registers::<EO>(&bias, &out, &plane, inside);
+            }
+            ContractEpilogue::None => {}
+        }
     }
 }
 

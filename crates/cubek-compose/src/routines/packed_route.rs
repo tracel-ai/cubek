@@ -2,7 +2,7 @@
 
 use cubecl::tile::Partitioning;
 use cubecl::{self as cubecl, prelude::*};
-use cubek_microkernel::attention::Q;
+use cubek_microkernel::dual_contract::Q;
 
 /// The `(sequence, q_block)` routed to a compact packed-query cube, or `valid == false` when this
 /// cube lies past the actual active tile count for the current `ends`.

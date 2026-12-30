@@ -46,10 +46,10 @@ cubek-test-utils = { path = "crates/cubek-test-utils", version = "0.4.0-pre.4", 
 # cubecl-environment = { path = "../cubecl/crates/cubecl-environment", default-features = false }
 # cubecl-ir = { path = "../cubecl/crates/cubecl-ir", default-features = false }
 ### For the main cubek branch. ###
-cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "7738ea8607d8843ddebb1a7f868b0f8bff6bb9eb", default-features = false }
-cubecl-common = { git = "https://github.com/tracel-ai/cubecl", rev = "7738ea8607d8843ddebb1a7f868b0f8bff6bb9eb", default-features = false }
-cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "7738ea8607d8843ddebb1a7f868b0f8bff6bb9eb", default-features = false }
-cubecl-ir = { git = "https://github.com/tracel-ai/cubecl", rev = "7738ea8607d8843ddebb1a7f868b0f8bff6bb9eb", default-features = false }
+cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "56c1012c571d1ffde8b9dbc95830aad55ef30b02", default-features = false }
+cubecl-common = { git = "https://github.com/tracel-ai/cubecl", rev = "56c1012c571d1ffde8b9dbc95830aad55ef30b02", default-features = false }
+cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "56c1012c571d1ffde8b9dbc95830aad55ef30b02", default-features = false }
+cubecl-ir = { git = "https://github.com/tracel-ai/cubecl", rev = "56c1012c571d1ffde8b9dbc95830aad55ef30b02", default-features = false }
 ### For releases ###
 # cubecl = { version = "=0.12.0-pre.4", default-features = false }
 # cubecl-common = { version = "=0.12.0-pre.4", default-features = false }
@@ -75,9 +75,6 @@ half = { version = "2.5", features = [
     "num-traits",
     "serde",
 ], default-features = false }
-num-traits = { version = "0.2.19", default-features = false, features = [
-    "libm",
-] } # libm is for no_std
 num-complex = "0.4.6"
 
 thiserror = { version = "2", default-features = false }

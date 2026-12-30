@@ -27,10 +27,11 @@ use cubek_std::value_element;
 pub const WORD: ElemType = ElemType::UInt(UIntKind::U32);
 
 /// What [`StoredTensor::of_quantized`] declines: a scheme with no block scales along the dimension
-/// its words run along, or with a coarser level of more than one scale.
+/// its words run along or with a coarser level that varies other than by row, and outer scales that
+/// disagree with it in number.
 pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::Unserved {
     why: "the packed routines read block scales along the dimension the words run along, under \
-          at most one scale for the whole tensor",
+          at most one scale for the whole tensor, or one for each of its rows",
 };
 
 /// What [`StoredTensor::of_quantized`] declines: a batch of matrices, or values stored other than
@@ -162,6 +163,11 @@ pub enum StoredRepr {
 /// An operand as a kernel reads it: floats under no scale ([`plain`](Self::plain)), 8-bit floats
 /// under contraction-constant scales, or packed words under block scales and optional outer scale.
 /// How a kernel reads it is answered by [`read`](Self::read).
+///
+/// # Assumptions
+///
+/// - Block scales in rows are rank 2, with an innermost stride of one and a constant row step.
+/// - Scales one a row lie a constant step apart.
 #[derive(Debug, Clone)]
 pub struct StoredTensor {
     pub(super) repr: StoredRepr,
@@ -335,8 +341,9 @@ impl StoredTensor {
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, on block
-    /// scales read as words that lie in tiles or under a window of rows, or on a non-4B-aligned
-    /// scale row pitch.
+    /// scales read as words that lie in tiles, under a window of rows or off a word, on a row
+    /// pitch of block scales that is not whole in the unit they are read in, or on outer scales
+    /// one a row that no one step reaches.
     pub fn bind(
         &self,
         launcher: &Launcher,
@@ -346,6 +353,44 @@ impl StoredTensor {
         outer: OuterScale,
     ) -> Result<TileTensorLaunch, Decline> {
         bind::bind(self, launcher, operand, width, scales, outer)
+    }
+
+    /// The matrix as one tile under `launcher`, packed along `K` and bound with the dimension across
+    /// it innermost: each line `width` values of `K`, under their block scales, each read alone.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or on a matrix
+    /// in tiles, one packed across `K` or one read through a window of its rows.
+    pub fn bind_along_k(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        outer: OuterScale,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_along_k(self, launcher, operand, width, outer)
+    }
+
+    /// The matrix as one tile under `launcher`, packed along `K`, each value of the tile a whole
+    /// word of its codes and each line `width` of them, under their block scales, each read alone.
+    ///
+    /// # Assumptions
+    ///
+    /// - `launcher`'s space and `operand` count `K` in the matrix's words.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or on a matrix
+    /// in tiles or one packed across `K`.
+    pub fn bind_whole_words(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        outer: OuterScale,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_whole_words(self, launcher, operand, width, outer)
     }
 
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
@@ -358,7 +403,8 @@ impl StoredTensor {
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses the scales as the routine prepared them.
+    /// [`Decline::Broken`] where the tile engine refuses the scales as the routine prepared them,
+    /// or no one step reaches them.
     pub fn bind_scales_along(
         &self,
         launcher: &Launcher,
@@ -375,7 +421,8 @@ impl StoredTensor {
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses to gather the scales.
+    /// [`Decline::Broken`] where the tile engine refuses to gather the scales, no one step
+    /// reaches them, or several rows share one.
     pub fn bind_scales_of_rows(
         &self,
         launcher: &Launcher,

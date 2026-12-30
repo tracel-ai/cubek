@@ -148,6 +148,32 @@ impl MatmulBlocks {
         Some(Self { packings, ..*self })
     }
 
+    /// This space with `K` counted in the words both packed inputs lie in, each word read whole and
+    /// each block scale alone ([`Packing::in_words`]): what a microkernel that multiplies a word of
+    /// codes by another at once plans on. `None` where an input is not packed in words along `K` of
+    /// as many values as the other's, in rows, under scales covering whole words.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`m`](Self::m) and [`n`](Self::n) are as they were, and [`k`](Self::k) is the words of a
+    ///   row.
+    pub fn in_words(&self) -> Option<Self> {
+        let (lhs, rhs) = (self.packings.lhs?, self.packings.rhs?);
+        let values_per_word = lhs.scheme.num_quants();
+        let alike = values_per_word == rhs.scheme.num_quants()
+            && [lhs, rhs].iter().all(|input| input.operand.lined() == K);
+        let packings = MatmulOperands {
+            lhs: Some(lhs.in_words()?),
+            rhs: Some(rhs.in_words()?),
+            ..self.packings
+        };
+        alike.then(|| Self {
+            packings,
+            k: self.k / values_per_word,
+            ..*self
+        })
+    }
+
     /// What one read of `operand` and of its scales brings: a float one's a value, no scales.
     pub fn operand(&self, operand: MatmulOperand) -> Operand {
         self.packings
@@ -428,8 +454,9 @@ pub enum MatmulDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::layout::tile_order;
-    use cubek_std::matmul_dimensions::{KI, MI, NI};
+    use cubek_std::matmul_dimensions::{KB, KI, MI, NI};
 
     /// The NVFP4 packing a tile-order operand carries, packed down `k`.
     fn nvfp4() -> Option<Packing> {
@@ -464,6 +491,53 @@ mod tests {
             out: None,
         });
         assert_eq!(both.scaled_dimensions(), [MI, KI, KI, NI]);
+    }
+
+    /// Signed 8-bit integers of an input over `dimensions`, packed along `K` under blocks of 32.
+    fn integers(dimensions: [Dimension; 2]) -> Option<Packing> {
+        let block = [32, 1];
+        let (store, block) = match dimensions[0] == K {
+            true => (QuantStore::PackedU32(1), &block[..]),
+            false => (QuantStore::PackedU32(0), &block[..1]),
+        };
+        let scales = BlockScale::per_block(block, ScaleDtype::F16);
+        let scheme = QuantScheme::new(QuantValue::Q8S, store).with_levels([scales]);
+        Some(Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions)?,
+            scheme,
+        })
+    }
+
+    /// Two inputs of four values a word have a space in words, of a quarter of the values of `K`
+    /// and as many blocks.
+    #[test]
+    fn a_product_of_words_counts_k_in_them() {
+        let values = blocks(MatmulOperands {
+            lhs: integers([M, K]),
+            rhs: integers([K, N]),
+            out: None,
+        });
+        let words = values.in_words().expect("both lie in words along K");
+        assert_eq!((words.m, words.n, words.k), (33, 4096, 1024));
+        assert_eq!(words.dimensions(K), [(KB, 128), (KI, 8)]);
+        assert_eq!(values.dimensions(K), [(KB, 128), (KI, 32)]);
+    }
+
+    /// A float input lies in no words of codes, and words of eight values are not multiplied by
+    /// words of four.
+    #[test]
+    fn inputs_whose_words_do_not_match_have_no_space_in_words() {
+        let float_lhs = blocks(MatmulOperands {
+            rhs: integers([K, N]),
+            ..MatmulOperands::all(None)
+        });
+        assert_eq!(float_lhs.in_words(), None);
+        let narrower_rhs = blocks(MatmulOperands {
+            lhs: integers([M, K]),
+            rhs: nvfp4(),
+            out: None,
+        });
+        assert_eq!(narrower_rhs.in_words(), None);
     }
 
     #[test]

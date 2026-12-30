@@ -1,8 +1,8 @@
 //! The workspace sizes a process has worked out ([`WorkspaceSizer`]).
 
 use crate::kernels::{
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
-    MatmulWorkspaceBytes,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
+    MatmulKey, MatmulWorkspaceBytes,
 };
 use cubecl::ir::{DeviceProperties, TargetProperties};
 use cubecl_environment::sync::{Arc, Mutex};
@@ -42,9 +42,10 @@ impl WorkspaceSizer {
             return sized;
         }
         let bytes = key.to_problem(hw).and_then(|problem| {
-            let staged = HypercubeLastArrivalMatmulRoutine::max_workspace_bytes(hw, &problem);
+            let staged =
+                HypercubeLastArrivalMatmulRoutineSettings::max_workspace_bytes(hw, &problem);
             let shuffle =
-                HypercubeShuffleLastArrivalMatmulRoutine::max_workspace_bytes(hw, &problem);
+                HypercubeShuffleLastArrivalMatmulRoutineSettings::max_workspace_bytes(hw, &problem);
             match (staged, shuffle) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),

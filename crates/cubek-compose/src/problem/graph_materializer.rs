@@ -6,9 +6,11 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Semiring, Space};
 use cubek_std::algebra::Algebra;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{
+    OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId, WindowDirection,
+};
 
-use super::{MapOp, ProblemComposition};
+use super::{DomainTransformKind, MapOp, ProblemComposition};
 
 /// Materializes a [`ProblemComposition`] and its paired [`OperandBindingSpec`] list from a single
 /// [`Composable::describe`](super::Composable::describe) pass.
@@ -82,6 +84,8 @@ impl GraphMaterializer {
         stride_counts: &[usize],
         dilation_counts: &[usize],
         padding_counts: &[usize],
+        direction: WindowDirection,
+        is_phased: bool,
     ) {
         self.composition_mut().set_projection(
             id,
@@ -89,6 +93,24 @@ impl GraphMaterializer {
                 stride_counts: stride_counts.to_vec(),
                 dilation_counts: dilation_counts.to_vec(),
                 padding_counts: padding_counts.to_vec(),
+                direction,
+                is_phased,
+            },
+        );
+    }
+
+    /// Records a resampled projection for operand `id` from slice parameters.
+    pub fn record_resampled_projection(
+        &mut self,
+        id: TensorId,
+        mode: ResampleMode,
+        axes: &[ResampleAxis],
+    ) {
+        self.composition_mut().set_projection(
+            id,
+            ProjectionKind::Resampled {
+                mode,
+                axes: axes.to_vec(),
             },
         );
     }
@@ -153,6 +175,28 @@ impl GraphMaterializer {
         dims: &[Dimension],
     ) -> TensorId {
         self.composition_mut().contract(lhs, rhs, semiring, dims)
+    }
+
+    /// Appends a single-output irreducible domain transform node.
+    pub fn record_domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> TensorId {
+        self.composition_mut()
+            .domain_transform(kind, inputs, out_dims)
+    }
+
+    /// Appends a two-output irreducible domain transform node.
+    pub fn record_domain_transform_pair(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> (TensorId, TensorId) {
+        self.composition_mut()
+            .domain_transform_pair(kind, inputs, out_dims)
     }
 
     /// Marks `id` as an external output.

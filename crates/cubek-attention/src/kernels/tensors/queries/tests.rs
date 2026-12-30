@@ -124,15 +124,15 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         ..CubeStagedAttentionRoutineSettings::DEFAULT
     };
     let hypercube_multi_query = HypercubeLastArrivalShuffleAttentionRoutineSettings {
-        microkernel: cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernelSettings {
-            cube: cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings {
-                plane: cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings {
+        microkernel: cubek_microkernel::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernelSettings {
+            cube: cubek_microkernel::dual_contract::cube::CubeUnstagedDualContractMicrokernelSettings {
+                plane: cubek_microkernel::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings {
                     seq_q: NonZeroUsize::new(4).unwrap(),
                     units_per_key: NonZeroUsize::new(32).unwrap(),
                     keys_in_flight: NonZeroUsize::new(2).unwrap(),
                 },
                 planes_along_keys: NonZeroUsize::new(2).unwrap(),
-                ..cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+                ..cubek_microkernel::dual_contract::cube::CubeUnstagedDualContractMicrokernelSettings::DEFAULT
             },
         },
         cubes_along_keys: NonZeroUsize::new(4).unwrap(),
@@ -503,7 +503,7 @@ fn a_length_past_the_keys_attends_the_keys() {
     let client: Client = cubecl::test_device().client();
     let cache_shape = [1, KV_HEAD_COUNT, KEY_COUNT, HEAD_DIM];
     let cases = [
-        (1, AttentionVisibility::Attended),
+        (1, AttentionVisibility::All),
         (
             5,
             AttentionVisibility::new(true, None, QueryPlacement::Last),
@@ -539,7 +539,7 @@ fn a_page_past_the_pool_reads_its_last_page() {
     const PAGE_PAST_THE_POOL: u32 = 100 * POOL_PAGE_COUNT as u32;
     let client: Client = cubecl::test_device().client();
     let pool_shape = [POOL_PAGE_COUNT, KV_HEAD_COUNT, PAGE_KEY_COUNT, HEAD_DIM];
-    let cases = [AttentionVisibility::Attended];
+    let cases = [AttentionVisibility::All];
     assert_past_reads_as_within(&every_launch(), &cases, |launch, visibility, past| {
         let mut table: Vec<u32> = (0..POOL_PAGE_COUNT as u32).collect();
         if past {
@@ -622,7 +622,7 @@ fn launch_listed(
         query: random(&[1, HEAD_COUNT, 1, HEAD_DIM], 1),
         lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     written(&client, launch, queries, kv, scoring)
 }
 
@@ -640,7 +640,7 @@ fn query_ends_past_the_queries_read_the_queries_there_are() {
     let launches = [AttentionKernel::CubeStaged, AttentionKernel::CubeShuffle]
         .map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)));
     let cases = [
-        AttentionVisibility::Attended,
+        AttentionVisibility::All,
         AttentionVisibility::new(true, None, QueryPlacement::Last),
     ];
     assert_past_reads_as_within(&launches, &cases, |launch, visibility, past| {

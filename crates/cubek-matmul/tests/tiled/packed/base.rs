@@ -25,6 +25,7 @@ use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
+use half::f16;
 
 use crate::tiled::upload;
 
@@ -51,6 +52,8 @@ const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFormat {
     Q8,
+    /// [`Q8`](Self::Q8), its block scales in `f16`.
+    Q8HalfScales,
     Q8F,
     Q4,
     Q4F,
@@ -93,6 +96,8 @@ impl PackedFormat {
         };
         match self {
             Self::Q8 => blocks_of_32(QuantValue::Q8S),
+            Self::Q8HalfScales => blocks_of_32(QuantValue::Q8S)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::F16)]),
             Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
             Self::Q4F => blocks_of_32(QuantValue::Q4F),
@@ -170,7 +175,7 @@ impl PackedSlabs {
         Self::pitched(client, spec, None)
     }
 
-    /// [`new`](Self::new) with each row of block scales stored in `pitch_bytes` bytes, as an
+    /// [`new`](Self::new) with each row of scales stored in `pitch_bytes` bytes, as an
     /// allocator that rounds row pitches lays them.
     pub(crate) fn pitched(
         client: &Client,
@@ -192,7 +197,7 @@ impl PackedSlabs {
             pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
-            .map(|scales| upload(client, &[scales.len(), 1], &scales));
+            .map(|scales| scale_column(client, &scales, pitch_bytes));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::from_handle(quantized.handle),
@@ -559,6 +564,21 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
+/// `scales`, one a row, in a column whose rows an allocator laid `pitch_bytes` apart.
+pub(crate) fn scale_column(
+    client: &Client,
+    scales: &[f32],
+    pitch_bytes: Option<usize>,
+) -> PlainTensor {
+    let step = pitch_bytes.map_or(1, |pitch| pitch / size_of::<f32>());
+    assert!(step > 0, "a row pitch holds its scale");
+    let mut padded = vec![f32::NAN; scales.len() * step];
+    for (row, &scale) in scales.iter().enumerate() {
+        padded[row * step] = scale;
+    }
+    upload(client, &[padded.len(), 1], &padded).viewed(Metadata::new([scales.len(), 1], [step, 1]))
+}
+
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
 fn stored_scales(
     client: &Client,
@@ -572,13 +592,16 @@ fn stored_scales(
         return scales;
     }
     let host = HostData::from_tensor_handle(client, scales, HostDataType::F32);
-    let byte = |scale: f32| match stored {
-        ScaleDtype::UE4M3 => e4m3::from_f32(scale).to_bits(),
-        ScaleDtype::UE8M0 => ue8m0::from_f32(scale).to_bits(),
-        other => panic!("only `f32`, `ue4m3` and `ue8m0` scales are built here, not {other:?}"),
+    let stored_bytes = |scale: f32| match stored {
+        ScaleDtype::UE4M3 => vec![e4m3::from_f32(scale).to_bits()],
+        ScaleDtype::UE8M0 => vec![ue8m0::from_f32(scale).to_bits()],
+        ScaleDtype::F16 => f16::from_f32(scale).to_le_bytes().to_vec(),
+        other => {
+            panic!("only `f32`, `f16`, `ue4m3` and `ue8m0` scales are built here, not {other:?}")
+        }
     };
     let bytes: Vec<u8> = (0..rows * blocks)
-        .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
+        .flat_map(|i| stored_bytes(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
     let Some(pitch) = pitch_bytes else {
         return TensorHandle::new_contiguous(

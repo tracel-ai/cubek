@@ -7,7 +7,7 @@ pub enum ConvFlatten {
     /// One by one: a forward's row tile holds part of one output row of one image, and a weight
     /// backward walks its contraction a row at a time.
     Unflattened,
-    /// Flattened into one dimension, [`P`](crate::kernels::tiled::P): a forward's row tile spans
+    /// Flattened into one dimension, `P`: a forward's row tile spans
     /// output rows and images, which fills it on small maps, and a weight backward's contraction
     /// runs in whole steps.
     Flattened,

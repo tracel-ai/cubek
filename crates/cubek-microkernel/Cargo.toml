@@ -18,25 +18,28 @@ std = ["cubecl/std", "cubek-std/std"]
 
 # Cross-cube last-arrival synchronization gate.
 arrival = []
+# Codebook-packed step readers with optional QJL residual decoding.
+codebook = []
 # A family's microkernels, each usable without the next one's.
 matmul = []
-attention = ["matmul", "split-keys-merge"]
-attention-backward = ["attention"]
-random = []
-# How the cubes of a split-keys attention merge their partial rows.
-split-keys-merge = ["arrival"]
+# Online-softmax partial-state merge across planes and cubes.
+online-softmax-merge = ["arrival"]
+# Bridged dual-contraction microkernels (streaming online-softmax dual contraction).
+dual-contract = ["matmul", "codebook", "online-softmax-merge"]
+# Recomputed-probability adjoint dual-contraction microkernels.
+dual-contract-grad = ["dual-contract"]
 reduce = ["arrival"]
+radix-top-k = ["arrival", "reduce"]
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
 cpu-reference = ["reduce"]
 zero = []
-swiglu = ["row-store", "dep:half"]
 map = ["row-store"]
 row-reduce = ["map", "row-store"]
-interpolate = []
 window-reduce = []
+fft = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
-row-store = []
+row-store = ["dep:half"]
 # Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel
 # its routine prepared. Only dev-dependencies turn it on.
 testing = []
@@ -45,6 +48,7 @@ testing = []
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
+cubecl-common = { workspace = true }
 half = { workspace = true, optional = true }
 serde = { workspace = true }
 

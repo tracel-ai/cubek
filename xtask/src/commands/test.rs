@@ -40,15 +40,15 @@ pub(crate) fn handle_command(
             &format!("Test on backend {backend:?}"),
         )?;
 
-        // The random family's accuracy tests live with its microkernels, which no crate above
-        // runs, behind a feature off by default: its unit tests alone, the family alone.
-        let random = format!("std,random,{backend}");
+        // The map family's PRNG and procedural-filter unit tests live with its microkernels,
+        // behind a feature off by default: its unit tests alone, the family alone.
+        let map = format!("std,map,{backend}");
         build_helpers::custom_crates_tests(
             vec!["cubek-microkernel"],
-            vec!["--lib", "--no-default-features", "--features", &random],
+            vec!["--lib", "--no-default-features", "--features", &map],
             None,
             None,
-            &format!("Test cubek-microkernel's random family, backend {backend:?}"),
+            &format!("Test cubek-microkernel's map family, backend {backend:?}"),
         )?;
 
         // The seam: cubek-matmul must build and pass with either architecture alone, or the
