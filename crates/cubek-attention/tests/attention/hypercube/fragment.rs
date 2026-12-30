@@ -326,3 +326,75 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
     });
     reused.check(reused.at(reused_settings, &[SKEWED_PAGED_FP8]));
 }
+
+/// Multi-query causal paged FP8 KV attention (`seq_q = 64`, `seq_kv = 193`, `8:2` GQA,
+/// `head_dim = 64`, `page_size = 64`) matches the host for the single-buffered `(2, 2)` and
+/// `(2, 4)` register-held-query swizzled boxes under both `CubeStaged` and
+/// `HypercubeLastArrivalFragment` (including consecutive launches reusing one workspace).
+#[test]
+fn multi_query_last_arrival_and_single_buffered_held_query_match_host() {
+    const CAUSAL_PAGED_FP8_D64: AttentionCase = AttentionCase {
+        batch: 1,
+        heads: 8,
+        kv_heads: 2,
+        seq_q: 64,
+        seq_kv: 193,
+        head_dim: 64,
+        val_dim: 64,
+        visibility: AttentionVisibility::Causal {
+            anchor: cubek_std::band::BandAnchor::Last,
+        },
+        keys: FloatKind::E4M3,
+        values: FloatKind::E4M3,
+        page_size: NonZeroUsize::new(64),
+        lengths: None,
+        ..DECODE_WIDE
+    };
+    let is_multi_query_held =
+        |cube: &cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings| {
+            cube.plane.query == LhsHolder::Registers
+                && cube.plane.seq_q.get() == 2
+                && matches!(cube.plane.seq_kv.get(), 2 | 4)
+                && cube.pipelining.in_flight_stage_count.get() == 1
+                && cube.layout == StageLayout::SwizzledBlocks
+                && matches!(
+                    (cube.heads.get(), cube.planes_along_queries.get()),
+                    (4, 1) | (2, 2)
+                )
+        };
+
+    let staged = Forward::new(AttentionKernel::CubeStaged);
+    let staged_settings: Vec<_> = staged
+        .settings()
+        .into_iter()
+        .filter(|settings| {
+            matches!(
+                settings,
+                AttentionRoutineSettings::CubeStaged(settings)
+                    if settings.queries == QueryOrder::LastFirst
+                        && is_multi_query_held(&settings.microkernel)
+            )
+        })
+        .collect();
+    assert!(!staged_settings.is_empty());
+    staged.check(staged.at(staged_settings, &[CAUSAL_PAGED_FP8_D64]));
+
+    let last_arrival = Forward::new(AttentionKernel::HypercubeLastArrivalFragment);
+    let last_arrival_settings: Vec<_> = last_arrival
+        .settings()
+        .into_iter()
+        .filter(|settings| {
+            matches!(
+                settings,
+                AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
+                    if is_multi_query_held(&settings.microkernel.cube)
+                        && matches!(settings.cubes_along_keys.get(), 2 | 4 | 8)
+            )
+        })
+        .collect();
+    assert!(!last_arrival_settings.is_empty());
+    last_arrival.check(last_arrival.at(last_arrival_settings.iter().copied(), &[CAUSAL_PAGED_FP8_D64]));
+
+    let reused = Forward::on_one_workspace(AttentionKernel::HypercubeLastArrivalFragment, 2);
+    reused.check(reused.at(last_arrival_settings.into_iter().take(1), &[CAUSAL_PAGED_FP8_D64]));
+}
