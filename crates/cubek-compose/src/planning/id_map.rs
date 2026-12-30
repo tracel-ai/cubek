@@ -54,9 +54,7 @@ impl<V> IdMap<V> {
     pub fn insert(&mut self, id: usize, value: V) -> Option<V> {
         if let Some(slot) = self.inline.get_mut(id) {
             let previous = slot.replace(value);
-            if previous.is_none() {
-                self.len += 1;
-            }
+            self.len += usize::from(previous.is_none());
             return previous;
         }
         if let Some((_, existing)) = self.overflow.iter_mut().find(|(key, _)| *key == id) {

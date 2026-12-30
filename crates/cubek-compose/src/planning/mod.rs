@@ -22,6 +22,6 @@ pub use ir::{
     ReduceMicrokernel, RegionEpilogue, UnitDualContractGradKind, UnitDualContractGradNode,
     UnitDualContractNode,
 };
-pub use node::{ProblemCompositionParts, ProblemNode};
+pub use node::{ContractProblemRef, ProblemCompositionParts, ProblemNode, ReduceProblemRef};
 pub use stage::StageProblem;
 pub use stage_plan::StagePlan;

@@ -3,8 +3,8 @@
 
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, UIntKind};
+use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
-use cubecl::tile::{Levels, Partitioning, Space};
 use cubek_microkernel::radix_top_k::RadixTopKWorkItem;
 use cubek_microkernel::radix_top_k::cube::{
     CubeRadixTopKMicrokernel, CubeRadixTopKMicrokernelSettings,
@@ -16,17 +16,17 @@ use cubek_microkernel::reduce::{BATCH, PARTIALS, REDUCED, ReduceWrites, SLOTS};
 use cubek_std::Hardware;
 use cubek_std::algebra::{Algebra, NanOrder, TopKOrder};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
-use cubek_std::operand::TensorId;
+use cubek_std::operand::{OperandBindingSpec, TensorId};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MicrokernelNode, ReduceMicrokernel, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::reduce::ReducePreparer;
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
-use crate::problem::ElementaryProblem;
 use crate::settings::{CubeCompositionSettings, HypercubeCompositionSettings};
 
 /// Largest static `k` served by register-resident top-`k` carriers before `Auto` routes to radix
@@ -80,18 +80,13 @@ pub struct RadixTopKSpecs {
 impl RadixTopKSpecs {
     /// Returns whether `stage` declares a standalone selection node with `runtime_k_input`.
     pub fn has_runtime_k(stage: &StagePlan) -> bool {
-        matches!(
-            stage.problem.nodes(),
-            [node]
-                if matches!(
-                    node.problem,
-                    ElementaryProblem::Reduce {
-                        algebra: Algebra::TopK | Algebra::ArgTopK,
-                        runtime_k_input: Some(_),
-                        ..
-                    }
-                )
-        )
+        stage.problem.sole_node().is_some_and(|node| {
+            node.problem.is_selection()
+                && node
+                    .problem
+                    .as_reduce()
+                    .is_some_and(|reduce| reduce.runtime_k_input.is_some())
+        })
     }
 
     /// Extracts a standalone single-axis top-`k` selection specification from `stage`.
@@ -103,66 +98,35 @@ impl RadixTopKSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_SELECTION)?;
-        let ElementaryProblem::Reduce {
-            algebra,
-            dims,
-            runtime_k_input,
-        } = &node.problem
-        else {
-            return Err(Decline::Unserved {
+        let reduce = node
+            .problem
+            .as_reduce()
+            .filter(|_| node.problem.is_selection())
+            .ok_or(Decline::Unserved {
                 why: UNSUPPORTED_SELECTION,
-            });
-        };
-        if !matches!(algebra, Algebra::TopK | Algebra::ArgTopK) {
-            return Err(Decline::Unserved {
+            })?;
+        let [reduce_dim] = <[cubecl::tile::Dimension; 1]>::try_from(reduce.dims).map_err(|_| {
+            Decline::Unserved {
                 why: UNSUPPORTED_SELECTION,
-            });
-        }
-        let [reduce_dim] = *dims.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SELECTION,
-            });
-        };
-        let Some(&input_id) = node.inputs.first() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SELECTION,
-            });
-        };
+            }
+        })?;
+        let &input_id = node.inputs.first().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_SELECTION,
+        })?;
         if stage.problem.outputs() != node.outputs.as_slice() {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_SELECTION,
             });
         }
-        validate_runtime_k(extractor, *runtime_k_input)?;
+        validate_runtime_k(extractor, reduce.runtime_k_input)?;
 
         let input_op = extractor.extract_operand(input_id, UNSUPPORTED_SELECTION)?;
         let input_binding = input_op.binding_or(UNSUPPORTED_SELECTION)?;
-        let (out_id, maybe_idx_id) = match *node.outputs.as_slice() {
-            [out_id] => (out_id, None),
-            [val_id, idx_id] => (val_id, Some(idx_id)),
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_SELECTION,
-                });
-            }
-        };
+        let (out_id, maybe_idx_id) = split_selection_outputs(&node.outputs)?;
         let out_op = extractor.extract_operand(out_id, UNSUPPORTED_SELECTION)?;
         let out_binding = out_op.binding_or(UNSUPPORTED_SELECTION)?;
-        let (writes, index_elem, idx_tiled) = match (algebra, maybe_idx_id) {
-            (_, Some(idx_id)) => {
-                let idx_binding = extractor
-                    .extract_operand(idx_id, UNSUPPORTED_SELECTION)?
-                    .binding_or(UNSUPPORTED_SELECTION)?;
-                (
-                    ReduceWrites::Both,
-                    idx_binding.storage_elem,
-                    idx_binding.is_tiled,
-                )
-            }
-            (Algebra::TopK, None) => (ReduceWrites::Values, ElemType::UInt(UIntKind::U32), false),
-            (Algebra::ArgTopK, None) => (ReduceWrites::Indices, out_binding.storage_elem, false),
-            _ => unreachable!("algebra checked above"),
-        };
+        let (writes, index_elem, idx_tiled) =
+            resolve_selection_writes(extractor, reduce.algebra, out_binding, maybe_idx_id)?;
 
         let space = stage.problem.space();
         let slot_count = out_op
@@ -190,11 +154,13 @@ impl RadixTopKSpecs {
             input_elem: input_binding.storage_elem,
             out_elem: out_binding.storage_elem,
             index_elem,
-            has_runtime_k: runtime_k_input.is_some(),
+            has_runtime_k: reduce.runtime_k_input.is_some(),
             has_tiled_operand: input_binding.is_tiled || out_binding.is_tiled || idx_tiled,
         })
     }
+}
 
+impl RadixTopKSpecs {
     fn work_item(&self, order: TopKOrder, nan_order: NanOrder) -> RadixTopKWorkItem {
         RadixTopKWorkItem {
             input_elem: self.input_elem,
@@ -211,31 +177,43 @@ impl RadixTopKSpecs {
     }
 }
 
+/// Hardware admission summary for cube and hypercube radix top-`k` selection microkernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadixTopKSupport {
+    /// Whether [`CubeRadixTopKMicrokernel`] admits the stage with default cube settings.
+    pub cube: bool,
+    /// Whether [`HypercubeRadixTopKMicrokernel`] admits the stage with default hypercube settings.
+    pub hypercube: bool,
+}
+
 /// Behavior struct preparing cube- and hypercube-scope radix top-`k` selection stages directly
 /// from graph structure.
 pub struct RadixTopKPreparer;
 
 impl RadixTopKPreparer {
-    /// Returns whether `stage` can be served by [`CubeRadixTopKMicrokernel`] on `hw` with default
-    /// cube settings.
-    pub fn supports_cube(hw: &Hardware, stage: &StagePlan) -> bool {
-        admitted_default_item(hw, stage).is_some_and(|item| {
-            CubeRadixTopKMicrokernel::best(hw, &item, &CubeRadixTopKMicrokernelSettings::DEFAULT)
-                .is_ok()
-        })
-    }
-
-    /// Returns whether `stage` can be served by [`HypercubeRadixTopKMicrokernel`] on `hw` with
-    /// default hypercube settings.
-    pub fn supports_hypercube(hw: &Hardware, stage: &StagePlan) -> bool {
-        admitted_default_item(hw, stage).is_some_and(|item| {
-            HypercubeRadixTopKMicrokernel::best(
+    /// Returns whether `stage` is admitted by cube and hypercube radix top-`k` microkernels on
+    /// `hw` with default settings.
+    pub fn supports(hw: &Hardware, stage: &StagePlan) -> RadixTopKSupport {
+        let Some(item) = admitted_default_item(hw, stage) else {
+            return RadixTopKSupport {
+                cube: false,
+                hypercube: false,
+            };
+        };
+        RadixTopKSupport {
+            cube: CubeRadixTopKMicrokernel::best(
+                hw,
+                &item,
+                &CubeRadixTopKMicrokernelSettings::DEFAULT,
+            )
+            .is_ok(),
+            hypercube: HypercubeRadixTopKMicrokernel::best(
                 hw,
                 &item,
                 &HypercubeRadixTopKMicrokernelSettings::DEFAULT,
             )
-            .is_ok()
-        })
+            .is_ok(),
+        }
     }
 
     /// Prepares a cube-scope 256-bin radix-histogram top-`k` stage on `hw`.
@@ -262,12 +240,15 @@ impl RadixTopKPreparer {
             ..CubeRadixTopKMicrokernelSettings::DEFAULT
         };
         let microkernel = CubeRadixTopKMicrokernel::best(hw, &item, &mk_settings)?;
-        let space = Space::new(&[
-            (BATCH, specs.row_count),
-            (REDUCED, specs.reduced_count),
-            (SLOTS, specs.slot_count),
-        ]);
-        let levels = Levels::leaf(&[(BATCH, 1)]).cubes(&[BATCH]).build();
+        let partitioning = StageExtractor::cube_partitioning(
+            Space::new(&[
+                (BATCH, specs.row_count),
+                (REDUCED, specs.reduced_count),
+                (SLOTS, specs.slot_count),
+            ]),
+            &[(BATCH, 1)],
+            &[BATCH],
+        );
         let shared_memory = microkernel.shared_memory_bytes();
         StageExtractor::new(stage).finalize_stage(
             hw,
@@ -275,7 +256,7 @@ impl RadixTopKPreparer {
             include_estimate,
             StageLaunch {
                 scope: Scope::Cube,
-                partitioning: Partitioning::new(space, levels),
+                partitioning,
                 resources: CubeResources {
                     plane_width: microkernel.units_count(),
                     shared_memory,
@@ -333,15 +314,16 @@ impl RadixTopKPreparer {
             .max(1);
         let part_count = specs.reduced_count.div_ceil(part).max(1);
         let partial_count = part_count.saturating_mul(specs.slot_count);
-        let space = Space::new(&[
-            (BATCH, specs.row_count),
-            (REDUCED, specs.reduced_count),
-            (SLOTS, specs.slot_count),
-            (PARTIALS, partial_count),
-        ]);
-        let levels = Levels::leaf(&[(BATCH, 1), (REDUCED, part)])
-            .cubes(&[REDUCED, BATCH])
-            .build();
+        let partitioning = StageExtractor::cube_partitioning(
+            Space::new(&[
+                (BATCH, specs.row_count),
+                (REDUCED, specs.reduced_count),
+                (SLOTS, specs.slot_count),
+                (PARTIALS, partial_count),
+            ]),
+            &[(BATCH, 1), (REDUCED, part)],
+            &[REDUCED, BATCH],
+        );
 
         let value_count = specs.row_count.saturating_mul(partial_count);
         let index_count = value_count;
@@ -360,7 +342,7 @@ impl RadixTopKPreparer {
             include_estimate,
             StageLaunch {
                 scope: Scope::Hypercube,
-                partitioning: Partitioning::new(space, levels),
+                partitioning,
                 resources: CubeResources {
                     plane_width: units_count,
                     shared_memory,
@@ -385,16 +367,48 @@ impl RadixTopKPreparer {
                 ));
             },
         )?;
-        match workspace {
-            WorkspacePolicy::Absent => Err(Decline::Unserved {
-                why: WRITES_NO_PARTIALS,
-            }),
-            WorkspacePolicy::Unbounded => Ok(prepared),
-            WorkspacePolicy::Bounded(budget) if budget.holds(&layout) => Ok(prepared),
-            WorkspacePolicy::Bounded(_) => Err(Decline::Unserved {
-                why: PARTIALS_TOO_SHORT,
-            }),
-        }
+        ReducePreparer::check_workspace_policy(
+            workspace,
+            &layout,
+            WRITES_NO_PARTIALS,
+            PARTIALS_TOO_SHORT,
+        )?;
+        Ok(prepared)
+    }
+}
+
+fn split_selection_outputs(outputs: &[TensorId]) -> Result<(TensorId, Option<TensorId>), Decline> {
+    match *outputs {
+        [out_id] => Ok((out_id, None)),
+        [val_id, idx_id] => Ok((val_id, Some(idx_id))),
+        _ => Err(Decline::Unserved {
+            why: UNSUPPORTED_SELECTION,
+        }),
+    }
+}
+
+fn resolve_selection_writes(
+    extractor: StageExtractor<'_>,
+    algebra: Algebra,
+    out_binding: &OperandBindingSpec,
+    maybe_idx_id: Option<TensorId>,
+) -> Result<(ReduceWrites, ElemType, bool), Decline> {
+    if let Some(idx_id) = maybe_idx_id {
+        let idx_binding = extractor
+            .extract_operand(idx_id, UNSUPPORTED_SELECTION)?
+            .binding_or(UNSUPPORTED_SELECTION)?;
+        return Ok((
+            ReduceWrites::Both,
+            idx_binding.storage_elem,
+            idx_binding.is_tiled,
+        ));
+    }
+    match algebra {
+        Algebra::TopK => Ok((ReduceWrites::Values, ElemType::UInt(UIntKind::U32), false)),
+        Algebra::ArgTopK => Ok((ReduceWrites::Indices, out_binding.storage_elem, false)),
+        _ => Err(Decline::Unserved {
+            why: UNSUPPORTED_SELECTION,
+        }),
     }
 }
 
@@ -406,14 +420,7 @@ fn validate_runtime_k(
         return Ok(());
     };
     let k_op = extractor.extract_operand(k_id, UNSUPPORTED_SELECTION)?;
-    let k_binding = k_op.binding_or(INVALID_RUNTIME_K)?;
-    let elem = k_binding.storage_elem;
-    let is_int = !(elem.is_float() || elem.is_bool() || elem.is_complex());
-    if !k_op.spec.is_scalar || !is_int {
-        return Err(Decline::Unserved {
-            why: INVALID_RUNTIME_K,
-        });
-    }
+    k_op.require_scalar_int(INVALID_RUNTIME_K)?;
     Ok(())
 }
 
@@ -439,20 +446,25 @@ fn check_admission(hw: &Hardware, specs: &RadixTopKSpecs) -> Result<(), Decline>
             why: INDEXED_PAST_32_BITS,
         });
     }
-    if matches!(specs.writes, ReduceWrites::Indices | ReduceWrites::Both) {
-        if specs.index_elem.is_float() {
-            return Err(Decline::Unserved {
-                why: NON_INTEGER_INDEX_OUTPUT,
-            });
-        }
-        let last_index = specs.reduced_count.saturating_sub(1) as u128;
-        if let Some(max_index) = ReduceMicrokernel::integer_max_value(specs.index_elem)
-            && last_index > max_index
-        {
-            return Err(Decline::Unserved {
-                why: INDEX_OUTPUT_OVERFLOW,
-            });
-        }
+    check_index_output(specs)
+}
+
+fn check_index_output(specs: &RadixTopKSpecs) -> Result<(), Decline> {
+    if specs.writes == ReduceWrites::Values {
+        return Ok(());
+    }
+    if RowStorePreparer::require_float(specs.index_elem, NON_INTEGER_INDEX_OUTPUT).is_ok() {
+        return Err(Decline::Unserved {
+            why: NON_INTEGER_INDEX_OUTPUT,
+        });
+    }
+    let last_index = specs.reduced_count.saturating_sub(1) as u128;
+    if let Some(max_index) = ReduceMicrokernel::integer_max_value(specs.index_elem)
+        && last_index > max_index
+    {
+        return Err(Decline::Unserved {
+            why: INDEX_OUTPUT_OVERFLOW,
+        });
     }
     Ok(())
 }
@@ -463,15 +475,7 @@ fn check_numeric_usage(
     usage: TypeUsage,
     why: &'static str,
 ) -> Result<(), Decline> {
-    if elem.is_bool() || elem.is_complex() {
-        return Err(Decline::Unserved {
-            why: NON_NUMERIC_OPERAND,
-        });
-    }
-    if !hw.properties.features.type_usage(elem).contains(usage) {
-        return Err(Decline::Unserved { why });
-    }
-    Ok(())
+    ReducePreparer::check_numeric_usage(hw, elem, usage, NON_NUMERIC_OPERAND, why)
 }
 
 fn admitted_default_item(hw: &Hardware, stage: &StagePlan) -> Option<RadixTopKWorkItem> {
@@ -497,20 +501,25 @@ fn radix_staging(
         let bytes = ((specs.slot_count * elem_size) / scale).max(usize::from(scale > 1));
         GlobalStream::new(bytes as u64, slot_run * elem_size)
     };
-    let mut reads = vec![GlobalStream::new(
+    let partials =
+        is_hypercube.then(|| [slot_stream(input_size, 1), slot_stream(size_of::<u32>(), 1)]);
+    let reads: Vec<GlobalStream> = core::iter::once(GlobalStream::new(
         (read_elems * input_size) as u64,
         run * input_size,
-    )];
-    let mut writes = Vec::with_capacity(4);
-    if is_hypercube {
-        let partials = [slot_stream(input_size, 1), slot_stream(size_of::<u32>(), 1)];
-        reads.extend_from_slice(&partials);
-        writes.extend_from_slice(&partials);
-    }
-    writes.push(slot_stream(specs.out_elem.size().max(1), divisor));
-    if specs.writes == ReduceWrites::Both {
-        writes.push(slot_stream(specs.index_elem.size().max(1), divisor));
-    }
+    ))
+    .chain(partials.into_iter().flatten())
+    .collect();
+    let extra_idx = (specs.writes == ReduceWrites::Both)
+        .then(|| slot_stream(specs.index_elem.size().max(1), divisor));
+    let writes: Vec<GlobalStream> = partials
+        .into_iter()
+        .flatten()
+        .chain(core::iter::once(slot_stream(
+            specs.out_elem.size().max(1),
+            divisor,
+        )))
+        .chain(extra_idx)
+        .collect();
     let ops = read_elems + usize::from(is_hypercube) * specs.slot_count;
     RowStorePreparer::cube_staging(
         ops as f64,

@@ -25,14 +25,21 @@ use crate::planning::{
 use crate::routines::dual_contract::elem_type_of;
 
 #[cube]
-fn grad_visible_steps(
+fn grad_state<Sum: Float>(
     operands: &KernelOperands,
+    partitioning: &Partitioning,
     #[comptime] visibility: BandVisibility,
-) -> (VisibleSteps, f32) {
+    #[comptime] keys_first: bool,
+) -> (VisibleSteps, Tile, Sum) {
     let rows = operands.u32_scalar(0usize);
     let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-    (VisibleSteps::of_keys(steps_total, rows, visibility), scale)
+    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let bias = if keys_first {
+        visible.keys_first_bias::<Sum>(partitioning)
+    } else {
+        visible.bias::<Sum>(partitioning)
+    };
+    (visible, bias, Sum::cast_from(operands.f32_scalar()))
 }
 
 #[cube]
@@ -40,7 +47,8 @@ fn atomic_tile(
     slot: &mut ComptimeOption<Output<'static, f32>>,
     partitioning: &Partitioning,
 ) -> Tile {
-    slot.as_mut().unwrap().tile_mut(partitioning)
+    let output = slot.as_mut().unwrap();
+    output.tile_mut(partitioning)
 }
 
 /// Runs a unit-scope [`UnitDualContractGradNode`] (`RowGrad` or `ColGrad`).
@@ -94,11 +102,12 @@ fn execute_unit_row_grad<Sum: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, false);
+    let (seq_q, seq_kv) = comptime!((microkernel.seq_q(), microkernel.seq_kv()));
+    let runtime = microkernel.runtime();
     for unit in partitioning {
-        let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().row_grad::<Sum>(
+        let steps = visible.key_steps(&unit, seq_q, seq_kv);
+        runtime.row_grad::<Sum>(
             &unit,
             &lhs_grad.at(&unit),
             &row_dot.at(&unit),
@@ -110,7 +119,7 @@ fn execute_unit_row_grad<Sum: Float, D: ServedDestination>(
             &lse.at(&unit),
             &bias.at(&unit),
             steps,
-            Sum::cast_from(scale),
+            scale,
         );
     }
 }
@@ -131,11 +140,12 @@ fn execute_unit_col_grad<Sum: Float, D: ServedDestination>(
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
     let rhs0_grad = served.tile();
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.keys_first_bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, true);
+    let (seq_kv, seq_q) = comptime!((microkernel.seq_kv(), microkernel.seq_q()));
+    let runtime = microkernel.runtime();
     for unit in partitioning {
-        let steps = visible.query_steps(&unit, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().col_grad::<Sum>(
+        let steps = visible.query_steps(&unit, seq_kv, seq_q);
+        runtime.col_grad::<Sum>(
             &unit,
             &rhs0_grad.at(&unit),
             &rhs1_grad.at(&unit),
@@ -147,7 +157,7 @@ fn execute_unit_col_grad<Sum: Float, D: ServedDestination>(
             &row_dot.at(&unit),
             &bias.at(&unit),
             steps,
-            Sum::cast_from(scale),
+            scale,
         );
     }
 }
@@ -210,11 +220,12 @@ fn execute_plane_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, false);
+    let (seq_q, seq_kv) = comptime!((microkernel.seq_q(), microkernel.seq_kv()));
+    let runtime = microkernel.runtime();
     for plane in partitioning {
-        let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().row_grad::<Sum, Stage>(
+        let steps = visible.key_steps(&plane, seq_q, seq_kv);
+        runtime.row_grad::<Sum, Stage>(
             &plane,
             &lhs_grad.at(&plane),
             &row_dot.at(&plane),
@@ -226,7 +237,7 @@ fn execute_plane_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
             &lse.at(&plane),
             &bias.at(&plane),
             steps,
-            Sum::cast_from(scale),
+            scale,
             pipelining,
             planes,
         );
@@ -251,11 +262,12 @@ fn execute_plane_col_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
     let rhs0_grad = served.tile();
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.keys_first_bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, true);
+    let (seq_kv, seq_q) = comptime!((microkernel.seq_kv(), microkernel.seq_q()));
+    let runtime = microkernel.runtime();
     for plane in partitioning {
-        let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().col_grad::<Sum, Stage>(
+        let steps = visible.query_steps(&plane, seq_kv, seq_q);
+        runtime.col_grad::<Sum, Stage>(
             &plane,
             &rhs0_grad.at(&plane),
             &rhs1_grad.at(&plane),
@@ -267,7 +279,7 @@ fn execute_plane_col_grad<Sum: Float, Stage: Float, D: ServedDestination>(
             &row_dot.at(&plane),
             &bias.at(&plane),
             steps,
-            Sum::cast_from(scale),
+            scale,
             pipelining,
             planes,
         );
@@ -301,33 +313,56 @@ pub fn execute_cube_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestination>(
         CubeDualContractGradKind::ColGrad {
             microkernel,
             atomic_sum,
-        } => {
-            let rhs0_grad = served.tile();
-            if comptime!(atomic_sum) {
-                let rhs1_grad =
-                    atomic_tile(&mut raw_outputs.as_mut().unwrap().atomic0, partitioning);
-                execute_cube_col_grad::<f32, Stage>(
-                    operands,
-                    &rhs0_grad,
-                    &rhs1_grad,
-                    partitioning,
-                    *microkernel,
-                    node.pipelining,
-                    node.visibility,
-                );
-            } else {
-                let define!(Sum) = elem_type_of::<EA>();
-                execute_cube_col_grad::<Sum, Stage>(
-                    operands,
-                    &rhs0_grad,
-                    aux0.as_ref().unwrap(),
-                    partitioning,
-                    *microkernel,
-                    node.pipelining,
-                    node.visibility,
-                );
-            }
-        }
+        } => execute_cube_col_grad_dispatch::<EA, Stage, D>(
+            operands,
+            served,
+            aux0,
+            raw_outputs,
+            partitioning,
+            *microkernel,
+            atomic_sum,
+            node.pipelining,
+            node.visibility,
+        ),
+    }
+}
+
+#[cube]
+fn execute_cube_col_grad_dispatch<EA: Numeric, Stage: Float, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    aux0: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: CubeColGradMicrokernel,
+    #[comptime] atomic_sum: bool,
+    #[comptime] pipelining: Pipelining,
+    #[comptime] visibility: BandVisibility,
+) {
+    let rhs0_grad = served.tile();
+    if comptime!(atomic_sum) {
+        let raw = raw_outputs.as_mut().unwrap();
+        let rhs1_grad = atomic_tile(&mut raw.atomic0, partitioning);
+        execute_cube_col_grad::<f32, Stage>(
+            operands,
+            &rhs0_grad,
+            &rhs1_grad,
+            partitioning,
+            microkernel,
+            pipelining,
+            visibility,
+        );
+    } else {
+        let define!(Sum) = elem_type_of::<EA>();
+        execute_cube_col_grad::<Sum, Stage>(
+            operands,
+            &rhs0_grad,
+            aux0.as_ref().unwrap(),
+            partitioning,
+            microkernel,
+            pipelining,
+            visibility,
+        );
     }
 }
 
@@ -348,11 +383,12 @@ fn execute_cube_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, false);
+    let (seq_q, seq_kv) = comptime!((microkernel.seq_q(), microkernel.seq_kv()));
+    let runtime = microkernel.runtime();
     for cube in partitioning {
-        let steps = visible.key_steps(&cube, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().row_grad::<Sum, Stage>(
+        let steps = visible.key_steps(&cube, seq_q, seq_kv);
+        runtime.row_grad::<Sum, Stage>(
             &cube,
             &lhs_grad.at(&cube),
             &row_dot.at(&cube),
@@ -364,7 +400,7 @@ fn execute_cube_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
             &lse.at(&cube),
             &bias.at(&cube),
             steps,
-            Sum::cast_from(scale),
+            scale,
             pipelining,
         );
     }
@@ -386,11 +422,12 @@ fn execute_cube_col_grad<Sum: Float, Stage: Float>(
     let out_grad = operands.input3_tile(partitioning);
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.keys_first_bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, true);
+    let (seq_kv, seq_q) = comptime!((microkernel.seq_kv(), microkernel.seq_q()));
+    let runtime = microkernel.runtime();
     for cube in partitioning {
-        let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().col_grad::<Sum, Stage>(
+        let steps = visible.query_steps(&cube, seq_kv, seq_q);
+        runtime.col_grad::<Sum, Stage>(
             &cube,
             &rhs0_grad.at(&cube),
             &rhs1_grad.at(&cube),
@@ -402,7 +439,7 @@ fn execute_cube_col_grad<Sum: Float, Stage: Float>(
             &row_dot.at(&cube),
             &bias.at(&cube),
             steps,
-            Sum::cast_from(scale),
+            scale,
             pipelining,
         );
     }
@@ -467,11 +504,12 @@ fn execute_hypercube_col_grad<Sum: Float, Stage: Float>(
     let out_grad = operands.input3_tile(partitioning);
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
-    let (visible, scale) = grad_visible_steps(operands, visibility);
-    let bias = visible.keys_first_bias::<Sum>(partitioning);
+    let (visible, bias, scale) = grad_state::<Sum>(operands, partitioning, visibility, true);
+    let (seq_kv, seq_q) = comptime!((microkernel.seq_kv(), microkernel.seq_q()));
+    let runtime = microkernel.runtime();
     for cube in partitioning {
-        let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().col_grad::<Sum, Stage>(
+        let steps = visible.query_steps(&cube, seq_kv, seq_q);
+        runtime.col_grad::<Sum, Stage>(
             &cube,
             &rhs0_grad.at(&cube),
             &rhs1_grad.at(&cube),
@@ -484,7 +522,7 @@ fn execute_hypercube_col_grad<Sum: Float, Stage: Float>(
             &row_dot.at(&cube),
             &bias.at(&cube),
             steps,
-            Sum::cast_from(scale),
+            scale,
             pipelining,
         );
     }
