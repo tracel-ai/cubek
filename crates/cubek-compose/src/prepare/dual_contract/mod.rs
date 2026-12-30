@@ -1,10 +1,10 @@
 //! Pure structural extraction, partitioning, ragged-grid compaction, and launch preparation for
 //! forward streaming dual-contraction stages.
 
-pub mod packed_grid;
-pub mod partitioning;
-pub mod preparer;
-pub mod specs;
+mod packed_grid;
+mod partitioning;
+mod preparer;
+mod specs;
 
 pub use packed_grid::PackedQueryGrid;
 pub use preparer::DualContractPreparer;

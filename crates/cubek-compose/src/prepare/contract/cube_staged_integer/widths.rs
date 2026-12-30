@@ -41,7 +41,7 @@ impl<'a> WordWidthResolver<'a> {
             &mut vectorization,
         );
         for operand in MatmulOperand::INPUTS {
-            let start_words = self.problem.start_bytes.get(operand) as usize / PACKED_WORD.size();
+            let start_words = self.problem.start_words(operand);
             if start_words > 0 {
                 vectorization.require(VectorRequirement::Access {
                     operand,
@@ -49,11 +49,11 @@ impl<'a> WordWidthResolver<'a> {
                 });
             }
         }
-        MatmulOperands::all(()).map(|operand, ()| {
-            vectorization.width(operand, |operand| match operand {
-                MatmulOperand::Out => hw.vector_ceiling(self.problem.elements.out),
-                MatmulOperand::Lhs | MatmulOperand::Rhs => hw.vector_ceiling(PACKED_WORD),
-            })
-        })
+        let ceiling_elems = MatmulOperands {
+            lhs: PACKED_WORD,
+            rhs: PACKED_WORD,
+            out: self.problem.elements.out,
+        };
+        ceiling_elems.map(|operand, elem| vectorization.width(operand, |_| hw.vector_ceiling(elem)))
     }
 }

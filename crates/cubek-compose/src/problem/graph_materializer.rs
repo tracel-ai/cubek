@@ -87,7 +87,7 @@ impl GraphMaterializer {
         direction: WindowDirection,
         is_phased: bool,
     ) {
-        self.composition_mut().set_projection(
+        self.record_projection(
             id,
             ProjectionKind::Windowed {
                 stride_counts: stride_counts.to_vec(),
@@ -106,7 +106,7 @@ impl GraphMaterializer {
         mode: ResampleMode,
         axes: &[ResampleAxis],
     ) {
-        self.composition_mut().set_projection(
+        self.record_projection(
             id,
             ProjectionKind::Resampled {
                 mode,
@@ -211,9 +211,7 @@ impl GraphMaterializer {
 
     /// Records an early decline raised while describing the problem.
     pub fn record_decline(&mut self, decline: Decline) {
-        if self.early_decline.is_none() {
-            self.early_decline = Some(decline);
-        }
+        self.early_decline.get_or_insert(decline);
     }
 }
 

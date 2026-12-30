@@ -4,61 +4,29 @@ use cubecl::client::Client;
 use cubecl::ir::{AddressType, ElemType};
 use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand};
-use cubek_std::Hardware;
+use cubecl::tile::launch::{DestinationLaunch, TileOperand};
 use cubek_std::routine::Grid;
-use cubek_std::sink::SinkContract;
 
 use super::kernel::unit_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
-use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
-use crate::prepare::workspace::WorkspacePolicy;
-use crate::settings::{ScopeSettings, UnitCompositionSettings};
 
-/// Canonical unit-scope routine: enumerates settings, prepares, and launches unit-scope stages
-/// through [`unit_composition_kernel`].
+/// Canonical unit-scope routine: launches unit-scope stages prepared by
+/// [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare) through
+/// [`unit_composition_kernel`].
 ///
 /// Runs without requiring subgroup/plane-width guarantees or shared memory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnitRoutine;
 
 impl UnitRoutine {
-    /// Lists hardware-admitted unit-scope settings for `stage`.
-    pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
-        PreparedStage::unit_settings(hw, stage)
-    }
-
-    /// Purely prepares a unit-scope `stage` on `hw` under `settings`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] when `stage` is not a supported unit reduction or zero-fill
-    /// stage, when `hw` declines the microkernel or grid, or when `contract` is violated.
-    pub fn prepare(
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: &UnitCompositionSettings,
-        contract: Option<&SinkContract>,
-        include_estimate: bool,
-    ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
-            hw,
-            stage,
-            &ScopeSettings::Unit(*settings),
-            WorkspacePolicy::Absent,
-            contract,
-            include_estimate,
-        )
-    }
-
     /// Dispatches a validated unit-scope composition launch onto `client`.
     ///
     /// # Safety
     ///
-    /// - `grid` and `blueprint` were produced by [`UnitRoutine::prepare`] on `client`'s hardware.
+    /// - `grid` and `blueprint` were produced by [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare)
+    ///   on `client`'s hardware.
     /// - Every operand in `operands`, `unbound_in`, `out`, and `aux_out` was bound through the
     ///   launcher matching `partitioning`, `blueprint`, and `output_width_count`, with `out`
     ///   non-aliasing any input buffer.
@@ -152,10 +120,11 @@ impl UnitRoutine {
 
 #[cfg(test)]
 mod tests {
-    use super::UnitRoutine;
     use crate::plan::ExecutionPlan;
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
-    use crate::settings::UnitCompositionSettings;
+    use crate::settings::{ScopeSettings, UnitCompositionSettings};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid, Space};
     use cubek_std::devices;
@@ -183,7 +152,15 @@ mod tests {
         .stages()[0]
             .clone();
         assert!(
-            UnitRoutine::prepare(&hw, &stage, &UnitCompositionSettings::DEFAULT, None, false)
+            StagePreparer::new()
+                .prepare(
+                    &hw,
+                    &stage,
+                    &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
                 .is_ok()
         );
     }

@@ -17,8 +17,8 @@ use cubek_std::sink::SinkContract;
 
 use crate::planning::{ContractMicrokernel, CubeWindowContractNode, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
-use crate::problem::ElementaryProblem;
 use crate::settings::CubeCompositionSettings;
 
 const UNSTAGED_PLANE_COUNTS: [u32; 3] = [4, 8, 16];
@@ -78,32 +78,23 @@ impl ResampledReduceSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_RESAMPLED)?;
-        let ElementaryProblem::Reduce {
-            algebra: Algebra::Monoid(Monoid::Sum),
-            dims,
-            runtime_k_input: None,
-        } = &node.problem
+        let reduce = node.problem.as_reduce().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_RESAMPLED,
+        })?;
+        let (Algebra::Monoid(Monoid::Sum), None, [tap_h, tap_w]) =
+            (reduce.algebra, reduce.runtime_k_input, reduce.dims)
         else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_RESAMPLED,
             });
         };
-        let ([tap_h, tap_w], [input_id], [out_id]) = (
-            dims.as_slice(),
-            node.inputs.as_slice(),
-            node.outputs.as_slice(),
-        ) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_RESAMPLED,
-            });
-        };
-        let input_op = extractor.extract_operand(*input_id, UNSUPPORTED_RESAMPLED)?;
-        let output_op = extractor.extract_operand(*out_id, UNSUPPORTED_RESAMPLED)?;
-        let input = input_op.spec;
-        let output = output_op.spec;
+        let (input_id, out_id) = node.unary_io().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_RESAMPLED,
+        })?;
+        let input_op = extractor.extract_operand(input_id, UNSUPPORTED_RESAMPLED)?;
+        let output_op = extractor.extract_operand(out_id, UNSUPPORTED_RESAMPLED)?;
         let input_binding = input_op.binding_or(UNSUPPORTED_RESAMPLED)?;
-        let output_binding = output_op.binding_or(UNSUPPORTED_RESAMPLED)?;
-        let ProjectionKind::Resampled { mode, axes } = &input.projection else {
+        let ProjectionKind::Resampled { mode, axes } = &input_op.spec.projection else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_RESAMPLED,
             });
@@ -113,28 +104,23 @@ impl ResampledReduceSpecs {
                 why: UNSUPPORTED_RESAMPLED,
             });
         };
-        let elem = input_binding.storage_elem;
-        if elem != output_binding.storage_elem
-            || !elem.is_float()
-            || row.rational.divisor == 0
-            || col.rational.divisor == 0
-        {
+        let elem =
+            RowStorePreparer::require_float(input_binding.storage_elem, UNSUPPORTED_RESAMPLED)?;
+        output_op.elem_matching(elem, UNSUPPORTED_RESAMPLED)?;
+        if row.rational.divisor == 0 || col.rational.divisor == 0 {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_RESAMPLED,
             });
         }
-        let ([batch, output_h, output_w, channel], in_dims) =
-            (output.dims.as_slice(), input.dims.as_slice())
-        else {
+        let [batch, output_h, output_w, channel] = *output_op.spec.dims.as_slice() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_RESAMPLED,
             });
         };
-        if in_dims != [*batch, *output_h, *output_w, *tap_h, *tap_w, *channel] {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_RESAMPLED,
-            });
-        }
+        input_op.require_dims(
+            &[batch, output_h, output_w, *tap_h, *tap_w, channel],
+            UNSUPPORTED_RESAMPLED,
+        )?;
         let space = stage.problem.space();
         let props = ResampleProperties::of(*mode);
         if space.extent(*tap_h) != props.tap_count || space.extent(*tap_w) != props.tap_count {
@@ -146,15 +132,15 @@ impl ResampledReduceSpecs {
             mode: *mode,
             row,
             col,
-            batch: *batch,
-            output_h: *output_h,
-            output_w: *output_w,
+            batch,
+            output_h,
+            output_w,
             tap_h: *tap_h,
             tap_w: *tap_w,
-            channel: *channel,
+            channel,
             element: elem,
-            input_id: *input_id,
-            out_id: *out_id,
+            input_id,
+            out_id,
         })
     }
 
@@ -217,21 +203,17 @@ impl ResampledReducePreparer {
         let channels = space.extent(specs.channel);
         let (unit_cols, unit_channels, channel_block) =
             unit_split(channels, plane_width, settings.channel_block_count);
-        let (plane_units_buf, plane_units_len) = match (unit_cols > 1, unit_channels > 1) {
-            (true, true) => (
-                [(specs.output_w, unit_cols), (specs.channel, unit_channels)],
-                2,
-            ),
-            (true, false) => ([(specs.output_w, unit_cols), (specs.channel, 1)], 1),
-            (false, true) => ([(specs.channel, unit_channels), (specs.output_w, 1)], 1),
-            (false, false) => ([(specs.output_w, 1), (specs.channel, 1)], 0),
-        };
+        let plane_units: Vec<(Dimension, usize)> =
+            [(specs.output_w, unit_cols), (specs.channel, unit_channels)]
+                .into_iter()
+                .filter(|&(_, count)| count > 1)
+                .collect();
         let levels = Levels::leaf(&[
             (specs.output_w, cols_per_unit),
             (specs.channel, channel_block),
             (specs.output_h, rows_per_plane),
         ])
-        .units(&plane_units_buf[..plane_units_len])
+        .units(&plane_units)
         .planes(&[(specs.output_h, planes_per_cube)])
         .walk_every(&[specs.channel])
         .cubes(&[specs.output_w, specs.output_h])

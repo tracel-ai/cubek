@@ -29,6 +29,7 @@ pub use operands::{KernelOperands, KernelOperandsLaunch, PartitioningArg};
 pub use prepared::{HypercubeMergeArgs, LaunchOperands, PreparedLaunch};
 pub use prepared_sink::PreparedSink;
 pub use raw_outputs::{RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch};
+pub use raw_outputs::{raw_owned, raw0_owned};
 pub use raw_tensor::{RawTensor, RawTensorLaunch};
 pub use sink_binding::{HypercubeExchange, SinkBinding, SinkOperands};
 pub use sink_validator::SinkValidationInput;

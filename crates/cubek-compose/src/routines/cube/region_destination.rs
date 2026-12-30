@@ -38,9 +38,10 @@ impl AxisLayout {
         }
         let single_block =
             !space.contains(block) || (!space.is_dynamic(block) && space.extent(block) <= 1);
-        match space.is_dynamic(inner) || single_block {
-            true => Self::InnerOnly,
-            false => Self::Split(space.extent(inner)),
+        if space.is_dynamic(inner) || single_block {
+            Self::InnerOnly
+        } else {
+            Self::Split(space.extent(inner))
         }
     }
 }
