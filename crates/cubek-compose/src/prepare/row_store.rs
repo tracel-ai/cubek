@@ -165,10 +165,9 @@ impl RowStorePreparer {
     /// Checks that `elem` is a floating-point [`ElemType`], returning [`Decline::Unserved`] with
     /// `why` otherwise.
     pub fn require_float(elem: ElemType, why: &'static str) -> Result<ElemType, Decline> {
-        match elem.is_float() {
-            true => Ok(elem),
-            false => Err(Decline::Unserved { why }),
-        }
+        elem.is_float()
+            .then_some(elem)
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Looks up a previously compiled [`MapOperand`] for `id` in `values`.
@@ -297,8 +296,13 @@ fn unblocked_row_store(scheme: &QuantScheme) -> Option<RowStore> {
         return (scheme.store == QuantStore::Native).then_some(RowStore::Plain);
     };
     let is_per_row_fp8 = levels.next().is_none()
-        && matches!(scheme.store, QuantStore::Native | QuantStore::PackedU32(0))
-        && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
+        && matches!(
+            (scheme.store, scheme.value),
+            (
+                QuantStore::Native | QuantStore::PackedU32(0),
+                QuantValue::E4M3 | QuantValue::E5M2
+            )
+        )
         && first.size == BlockSize::ROW;
     is_per_row_fp8.then_some(RowStore::Scaled)
 }

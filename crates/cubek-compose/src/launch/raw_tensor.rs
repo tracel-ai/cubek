@@ -74,6 +74,18 @@ impl RawTensorLaunch {
     }
 }
 
+impl RawTensorLaunch {
+    /// Returns the widest [`AddressType`] required by any present raw tensor launch slot.
+    pub(crate) fn max_address_type(slots: &[&ComptimeOptionArgs<RawTensor>]) -> AddressType {
+        slots
+            .iter()
+            .filter_map(|slot| crate::launch::operands::KernelOperandsLaunch::option_ref(slot))
+            .map(Self::required_address_type)
+            .max()
+            .unwrap_or(AddressType::U32)
+    }
+}
+
 /// Compile-time specialization key for a [`RawTensor`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct RawTensorCompilationArg {

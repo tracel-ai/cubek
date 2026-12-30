@@ -36,13 +36,7 @@ impl PackedTileRoute {
         max_q_blocks: u32,
         #[comptime] q_block_size: usize,
     ) -> PackedTileRoute {
-        #[comptime]
-        let ends = match query_ends.clone() {
-            ComptimeOption::Some(ends) => ends,
-            ComptimeOption::None => {
-                comptime!(panic!("compact packed-query launch requires query_ends"))
-            }
-        };
+        let ends = query_ends.clone().unwrap();
         let last_first = comptime!(
             partitioning
                 .levels()

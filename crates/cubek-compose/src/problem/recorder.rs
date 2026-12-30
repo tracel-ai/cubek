@@ -296,10 +296,7 @@ impl CompositionRecorder {
         self,
     ) -> Result<(ProblemComposition, Vec<OperandBindingSpec>), Decline> {
         let (composition, bindings, early_decline) = self.writer.write_materialized();
-        match early_decline {
-            Some(decline) => Err(decline),
-            None => Ok((composition, bindings)),
-        }
+        early_decline.map_or(Ok((composition, bindings)), Err)
     }
 
     pub(crate) fn into_composition(self) -> ProblemComposition {

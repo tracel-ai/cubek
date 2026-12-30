@@ -4,7 +4,7 @@
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::UnitCube;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tile::{Dimension, Space};
 use cubek_microkernel::fft::cube::{
     CubeFftMicrokernel, CubeFftMicrokernelSettings, CubeFftWorkItem,
 };
@@ -22,7 +22,7 @@ use cubek_std::sink::SinkContract;
 use crate::planning::{DomainTransformMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
-use crate::problem::{DomainTransformKind, ElementaryProblem};
+use crate::problem::DomainTransformKind;
 use crate::settings::{CubeCompositionSettings, UnitCompositionSettings};
 
 const UNSUPPORTED_DOMAIN_TRANSFORM: &str =
@@ -66,23 +66,21 @@ impl DomainTransformSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_DOMAIN_TRANSFORM)?;
-        let ElementaryProblem::DomainTransform(DomainTransformKind::Fft {
+        let DomainTransformKind::Fft {
             inverse,
             real,
             stage: fft_stage,
             layout,
             dim: axis_dim,
-        }) = node.problem
-        else {
-            return Err(Decline::Unserved {
+        } = node
+            .problem
+            .as_domain_transform()
+            .ok_or(Decline::Unserved {
                 why: UNSUPPORTED_DOMAIN_TRANSFORM,
-            });
-        };
-        let Some(&out_id) = node.outputs.first() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DOMAIN_TRANSFORM,
-            });
-        };
+            })?;
+        let &out_id = node.outputs.first().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_DOMAIN_TRANSFORM,
+        })?;
         let out_op = extractor.extract_operand(out_id, UNSUPPORTED_DOMAIN_TRANSFORM)?;
         let out_binding = out_op.binding_or(UNSUPPORTED_DOMAIN_TRANSFORM)?;
         let work_dim = extract_work_dim(&out_op.spec.dims, axis_dim)?;
@@ -163,11 +161,10 @@ impl DomainTransformPreparer {
         let extractor = StageExtractor::new(stage);
         let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
         let items_per_cube = specs.work_count.div_ceil(max_cubes_x).max(1);
-        let partitioning = Partitioning::new(
+        let partitioning = StageExtractor::cube_partitioning(
             Space::new(&[(specs.work_dim, specs.work_count)]),
-            Levels::leaf(&[(specs.work_dim, items_per_cube)])
-                .cubes(&[specs.work_dim])
-                .build(),
+            &[(specs.work_dim, items_per_cube)],
+            &[specs.work_dim],
         );
         let resources = CubeResources {
             plane_width: microkernel.threads_per_cube_count() as u32,
@@ -238,17 +235,14 @@ impl DomainTransformPreparer {
         let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
         let max_units_x = max_cubes_x.saturating_mul(units_per_cube).max(1);
         let items_per_unit = specs.work_count.div_ceil(max_units_x).max(1);
-        let partitioning = Partitioning::new(
+        let partitioning = StageExtractor::unit_partitioning(
             Space::new(&[(specs.work_dim, specs.work_count)]),
-            Levels::leaf(&[(specs.work_dim, items_per_unit)])
-                .launch_units(
-                    &[specs.work_dim],
-                    UnitCube {
-                        plane_unit_count: plane_width,
-                        plane_count,
-                    },
-                )
-                .build(),
+            &[(specs.work_dim, items_per_unit)],
+            &[specs.work_dim],
+            UnitCube {
+                plane_unit_count: plane_width,
+                plane_count,
+            },
         );
         extractor.finalize_stage(
             hw,

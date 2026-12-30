@@ -23,6 +23,7 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
+use crate::launch::raw0_owned;
 use crate::planning::{
     ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
     ReduceMicrokernel,
@@ -48,7 +49,7 @@ const HELPER_1D_DIM: Dimension = Dimension(0);
 ///   `partitioning`; overhanging coordinates are masked by its launcher spec.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
-///   `raw_in0..raw_in2`, `u32_scalars`).
+///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
@@ -87,15 +88,22 @@ pub fn unit_composition_kernel<
     for node_index in 0..node_count {
         match blueprint.step_at(node_index) {
             MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)) => {
-                run_unit_registers::<EA, O::Served<E>>(
+                run_unit_matmul::<EA, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
                     microkernel,
+                    false,
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)) => {
-                run_unit_whole_k::<EA, O::Served<E>>(operands, &served, &partitioning, microkernel);
+                run_unit_matmul::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                    true,
+                );
             }
             MicrokernelNode::Contract(ContractMicrokernel::UnitDual(node)) => {
                 execute_unit_dual_contract::<EA, O::Served<E>>(
@@ -129,19 +137,13 @@ pub fn unit_composition_kernel<
                 run_unit_zero::<O::Served<E>>(&served, &partitioning, microkernel);
             }
             MicrokernelNode::Map(MapMicrokernel::Unit(microkernel)) => {
-                let (dim, items_per_unit) = comptime!({
-                    let p = blueprint.partitioning();
-                    let d = p.space().dimension_at(0);
-                    (d, p.box_of(ComputeScope::Unit).extent(d))
-                });
                 run_unit_map::<E, O::Served<E>>(
                     operands,
                     &served,
                     raw_outputs,
                     &partitioning,
+                    blueprint.clone(),
                     *microkernel,
-                    dim,
-                    items_per_unit,
                 );
             }
             MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(_)) => {
@@ -150,27 +152,14 @@ pub fn unit_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::UnitIndexCompose(_)) => {
                 run_unit_index_compose(operands, raw_outputs, &partitioning);
             }
-            MicrokernelNode::DomainTransform(domain) =>
-            {
-                #[allow(clippy::single_match)]
-                match *domain {
-                    DomainTransformMicrokernel::UnitFft(microkernel) => {
-                        let (work_dim, items_per_unit) = comptime!({
-                            let p = blueprint.partitioning();
-                            let d = p.space().dimension_at(0);
-                            (d, p.box_of(ComputeScope::Unit).extent(d))
-                        });
-                        run_unit_fft(
-                            operands,
-                            raw_outputs,
-                            &partitioning,
-                            microkernel,
-                            work_dim,
-                            items_per_unit,
-                        );
-                    }
-                    DomainTransformMicrokernel::CubeFft(_) => {}
-                }
+            MicrokernelNode::DomainTransform(domain) => {
+                run_unit_domain_transform(
+                    operands,
+                    raw_outputs,
+                    &partitioning,
+                    blueprint.clone(),
+                    *domain,
+                );
             }
             _ => {}
         }
@@ -179,61 +168,46 @@ pub fn unit_composition_kernel<
     served.finish();
 }
 
-#[cube]
-fn run_unit_registers<EA: Numeric, D: ServedDestination>(
-    operands: &KernelOperands,
-    served: &D,
-    partitioning: &Partitioning,
-    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
-) {
-    let a = operands.input0_tile(partitioning);
-    let b = operands.input1_tile(partitioning);
-    let c = served.tile();
-
-    for plane in partitioning {
-        for unit in plane {
-            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
-            let mut sum = c.register_accumulator::<EA>(
-                &a,
-                &b,
-                microkernel.drained_software_matmul(),
-                Semiring::SumProd,
-            );
-
-            sum.zero();
-            for step in unit.walk_within(&b) {
-                microkernel.runtime().matmul(&step, &sum, &a, &b);
-            }
-
-            sum.consumed_by::<D>(served, &unit);
-        }
+fn unit_software_matmul(
+    microkernel: UnitRegistersMatmulMicrokernel,
+    whole_k: bool,
+) -> cubecl::tile::SoftwareMatmul {
+    if whole_k {
+        microkernel.software_matmul()
+    } else {
+        microkernel.drained_software_matmul()
     }
 }
 
 #[cube]
-fn run_unit_whole_k<EA: Numeric, D: ServedDestination>(
+fn run_unit_matmul<EA: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
     #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
+    #[comptime] whole_k: bool,
 ) {
     let a = operands.input0_tile(partitioning);
     let b = operands.input1_tile(partitioning);
     let c = served.tile();
+    let matmul = comptime!(unit_software_matmul(microkernel, whole_k));
 
     for plane in partitioning {
         for unit in plane {
-            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
-            let mut sum = c.register_accumulator::<EA>(
-                &a,
-                &b,
-                microkernel.software_matmul(),
-                Semiring::SumProd,
-            );
+            let c_unit = c.at(&unit);
+            let a_unit = a.at(&unit);
+            let b_unit = b.at(&unit);
+            let mut sum =
+                c_unit.register_accumulator::<EA>(&a_unit, &b_unit, matmul, Semiring::SumProd);
 
             sum.zero();
-            for step in &unit {
-                microkernel.runtime().matmul(&step, &sum, &a, &b);
+            let steps = if whole_k {
+                unit.walk()
+            } else {
+                unit.walk_within(&b_unit)
+            };
+            for step in steps {
+                microkernel.runtime().matmul(&step, &sum, &a_unit, &b_unit);
             }
 
             sum.consumed_by::<D>(served, &unit);
@@ -344,16 +318,39 @@ fn run_unit_zero<D: ServedDestination>(
     }
 }
 
+fn unit_work_dim(blueprint: &CompositionBlueprint) -> (Dimension, usize) {
+    let partitioning = blueprint.partitioning();
+    let dim = partitioning.space().dimension_at(0);
+    (dim, partitioning.box_of(ComputeScope::Unit).extent(dim))
+}
+
+#[cube]
+fn run_unit_domain_transform(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
+    #[comptime] domain: DomainTransformMicrokernel,
+) {
+    #[allow(clippy::single_match)]
+    match domain {
+        DomainTransformMicrokernel::UnitFft(microkernel) => {
+            run_unit_fft(operands, raw_outputs, partitioning, blueprint, microkernel);
+        }
+        DomainTransformMicrokernel::CubeFft(_) => {}
+    }
+}
+
 #[cube]
 fn run_unit_map<E: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: UnitMapMicrokernel,
-    #[comptime] dim: Dimension,
-    #[comptime] items_per_unit: usize,
 ) {
+    let (dim, items_per_unit) = comptime!(unit_work_dim(&blueprint));
     match microkernel.mode() {
         UnitMapMode::Generate(_) => {
             let param0 = operands.f32_scalar_at(0usize);
@@ -422,105 +419,175 @@ fn run_unit_quantize(
     let in_rank = raw_in.rank();
     let in_contiguous = raw_in.is_contiguous();
 
-    let define!(Q) = raw.raw0.as_ref().unwrap().element();
-    let out_rank = raw.raw0.as_ref().unwrap().rank();
-    let out_contiguous = raw.raw0.as_ref().unwrap().is_contiguous();
-    let define!(FS) = raw.raw1.as_ref().unwrap().element();
+    let raw0 = raw.raw0_ref();
+    let define!(Q) = raw0.element();
+    let out_rank = raw0.rank();
+    let out_contiguous = raw0.is_contiguous();
+    let define!(FS) = raw.raw1_ref().element();
 
     let range_min = operands.f32_scalar_at(0usize);
     let range_max = operands.f32_scalar_at(1usize);
-
     let input = raw_in.as_tensor::<Vector<F, N>>();
     let scale = raw_scale_in.as_tensor::<F>();
-    let mut out_scale = raw.raw1.as_mut().unwrap().as_owned::<FS>();
-    let coarser: ComptimeOption<&Tensor<f32>> = if has_coarser {
-        ComptimeOption::new_Some(operands.raw_input2().as_tensor::<f32>())
-    } else {
-        ComptimeOption::new_None()
-    };
+    let mut out_scale = raw.raw1_owned::<FS>();
+    let coarser = operands.optional_raw_tensor::<f32>(2usize, has_coarser);
 
     match scheme.store {
-        QuantStore::Native => {
-            let mut output = raw.raw0.as_mut().unwrap().as_owned::<Vector<Q, N>>();
-            if has_coarser {
-                let mut out_coarser = raw.raw2.as_mut().unwrap().as_owned::<f32>();
-                microkernel.runtime().map_quantize_native::<F, N, FS, Q>(
-                    partitioning,
-                    input,
-                    scale,
-                    &coarser,
-                    &mut output,
-                    &mut out_scale,
-                    ComptimeOption::new_Some(&mut out_coarser),
-                    range_min,
-                    range_max,
-                    dim,
-                    items_per_unit,
-                    in_rank,
-                    in_contiguous,
-                    out_contiguous,
-                );
-            } else {
-                microkernel.runtime().map_quantize_native::<F, N, FS, Q>(
-                    partitioning,
-                    input,
-                    scale,
-                    &coarser,
-                    &mut output,
-                    &mut out_scale,
-                    ComptimeOption::new_None(),
-                    range_min,
-                    range_max,
-                    dim,
-                    items_per_unit,
-                    in_rank,
-                    in_contiguous,
-                    out_contiguous,
-                );
-            }
-        }
-        QuantStore::PackedU32(_) => {
-            let mut output = raw.raw0.as_mut().unwrap().as_owned::<Q>();
-            if has_coarser {
-                let mut out_coarser = raw.raw2.as_mut().unwrap().as_owned::<f32>();
-                microkernel.runtime().map_quantize_packed::<F, N, FS, Q>(
-                    partitioning,
-                    input,
-                    scale,
-                    &coarser,
-                    &mut output,
-                    &mut out_scale,
-                    ComptimeOption::new_Some(&mut out_coarser),
-                    range_min,
-                    range_max,
-                    dim,
-                    items_per_unit,
-                    in_rank,
-                    in_contiguous,
-                    out_rank,
-                    out_contiguous,
-                );
-            } else {
-                microkernel.runtime().map_quantize_packed::<F, N, FS, Q>(
-                    partitioning,
-                    input,
-                    scale,
-                    &coarser,
-                    &mut output,
-                    &mut out_scale,
-                    ComptimeOption::new_None(),
-                    range_min,
-                    range_max,
-                    dim,
-                    items_per_unit,
-                    in_rank,
-                    in_contiguous,
-                    out_rank,
-                    out_contiguous,
-                );
-            }
-        }
+        QuantStore::Native => run_unit_quantize_native::<F, N, FS, Q>(
+            partitioning,
+            microkernel,
+            input,
+            scale,
+            &coarser,
+            raw,
+            &mut out_scale,
+            has_coarser,
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_contiguous,
+        ),
+        QuantStore::PackedU32(_) => run_unit_quantize_packed::<F, N, FS, Q>(
+            partitioning,
+            microkernel,
+            input,
+            scale,
+            &coarser,
+            raw,
+            &mut out_scale,
+            has_coarser,
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_rank,
+            out_contiguous,
+        ),
         QuantStore::PackedNative(_) => {}
+    }
+}
+
+#[cube]
+fn run_unit_quantize_native<F: Float, N: Size, FS: Numeric, Q: Numeric>(
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitMapMicrokernel,
+    input: &Tensor<Vector<F, N>>,
+    scale: &Tensor<F>,
+    coarser: &ComptimeOption<&Tensor<f32>>,
+    raw: &mut RawOutputs,
+    out_scale: &mut Tensor<FS>,
+    #[comptime] has_coarser: bool,
+    range_min: f32,
+    range_max: f32,
+    #[comptime] dim: Dimension,
+    #[comptime] items_per_unit: usize,
+    #[comptime] in_rank: usize,
+    #[comptime] in_contiguous: bool,
+    #[comptime] out_contiguous: bool,
+) {
+    let mut output = raw.raw0_owned::<Vector<Q, N>>();
+    let runtime = microkernel.runtime();
+    if has_coarser {
+        let mut out_coarser = raw.raw2_owned::<f32>();
+        runtime.map_quantize_native::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            &mut output,
+            out_scale,
+            ComptimeOption::new_Some(&mut out_coarser),
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_contiguous,
+        );
+    } else {
+        runtime.map_quantize_native::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            &mut output,
+            out_scale,
+            ComptimeOption::new_None(),
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_contiguous,
+        );
+    }
+}
+
+#[cube]
+fn run_unit_quantize_packed<F: Float, N: Size, FS: Numeric, Q: Int>(
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitMapMicrokernel,
+    input: &Tensor<Vector<F, N>>,
+    scale: &Tensor<F>,
+    coarser: &ComptimeOption<&Tensor<f32>>,
+    raw: &mut RawOutputs,
+    out_scale: &mut Tensor<FS>,
+    #[comptime] has_coarser: bool,
+    range_min: f32,
+    range_max: f32,
+    #[comptime] dim: Dimension,
+    #[comptime] items_per_unit: usize,
+    #[comptime] in_rank: usize,
+    #[comptime] in_contiguous: bool,
+    #[comptime] out_rank: usize,
+    #[comptime] out_contiguous: bool,
+) {
+    let mut output = raw.raw0_owned::<Q>();
+    let runtime = microkernel.runtime();
+    if has_coarser {
+        let mut out_coarser = raw.raw2_owned::<f32>();
+        runtime.map_quantize_packed::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            &mut output,
+            out_scale,
+            ComptimeOption::new_Some(&mut out_coarser),
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_rank,
+            out_contiguous,
+        );
+    } else {
+        runtime.map_quantize_packed::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            &mut output,
+            out_scale,
+            ComptimeOption::new_None(),
+            range_min,
+            range_max,
+            dim,
+            items_per_unit,
+            in_rank,
+            in_contiguous,
+            out_rank,
+            out_contiguous,
+        );
     }
 }
 
@@ -545,18 +612,16 @@ fn run_unit_dequantize(
     let in_contiguous = raw_in.is_contiguous();
 
     let define!(FS) = raw_scale.element();
-    let define!(F) = raw.raw0.as_ref().unwrap().element();
-    let out_vec = raw.raw0.as_ref().unwrap().vector_size();
+    let raw0 = raw.raw0_ref();
+    let define!(F) = raw0.element();
+    let out_vec = raw0.vector_size();
     let size!(NF) = out_vec;
-    let out_rank = raw.raw0.as_ref().unwrap().rank();
-    let out_contiguous = raw.raw0.as_ref().unwrap().is_contiguous();
+    let out_rank = raw0.rank();
+    let out_contiguous = raw0.is_contiguous();
 
     let scale = raw_scale.as_tensor::<FS>();
-    let coarser: ComptimeOption<&Tensor<f32>> = if has_coarser {
-        ComptimeOption::new_Some(operands.raw_input2().as_tensor::<f32>())
-    } else {
-        ComptimeOption::new_None()
-    };
+    let coarser = operands.optional_raw_tensor::<f32>(2usize, has_coarser);
+    let mut output = raw.raw0_owned::<Vector<F, NF>>();
 
     match scheme.store {
         QuantStore::Native => {
@@ -565,7 +630,6 @@ fn run_unit_dequantize(
                 "native unit dequantize requires matching input and output vector widths"
             ));
             let input = raw_in.as_tensor::<Vector<Q, NF>>();
-            let mut output = raw.raw0.as_mut().unwrap().as_owned::<Vector<F, NF>>();
             microkernel.runtime().map_dequantize_native::<F, NF, FS, Q>(
                 partitioning,
                 input,
@@ -581,7 +645,6 @@ fn run_unit_dequantize(
         }
         QuantStore::PackedU32(_) => {
             let input = raw_in.as_tensor::<Vector<Q, NQ>>();
-            let mut output = raw.raw0.as_mut().unwrap().as_owned::<Vector<F, NF>>();
             microkernel
                 .runtime()
                 .map_dequantize_packed::<F, NF, FS, Q, NQ>(
@@ -611,13 +674,7 @@ fn run_unit_strided_cast<ES: Numeric, ED: Numeric>(
     let define!(Src) = elem_type_of::<ES>();
     let define!(Dst) = elem_type_of::<ED>();
     let src = operands.raw_input0().as_tensor::<Src>();
-    let mut dst = raw_outputs
-        .as_mut()
-        .unwrap()
-        .raw0
-        .as_mut()
-        .unwrap()
-        .as_owned::<Dst>();
+    let mut dst = raw0_owned::<Dst>(raw_outputs);
     let elements = operands.u32_scalar(0usize) as usize;
     run_unit_strided_cast_loop::<Src, Dst>(src, &mut dst, elements, partitioning);
 }
@@ -645,103 +702,65 @@ fn run_unit_index_compose(
 ) {
     let blocks = operands.raw_input0().as_tensor::<u32>();
     let pages = operands.raw_input1().as_tensor::<u32>();
-    let mut out = raw_outputs
-        .as_mut()
-        .unwrap()
-        .raw0
-        .as_mut()
-        .unwrap()
-        .as_owned::<u32>();
+    let mut out = raw0_owned::<u32>(raw_outputs);
     let listed = operands.u32_scalar(0usize);
     let page_blocks = operands.u32_scalar(2usize);
     let last_page = operands.u32_scalar(3usize);
+    let total = out.len();
 
+    for unit in partitioning {
+        let entry = unit.origin(HELPER_1D_DIM);
+        if entry < total {
+            let entry_u32 = entry as u32;
+            let sequence = (entry_u32 / listed) as usize;
+            let slot = (entry_u32 % listed) as usize;
+            index_compose_entry(
+                operands,
+                blocks,
+                pages,
+                &mut out,
+                sequence,
+                slot,
+                page_blocks,
+                last_page,
+            );
+        }
+    }
+}
+
+#[cube]
+fn index_compose_entry(
+    operands: &KernelOperands,
+    blocks: &Tensor<u32>,
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    sequence: usize,
+    slot: usize,
+    page_blocks: u32,
+    last_page: u32,
+) {
     if operands.has_divmod0() {
-        run_unit_index_compose_fast(
+        UnitIndexComposeMicrokernel::index_compose(
             blocks,
             pages,
-            &mut out,
-            listed,
+            out,
+            sequence,
+            slot,
             operands.divmod0(),
             page_blocks,
             last_page,
-            partitioning,
         );
     } else {
-        run_unit_index_compose_plain(
+        UnitIndexComposeMicrokernel::index_compose_plain(
             blocks,
             pages,
-            &mut out,
-            listed,
+            out,
+            sequence,
+            slot,
             operands.u32_scalar(1usize),
             page_blocks,
             last_page,
-            partitioning,
         );
-    }
-}
-
-#[cube]
-fn run_unit_index_compose_fast(
-    blocks: &Tensor<u32>,
-    pages: &Tensor<u32>,
-    out: &mut Tensor<u32>,
-    listed: u32,
-    blocks_per_page: cubecl::std::FastDivmod<u32>,
-    page_blocks: u32,
-    last_page: u32,
-    partitioning: &Partitioning,
-) {
-    let total = out.len();
-    for unit in partitioning {
-        let entry = unit.origin(HELPER_1D_DIM);
-        if entry < total {
-            let entry_u32 = entry as u32;
-            let sequence = (entry_u32 / listed) as usize;
-            let slot = (entry_u32 % listed) as usize;
-            UnitIndexComposeMicrokernel::index_compose(
-                blocks,
-                pages,
-                out,
-                sequence,
-                slot,
-                blocks_per_page,
-                page_blocks,
-                last_page,
-            );
-        }
-    }
-}
-
-#[cube]
-fn run_unit_index_compose_plain(
-    blocks: &Tensor<u32>,
-    pages: &Tensor<u32>,
-    out: &mut Tensor<u32>,
-    listed: u32,
-    blocks_per_page: u32,
-    page_blocks: u32,
-    last_page: u32,
-    partitioning: &Partitioning,
-) {
-    let total = out.len();
-    for unit in partitioning {
-        let entry = unit.origin(HELPER_1D_DIM);
-        if entry < total {
-            let entry_u32 = entry as u32;
-            let sequence = (entry_u32 / listed) as usize;
-            let slot = (entry_u32 % listed) as usize;
-            UnitIndexComposeMicrokernel::index_compose_plain(
-                blocks,
-                pages,
-                out,
-                sequence,
-                slot,
-                blocks_per_page,
-                page_blocks,
-                last_page,
-            );
-        }
     }
 }
 
@@ -750,31 +769,27 @@ fn run_unit_fft(
     operands: &KernelOperands,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: UnitFftMicrokernel,
-    #[comptime] work_dim: Dimension,
-    #[comptime] items_per_unit: usize,
 ) {
+    let (work_dim, items_per_unit) = comptime!(unit_work_dim(&blueprint));
     let raw = raw_outputs.as_mut().unwrap();
-    let define!(F) = raw.raw0.as_ref().unwrap().element();
-    let rank = raw.raw0.as_ref().unwrap().rank();
-    let has_in1 = microkernel.has_input1();
-    let has_out1 = microkernel.has_output1();
+    let raw0 = raw.raw0_ref();
+    let define!(F) = raw0.element();
+    let rank = raw0.rank();
 
     let in0 = operands.raw_input0().as_tensor::<F>();
-    let in1: ComptimeOption<&Tensor<F>> = if has_in1 {
-        ComptimeOption::new_Some(operands.raw_input1().as_tensor::<F>())
-    } else {
-        ComptimeOption::new_None()
-    };
+    let in1 = operands.optional_raw_tensor::<F>(1usize, microkernel.has_input1());
     let total = operands.u32_scalar(0usize);
     let param0 = operands.u32_scalar(1usize);
     let param1 = operands.u32_scalar(2usize);
     let scale = operands.f32_scalar_at(0usize);
 
-    let mut out0 = raw.raw0.as_mut().unwrap().as_owned::<F>();
-    if has_out1 {
-        let mut out1 = raw.raw1.as_mut().unwrap().as_owned::<F>();
-        microkernel.runtime().fft::<F>(
+    let mut out0 = raw.raw0_owned::<F>();
+    let runtime = microkernel.runtime();
+    if microkernel.has_output1() {
+        let mut out1 = raw.raw1_owned::<F>();
+        runtime.fft::<F>(
             partitioning,
             in0,
             &in1,
@@ -789,7 +804,7 @@ fn run_unit_fft(
             rank,
         );
     } else {
-        microkernel.runtime().fft::<F>(
+        runtime.fft::<F>(
             partitioning,
             in0,
             &in1,

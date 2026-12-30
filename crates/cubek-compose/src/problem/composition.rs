@@ -247,14 +247,8 @@ impl ProblemComposition {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> TensorId {
-        let subspace_dims = union_dims(&self.operands, inputs, out_dims);
         let out = self.alloc_operand(out_dims.to_vec());
-        self.push_node(
-            ElementaryProblem::DomainTransform(kind),
-            inputs.to_vec(),
-            vec![out],
-            subspace_dims,
-        );
+        self.push_domain_transform(kind, inputs, out_dims, vec![out]);
         out
     }
 
@@ -271,15 +265,9 @@ impl ProblemComposition {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> (TensorId, TensorId) {
-        let subspace_dims = union_dims(&self.operands, inputs, out_dims);
         let out0 = self.alloc_operand(out_dims.to_vec());
         let out1 = self.alloc_operand(out_dims.to_vec());
-        self.push_node(
-            ElementaryProblem::DomainTransform(kind),
-            inputs.to_vec(),
-            vec![out0, out1],
-            subspace_dims,
-        );
+        self.push_domain_transform(kind, inputs, out_dims, vec![out0, out1]);
         (out0, out1)
     }
 
@@ -401,6 +389,22 @@ impl ProblemComposition {
         );
     }
 
+    fn push_domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+        outputs: Vec<TensorId>,
+    ) {
+        let subspace_dims = union_dims(&self.operands, inputs, out_dims);
+        self.push_node(
+            ElementaryProblem::DomainTransform(kind),
+            inputs.to_vec(),
+            outputs,
+            subspace_dims,
+        );
+    }
+
     fn push_node(
         &mut self,
         problem: ElementaryProblem,
@@ -505,10 +509,10 @@ fn reduce_output_dims(
     dims: &[Dimension],
 ) -> Vec<Dimension> {
     let in_dims = operand_dims(operands, input);
-    match algebra.is_streaming_bridge() {
-        true => in_dims.to_vec(),
-        false => filter_out_dims(in_dims, dims),
+    if algebra.is_streaming_bridge() {
+        return in_dims.to_vec();
     }
+    filter_out_dims(in_dims, dims)
 }
 
 fn contract_dims(

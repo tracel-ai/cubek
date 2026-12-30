@@ -2,13 +2,9 @@
 //! staged and last-arrival shuffle Stream-K contractions.
 
 use core::num::NonZeroUsize;
-use std::borrow::Cow;
 
-use cubecl::features::AtomicUsage;
-use cubecl::ir::{ElemType, Type, UIntKind};
-use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Space};
 use cubek_microkernel::matmul::cube::{
@@ -23,16 +19,15 @@ use cubek_microkernel::matmul::{
     MatmulRowsKind, MatmulWorkItem,
 };
 use cubek_std::Hardware;
-use cubek_std::layout::stored::{BlockScales, Packing};
+use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
-use super::block_scaled::BlockScaledStep;
 use super::cube_shuffle::{CUBE_SHUFFLE_CAPPED_BATCHED, CubeShuffleContractPreparer};
-use super::cube_staged::CubeStagedContractPreparer;
+use super::cube_staged::{CubeStagedContractPreparer, StagedLaneRun};
 use super::specs::{
     MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K, MATMUL_WORKSPACE_REQUIRED,
     MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TiledContractProblem,
@@ -40,7 +35,6 @@ use super::specs::{
 };
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
-use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, HypercubeShuffleContractNode, MicrokernelNode, StagePlan,
@@ -177,22 +171,29 @@ impl HypercubeContractPreparer {
         check_nonzero_extents(problem)?;
         check_u32_atomics(hw)?;
 
-        let stated = build_staged_item(hw, problem, &settings, fill)?;
-        let read = problem.read_as(stated.2.statement().planned_space);
+        let stated_item = TiledView::new(problem, MatmulRowsKind::Tiled)?.work_item();
+        let stated_mk = pick_hypercube_staged(hw, &stated_item, &settings, fill)?;
+        let (read, microkernel) = problem.read_as_or_reuse(
+            stated_mk.statement().planned_space,
+            stated_mk,
+            |restated| {
+                let item = TiledView::new(restated, MatmulRowsKind::Tiled)?.work_item();
+                pick_hypercube_staged(hw, &item, &settings, fill)
+            },
+        )?;
         let problem: &TiledContractProblem = &read;
-        let (view, item, microkernel) = match read {
-            Cow::Borrowed(_) => stated,
-            Cow::Owned(_) => build_staged_item(hw, problem, &settings, fill)?,
-        };
+        let view = TiledView::new(problem, MatmulRowsKind::Tiled)?;
+        let item = view.work_item();
         let by_tma = fill.engine == CopyEngine::Tma;
         let block_scales =
             problem.block_scales_for(microkernel.statement().block_scales, by_tma)?;
-        if microkernel.cube().decoded().is_some() {
-            view.check_reads(hw)?;
-        }
-        if microkernel.cube().plane().instruction().block_scaled() {
-            BlockScaledStep::check_plane(hw, &item.packings(), microkernel.cube().plane(), by_tma)?;
-        }
+        CubeStagedContractPreparer::check_staged_reads(
+            hw,
+            &view,
+            &item,
+            microkernel.cube(),
+            by_tma,
+        )?;
         let target = hypercube_cubes(hw, cubes_per_worker_count)?;
         let dimensions = [item.dimensions.m, item.dimensions.n];
         let cube_space = view
@@ -205,15 +206,14 @@ impl HypercubeContractPreparer {
         };
         let resolved =
             microkernel.resolve(hw, &contracted, item.packings(), &cube_space, neighbours)?;
-        if by_tma {
-            CubeStagedContractPreparer::check_tma_fill(
-                hw,
-                problem,
-                &contracted,
-                &cube_space,
-                resolved.microkernel.cube(),
-            )?;
-        }
+        CubeStagedContractPreparer::check_fill_engine(
+            hw,
+            fill.engine,
+            problem,
+            &contracted,
+            &cube_space,
+            resolved.microkernel.cube(),
+        )?;
         let partitioning = view.shared_partitioning(
             resolved.microkernel.cube().launch_tiling(),
             &dimensions,
@@ -261,7 +261,7 @@ impl HypercubeContractPreparer {
                 .plane()
                 .registers_per_unit(&contracted, grid.planes().width),
         );
-        let contract_meta = Box::new(ContractBindMeta {
+        let contract_meta = ContractBindMeta {
             fill_engine: statement.fill_engine,
             block_scales,
             stage: Some(partitioning.stage()),
@@ -273,7 +273,7 @@ impl HypercubeContractPreparer {
                 MatmulRowsKind::Tiled,
                 &partitioning,
             )
-        });
+        };
         let launch = StageLaunch {
             workspace_layout: Some(layout),
             ..problem.stage_launch(Scope::Hypercube, partitioning, resources, widths.out)
@@ -281,20 +281,19 @@ impl HypercubeContractPreparer {
         let meta = StageBlueprintMeta {
             storage: resolved.storage,
             tile_slot_count: microkernel.cube().pipelining().stage_count() as u16,
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             masks_out,
-            cube_order: CubeOrder::RowMajor,
-            compiled_partitioning: Some(compiled),
-            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        problem.finalize_prepared(
             hw,
+            stage,
             contract,
             include_estimate,
             grid,
             launch,
-            &[],
+            widths,
+            compiled,
+            contract_meta,
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(Box::new(
                 resolved.walk,
             ))),
@@ -331,9 +330,7 @@ impl HypercubeContractPreparer {
         problem.check_single_role()?;
         problem.check_outer_scales()?;
         check_nonzero_extents(problem)?;
-        let Some(packing) = problem.rhs_packing() else {
-            return Err(HYPERCUBE_SHUFFLE_PACKED_RHS_ONLY);
-        };
+        let packing = problem.require_rhs_packing(HYPERCUBE_SHUFFLE_PACKED_RHS_ONLY)?;
         if !hw.properties.features.device_memory_scope {
             return Err(HYPERCUBE_NO_DEVICE_MEMORY_SCOPE);
         }
@@ -355,9 +352,7 @@ impl HypercubeContractPreparer {
         let Some(blocks) = item.blocks else {
             return Err(HYPERCUBE_SHUFFLE_PACKED_RHS_ONLY);
         };
-        if !view.distributed_batch_dimensions().is_empty() {
-            return Err(CUBE_SHUFFLE_CAPPED_BATCHED);
-        }
+        view.check_unbatched(CUBE_SHUFFLE_CAPPED_BATCHED)?;
         let output = output_dims_in_blocks(&blocks);
         let dimensions = [item.dimensions.m, item.dimensions.n];
         if output != dimensions {
@@ -367,10 +362,10 @@ impl HypercubeContractPreparer {
             return Err(MATMUL_PACKED_WALK_PAST_K);
         }
 
-        let boxes = problem.n.div_ceil(microkernel.box_columns()).max(1);
+        let boxes = CubeShuffleContractPreparer::box_count(problem.n, &microkernel);
         let k_steps = (blocks.k / step_blocks).max(1);
         let line = boxes.saturating_mul(k_steps);
-        let cubes = NonZeroUsize::new(target.get().min(line)).expect("line is at least one");
+        let cubes = NonZeroUsize::new(target.get().min(line)).unwrap_or(NonZeroUsize::MIN);
         let partitioning = view.shared_partitioning(statement.tiling, &dimensions, cubes);
         partitioning.check_packed_walk_k(true)?;
 
@@ -398,11 +393,10 @@ impl HypercubeContractPreparer {
         };
         let grid =
             StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
-        partitioning.check_storage_tiles(
+        partitioning.check_field_storage_tiles(
             problem,
             item.blocks.as_ref(),
             widths,
-            MatmulOperands::all(BlockScales::Fields),
             &grid.launch.cube_count,
         )?;
         let compiled = partitioning.compiled_for(problem, item.blocks.as_ref());
@@ -412,34 +406,28 @@ impl HypercubeContractPreparer {
         let est_leaf = partitioning.leaf();
         let est_cells = partitioning.cells();
         let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-        let contract_meta = Box::new(ContractBindMeta {
+        let contract_meta = ContractBindMeta {
             streaming_rhs: true,
-            ..problem.base_bind_meta(
-                &microkernel.statement(),
-                item.kernel_elements(),
-                MatmulRowsKind::Whole,
-                &partitioning,
-            )
-        });
+            ..problem.item_bind_meta(&microkernel, &item, MatmulRowsKind::Whole, &partitioning)
+        };
         let launch = StageLaunch {
             workspace_layout: Some(layout),
             ..problem.stage_launch(Scope::Hypercube, partitioning, resources, widths.out)
         };
         let meta = StageBlueprintMeta {
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             masks_out,
-            cube_order: CubeOrder::RowMajor,
-            compiled_partitioning: Some(compiled),
-            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        problem.finalize_prepared(
             hw,
+            stage,
             contract,
             include_estimate,
             grid,
             launch,
-            &[],
+            widths,
+            compiled,
+            contract_meta,
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeShuffle(Box::new(
                 HypercubeShuffleContractNode {
                     microkernel: microkernel.resolved(),
@@ -467,9 +455,7 @@ impl HypercubeContractPreparer {
 }
 
 fn check_nonzero_extents(problem: &TiledContractProblem) -> Result<(), Decline> {
-    if problem.stated_rows == 0
-        || problem.n == 0
-        || problem.k == 0
+    if [problem.stated_rows, problem.n, problem.k].contains(&0)
         || problem.batches.iter().any(|&(_, ext)| ext == 0)
     {
         return Err(MATMUL_ZERO_EXTENT_UNSUPPORTED);
@@ -478,15 +464,7 @@ fn check_nonzero_extents(problem: &TiledContractProblem) -> Result<(), Decline> 
 }
 
 fn check_u32_atomics(hw: &Hardware) -> Result<(), Decline> {
-    let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-    if !hw
-        .properties
-        .atomic_type_usage(u32_atomic)
-        .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
-    {
-        return Err(MATMUL_ATOMIC_U32_UNSUPPORTED);
-    }
-    Ok(())
+    StageExtractor::require_u32_atomic_counter(hw, MATMUL_ATOMIC_U32_UNSUPPORTED)
 }
 
 fn hypercube_cubes(hw: &Hardware, cubes_per_worker: NonZeroUsize) -> Result<NonZeroUsize, Decline> {
@@ -495,25 +473,6 @@ fn hypercube_cubes(hw: &Hardware, cubes_per_worker: NonZeroUsize) -> Result<NonZ
         .and_then(|w| NonZeroUsize::new(w as usize))
         .ok_or(HYPERCUBE_CONTRACT_UNSIZED)?;
     Ok(workers.saturating_mul(cubes_per_worker))
-}
-
-fn build_staged_item<'a>(
-    hw: &Hardware,
-    problem: &'a TiledContractProblem,
-    settings: &HypercubeStagedMatmulMicrokernelSettings,
-    fill: CubeStagedFill,
-) -> Result<
-    (
-        TiledView<'a>,
-        MatmulWorkItem,
-        HypercubeStagedMatmulMicrokernel,
-    ),
-    Decline,
-> {
-    let view = TiledView::new(problem, MatmulRowsKind::Tiled)?;
-    let item = view.work_item();
-    let microkernel = pick_hypercube_staged(hw, &item, settings, fill)?;
-    Ok((view, item, microkernel))
 }
 
 fn pick_hypercube_staged(
@@ -615,10 +574,16 @@ fn hypercube_staged_widths(
     let sum = problem.sum();
     let partials_start = ElemAlignment::at_start(partials_start_bytes, sum.size());
     let sum_ceiling = hw.vector_ceiling(sum);
-    match item.blocks {
-        None => {
-            let mut vectorization = Vectorization::new();
-            microkernel.vectorize(&partitioning.cube_space(), &mut vectorization);
+    CubeStagedContractPreparer::resolve_staged_widths(
+        hw,
+        problem,
+        item,
+        microkernel,
+        microkernel.cube(),
+        partitioning,
+        storage,
+        StagedLaneRun::Skip,
+        |vectorization| {
             vectorization.require(VectorRequirement::Access {
                 operand: MatmulOperand::Out,
                 elements: sum_ceiling,
@@ -627,27 +592,8 @@ fn hypercube_staged_widths(
                 operand: MatmulOperand::Out,
                 alignment: partials_start,
             });
-            problem.resolve_float_widths(hw, microkernel, partitioning, vectorization)
-        }
-        Some(_) => CubeStagedContractPreparer::widths_in_blocks(
-            hw,
-            problem,
-            item,
-            microkernel.cube(),
-            partitioning,
-            storage,
-            |vectorization| {
-                vectorization.require(VectorRequirement::Access {
-                    operand: MatmulOperand::Out,
-                    elements: sum_ceiling,
-                });
-                vectorization.require(VectorRequirement::Aligned {
-                    operand: MatmulOperand::Out,
-                    alignment: partials_start,
-                });
-            },
-        ),
-    }
+        },
+    )
 }
 
 fn one_run_partitioning(partitioning: &TiledPartitioning, cubes: usize) -> TiledPartitioning {
@@ -664,13 +610,9 @@ fn one_run_partitioning(partitioning: &TiledPartitioning, cubes: usize) -> Tiled
     let depth = partitioning.stage().extent(walked);
     let line = tiles * cube.extent(walked).div_ceil(depth);
     let run = line.div_ceil(cubes) * depth;
-    let extents: Vec<(Dimension, usize)> = cube
-        .extents()
-        .map(|(dim, ext)| (dim, if dim == walked { run } else { ext }))
-        .collect();
     TiledPartitioning::new(
         partitioning.as_tile().clone(),
-        Space::new(&extents),
+        TiledPartitioning::replace_extent(&cube, walked, run),
         partitioning.batch_dimensions().to_vec(),
         partitioning.rows_kind(),
     )
@@ -685,10 +627,10 @@ fn estimate_hypercube_staged(
     grid: &Grid,
     estimate: &mut KernelEstimate,
 ) {
-    let cubes = grid.cubes().expect("a static grid") as usize;
+    let cubes = CubeShuffleContractPreparer::grid_cubes_min_one(grid) as usize;
     let run = one_run_partitioning(partitioning, cubes);
     microkernel.estimate(item, &run.cube_space(), grid.planes(), estimate);
-    if let Some(staging) = estimate.staging.as_mut() {
+    CubeStagedContractPreparer::with_staging(estimate, |staging| {
         let totals = problem.operand_bytes();
         for (stream, total) in
             staging
@@ -701,7 +643,7 @@ fn estimate_hypercube_staged(
         for (stream, total) in staging.writes.iter_mut().zip([totals.out, partials_bytes]) {
             stream.operand_bytes = Some(total);
         }
-    }
+    });
 }
 
 #[allow(
@@ -724,11 +666,10 @@ fn estimate_hypercube_shuffle(
     let [rows, k] = [rows_count as u64, problem.k as u64];
     let box_cols = box_columns.max(1);
     let boxes = (problem.n as u64).div_ceil(box_cols).max(1);
-    let planes = microkernel.planes_along_k().get() as u64;
-    let step_k = (microkernel.step_depth(leaf) as u64 * planes).max(1);
+    let step_k = CubeShuffleContractPreparer::step_k_for(microkernel, leaf);
     let k_steps = k.div_ceil(step_k).max(1);
     let line = boxes * k_steps;
-    let cubes = grid.cubes().expect("a static grid").max(1);
+    let cubes = CubeShuffleContractPreparer::grid_cubes_min_one(grid);
     let run_steps = line.div_ceil(cubes);
     let avg_k = (boxes * k).div_ceil(cubes);
     let totals = problem.operand_bytes();

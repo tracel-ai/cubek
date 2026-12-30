@@ -1846,6 +1846,7 @@ mod tests {
             (1, Pipelining::SINGLE),
             (2, Pipelining::DOUBLE),
             (4, Pipelining::SINGLE),
+            (4, Pipelining::TRIPLE),
         ] {
             let la_setting = decode_last_arrival_setting(pv, pipelining, 4);
             let part_setting = HypercubeFragmentPartialAttentionRoutineSettings {
@@ -1982,6 +1983,24 @@ mod tests {
                     main.blueprint().clone(),
                     [sum, staged, prob, out_elem],
                 );
+                if label == "last-arrival" {
+                    use cubecl::ir::pliron::printable::Printable;
+                    let ir = builder
+                        .scope
+                        .state()
+                        .entry_func
+                        .disp(builder.scope.ctx())
+                        .to_string();
+                    let after_plane_sync = ir
+                        .split_once("sync_scope Plane")
+                        .expect("fragment partial drain issues sync_plane")
+                        .1;
+                    assert_eq!(
+                        after_plane_sync.matches("sync_scope Cube").count(),
+                        1,
+                        "single-row-group parallel drain must emit only count_shared_arrival's sync_cube (pv={pv})"
+                    );
+                }
             }
         }
 
@@ -2034,5 +2053,284 @@ mod tests {
                 .is_empty(),
             "multi-query prefill must keep KV tiles cached in L2"
         );
+    }
+
+    #[test]
+    fn blackwell_ir_expands_decode_held_query_split_keys_and_triple_buffered() {
+        use crate::kernels::test_support::offering_fp8;
+        use crate::kernels::{
+            AttentionCache, AttentionQueries, AttentionScoring, AttentionVisibility,
+            CubeStagedAttentionRoutineSettings, KvSource, QueryOrder, QueryPlacement,
+        };
+        use core::num::NonZeroUsize;
+        use cubecl::frontend::{DynamicScalar, GenericSlot};
+        use cubecl::ir::attributes::streaming_buffer_positions;
+        use cubecl::ir::pliron::printable::Printable;
+        use cubecl::ir::{AddressType, settings};
+        use cubecl::prelude::{
+            ComptimeOption, ComptimeOptionArgs, Const, KernelBuilder, KernelLauncher,
+            KernelSettings, LaunchArg,
+        };
+        use cubecl::tile::Partitioning;
+        use cubecl::tile::launch::{Destination, OutputArgs};
+        use cubecl::tile::stage::Pipelining;
+        use cubek_compose::settings::{CacheLines, CubeStagedDualContractMicrokernelSettings};
+        use cubek_compose::{BoxedTileTensor, KernelOperands, RawOutputs, cube_composition_kernel};
+        use cubek_microkernel::dual_contract::plane::{
+            LhsHolder, PlaneFragmentDualContractMicrokernelSettings,
+        };
+        use cubek_std::microkernel::StageLayout;
+
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let client = cubecl::test_device().client();
+        let hw = offering_fp8();
+        let zeros = |shape: &[usize], elem: ElemType| {
+            PlainTensor::from_handle(TensorHandle::zeros(&client, shape.to_vec(), elem))
+        };
+
+        let (batch, heads, kv_heads, head_dim, val_dim, page_size, pages_per_seq) = (
+            32usize, 32usize, 8usize, 128usize, 128usize, 64usize, 8usize,
+        );
+        let pool_pages = batch * pages_per_seq;
+        let kv = KvSource::new(AttentionCache::float(
+            zeros(&[pool_pages, kv_heads, page_size, head_dim], E4M3),
+            zeros(&[pool_pages, kv_heads, page_size, val_dim], E4M3),
+        ))
+        .paged(zeros(&[batch, pages_per_seq], U32));
+        let lengths = zeros(&[batch], U32);
+        let decode_queries = AttentionQueries::Dense {
+            query: zeros(&[batch, heads, 1, head_dim], BF16),
+            lengths: lengths.clone(),
+        };
+        let decode_out = zeros(&[batch, 1, heads, val_dim], BF16);
+        let tensors_no_lse = AttentionTensors::attention(
+            &client,
+            decode_queries.clone(),
+            kv.clone(),
+            AttentionScoring::standard(AttentionVisibility::new(false, None, QueryPlacement::Last)),
+            decode_out.clone(),
+        )
+        .expect("paged FP8 decode tensors");
+        let tensors_with_lse = AttentionTensors::attention(
+            &client,
+            decode_queries,
+            kv.clone(),
+            AttentionScoring::standard(AttentionVisibility::new(false, None, QueryPlacement::Last)),
+            decode_out,
+        )
+        .expect("paged FP8 decode tensors")
+        .with_logsumexp(zeros(&[batch, heads, 1], F32))
+        .expect("decode logsumexp");
+        let tensors_multi_group_lse = AttentionTensors::attention(
+            &client,
+            AttentionQueries::Dense {
+                query: zeros(&[batch, heads, 16, head_dim], BF16),
+                lengths,
+            },
+            kv,
+            AttentionScoring::standard(AttentionVisibility::new(false, None, QueryPlacement::Last)),
+            zeros(&[batch, 16, heads, val_dim], BF16),
+        )
+        .expect("paged FP8 multi-query tensors")
+        .with_logsumexp(zeros(&[batch, heads, 16], F32))
+        .expect("multi-query logsumexp");
+
+        let expand_case = |tensors: &AttentionTensors,
+                           setting: CubeStagedAttentionRoutineSettings,
+                           expected_streaming: Vec<usize>|
+         -> (usize, usize, usize, cubecl::CubeCount, String) {
+            let binder = AttentionBinder::new(tensors);
+            let problem = tensors.problem();
+            let prepared = AttentionSettingLauncher::prepare(
+                &hw,
+                &problem.unbounded(),
+                AttentionRoutineSettings::CubeStaged(setting),
+            )
+            .unwrap_or_else(|e| panic!("prepare {setting}: {e:?}"));
+            let main = prepared.prepared_launch();
+            let meta = main.dual_contract_meta().unwrap();
+            let grid = main.grid();
+            let mut bind_grid = grid.clone();
+            bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+            bind_grid.shared_memory = 0;
+
+            let binding = binder
+                .bind_for_grid(main, &bind_grid, meta, &AttentionQueryArg::AsStored)
+                .expect("cube staged binds");
+            let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
+
+            let max_q_blocks = cubek_compose::PackedQueryGrid::max_q_blocks(
+                problem.query_count,
+                binding.query_count as usize,
+                meta.box_row_count,
+            );
+            let operands_arg = KernelOperandsLaunch::dual_contract(
+                binding.query,
+                key_a,
+                val_a,
+                None,
+                binding.mask,
+                binding.distance_bias,
+                RawTensorLaunch::u32(binding.lengths),
+                binding.query_ends.map(RawTensorLaunch::u32),
+                &[binding.query_count, max_q_blocks, problem.key_count as u32],
+                binding.scale,
+            );
+            let ks = KernelSettings::new(
+                settings::Dim3::new_3d(
+                    grid.launch.cube_dim.x,
+                    grid.launch.cube_dim.y,
+                    grid.launch.cube_dim.z,
+                ),
+                settings::ExecutionMode::Checked,
+                AddressType::U32,
+            );
+            let mut launcher = KernelLauncher::new(ks.clone());
+            let mut builder = KernelBuilder::new(ks);
+            builder.scope.device_properties(hw.properties.clone());
+            builder.scope.state_mut().target_properties = (*hw.target).clone();
+
+            let [sum, staged, prob, out_elem] = meta.kernel_elements;
+            type Es = DynamicScalar<GenericSlot<1>>;
+            type Ev = DynamicScalar<GenericSlot<2>>;
+            type Eo = DynamicScalar<GenericSlot<3>>;
+            builder.scope.register_type::<Es>(staged);
+            builder.scope.register_type::<Ev>(prob);
+            builder.scope.register_type::<Eo>(out_elem);
+
+            let operands_c = KernelOperands::register(operands_arg, &mut launcher);
+            let unbound_c = ComptimeOption::<
+                <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::register(ComptimeOptionArgs::None, &mut launcher);
+            let o_c = <Buffered as Destination>::Arg::<Eo>::register(
+                OutputArgs::Tensor(binding.out.arg()),
+                &mut launcher,
+            );
+            let aux_c = <ComptimeOption<&mut BoxedTileTensor> as LaunchArg>::register(
+                ComptimeOptionArgs::from(binding.logsumexp.map(Box::new)),
+                &mut launcher,
+            );
+            let raw_out_c =
+                ComptimeOption::<RawOutputs>::register(ComptimeOptionArgs::None, &mut launcher);
+            let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+
+            let operands_e = KernelOperands::expand(&operands_c, &mut builder);
+            let unbound_e = ComptimeOption::<
+                <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::expand(&unbound_c, &mut builder);
+            let mut o_e = <Buffered as Destination>::Arg::<Eo>::expand(&o_c, &mut builder);
+            let aux_e =
+                <ComptimeOption<&mut BoxedTileTensor> as LaunchArg>::expand(&aux_c, &mut builder);
+            let mut raw_out_e = ComptimeOption::<RawOutputs>::expand(&raw_out_c, &mut builder);
+            let part_e = Partitioning::expand(&part_c, &mut builder);
+
+            assert_eq!(
+                streaming_buffer_positions(builder.scope.ctx(), builder.scope.state().entry_func),
+                expected_streaming,
+                "unexpected streaming buffers for {setting}"
+            );
+
+            cube_composition_kernel::expand::<f32, Es, Ev, Eo, Const<1>, Buffered, StoredTileOperand>(
+                &builder.scope,
+                1,
+                &operands_e,
+                &unbound_e,
+                &mut o_e,
+                aux_e,
+                &mut raw_out_e,
+                part_e,
+                main.blueprint().clone(),
+                [sum, staged, prob, out_elem],
+            );
+
+            let ir = builder
+                .scope
+                .state()
+                .entry_func
+                .disp(builder.scope.ctx())
+                .to_string();
+            (
+                meta.widths.rhs1,
+                meta.widths.out,
+                grid.planes().count,
+                grid.launch.cube_count.clone(),
+                ir,
+            )
+        };
+
+        for (seq_kv, pk, pv, pipelining, with_lse) in [
+            (4usize, 1usize, 4usize, Pipelining::TRIPLE, false),
+            (4, 2, 2, Pipelining::DOUBLE, false),
+            (4, 2, 2, Pipelining::DOUBLE, true),
+        ] {
+            let tensors = if with_lse {
+                &tensors_with_lse
+            } else {
+                &tensors_no_lse
+            };
+            let setting = CubeStagedAttentionRoutineSettings {
+                microkernel: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, seq_kv)
+                        .querying(LhsHolder::Registers)
+                        .along(CacheLines::AsStored),
+                    heads: NonZeroUsize::MIN,
+                    planes_along_queries: NonZeroUsize::MIN,
+                    planes_along_keys: NonZeroUsize::new(pk).unwrap(),
+                    planes_along_values: NonZeroUsize::new(pv).unwrap(),
+                    pipelining,
+                    layout: StageLayout::SwizzledBlocks,
+                },
+                queries: QueryOrder::LastFirst,
+            };
+            assert!(setting.microkernel.is_decode_held_query());
+            let (v_width, out_width, planes, cube_count, ir) =
+                expand_case(tensors, setting, vec![1, 3]);
+            assert_eq!(v_width, 16);
+            assert_eq!(out_width, 1);
+            assert_eq!(planes, pk * pv);
+            let cubecl::CubeCount::Static(cx, cy, cz) = cube_count else {
+                panic!("expected static cube count, got {cube_count:?}");
+            };
+            assert_eq!((cx * cy * cz) as usize, batch * kv_heads);
+            assert!(!ir.contains("sync_scope Device"));
+            assert_eq!(ir.matches("sync_scope Plane").count(), usize::from(pk > 1));
+
+            if pk == 2 && !with_lse {
+                let staged_q = CubeStagedAttentionRoutineSettings {
+                    microkernel: CubeStagedDualContractMicrokernelSettings {
+                        plane: setting.microkernel.plane.querying(LhsHolder::Stage),
+                        ..setting.microkernel
+                    },
+                    ..setting
+                };
+                let (_, _, _, _, staged_ir) = expand_case(tensors, staged_q, vec![1, 3]);
+                assert_eq!(
+                    staged_ir.matches("sync_scope Cube").count(),
+                    ir.matches("sync_scope Cube").count() + 1,
+                    "register-held query must omit the query-staging sync_cube"
+                );
+            }
+        }
+
+        let multi_group = CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 4)
+                    .querying(LhsHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: NonZeroUsize::new(2).unwrap(),
+                planes_along_queries: NonZeroUsize::MIN,
+                planes_along_keys: NonZeroUsize::new(2).unwrap(),
+                planes_along_values: NonZeroUsize::new(2).unwrap(),
+                pipelining: Pipelining::DOUBLE,
+                layout: StageLayout::SwizzledBlocks,
+            },
+            queries: QueryOrder::LastFirst,
+        };
+        let (_, _, mg_planes, _, mg_ir) =
+            expand_case(&tensors_multi_group_lse, multi_group, Vec::new());
+        assert_eq!(mg_planes, 8);
+        assert!(!mg_ir.contains("sync_scope Device"));
+        assert_eq!(mg_ir.matches("sync_scope Plane").count(), 1);
     }
 }
