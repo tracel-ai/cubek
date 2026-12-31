@@ -280,18 +280,16 @@ impl AttentionScheduleMapper {
                 }
                 let microkernels =
                     HypercubeStagedDualContractMicrokernelSettings::DEFAULT.last_arrival_listed(hw);
-                map_per_cube(
-                    &[8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32],
-                    &microkernels,
-                    |microkernel, cubes_along_keys| {
-                        AttentionRoutineSettings::HypercubeLastArrivalFragment(
-                            HypercubeLastArrivalFragmentAttentionRoutineSettings {
-                                microkernel,
-                                cubes_along_keys,
-                            },
-                        )
-                    },
-                )
+                let cubes =
+                    with_worker_divisors(hw, &[8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32], 12, 32);
+                map_per_cube(&cubes, &microkernels, |microkernel, cubes_along_keys| {
+                    AttentionRoutineSettings::HypercubeLastArrivalFragment(
+                        HypercubeLastArrivalFragmentAttentionRoutineSettings {
+                            microkernel,
+                            cubes_along_keys,
+                        },
+                    )
+                })
             }
             AttentionKernel::HypercubeFragmentPartial => {
                 let microkernels =
@@ -328,6 +326,35 @@ impl AttentionScheduleMapper {
             }
         }
     }
+}
+
+fn missing_worker_divisors(
+    hw: &Hardware,
+    base: &[usize],
+    min_factor: usize,
+    max_factor: usize,
+) -> Vec<usize> {
+    let mut added = Vec::new();
+    if let Some(workers) = hw.workers() {
+        let workers = workers as usize;
+        for divisor in min_factor..=workers.min(max_factor) {
+            if workers.is_multiple_of(divisor) && !base.contains(&divisor) {
+                added.push(divisor);
+            }
+        }
+    }
+    added
+}
+
+fn with_worker_divisors(
+    hw: &Hardware,
+    base: &[usize],
+    min_factor: usize,
+    max_factor: usize,
+) -> Vec<usize> {
+    let mut factors = base.to_vec();
+    factors.extend(missing_worker_divisors(hw, base, min_factor, max_factor));
+    factors
 }
 
 fn map_per_cube<M: Copy, T>(
@@ -384,6 +411,22 @@ fn list_hypercube_shuffle_settings(
         cubes_along_keys: nonzero_count(cubes),
         ..lead
     });
+    let worker_cubes: Vec<_> = missing_worker_divisors(hw, &[8, 16, 32, 64], 12, 64)
+        .into_iter()
+        .flat_map(|cubes| {
+            [(4, 2), (4, 4)].map(move |(seq_q, planes)| {
+                with_plane(
+                    PlaneShuffleDualContractMicrokernelSettings {
+                        seq_q: nonzero_count(seq_q),
+                        units_per_key: nonzero_count(8),
+                        keys_in_flight: nonzero_count(4),
+                    },
+                    planes,
+                    cubes,
+                )
+            })
+        })
+        .collect();
     let extra_planes = [
         (lead_plane.units_per_key.get(), 1),
         (lead_plane.units_per_key.get(), 8),
@@ -447,8 +490,47 @@ fn list_hypercube_shuffle_settings(
     };
     base.into_iter()
         .chain(extra_cubes)
+        .chain(worker_cubes)
         .chain(extra_planes)
         .chain(tail)
         .map(wrap)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::devices;
+
+    #[test]
+    fn with_worker_divisors_adds_missing_wave_factors_without_duplicates() {
+        let with_workers = |workers| {
+            let mut hw = devices::strix_halo();
+            std::sync::Arc::make_mut(&mut hw.properties)
+                .hardware
+                .num_streaming_multiprocessors = workers;
+            hw
+        };
+        let la_base = &[8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32];
+        assert_eq!(
+            with_worker_divisors(&with_workers(Some(30)), la_base, 12, 32),
+            vec![8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32, 15, 30]
+        );
+        assert_eq!(
+            missing_worker_divisors(&with_workers(Some(30)), &[8, 16, 32, 64], 12, 64),
+            vec![15, 30]
+        );
+        assert_eq!(
+            with_worker_divisors(&with_workers(Some(24)), la_base, 12, 32),
+            la_base
+        );
+        assert_eq!(
+            with_worker_divisors(&with_workers(Some(36)), la_base, 12, 32),
+            vec![8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32, 18]
+        );
+        assert_eq!(
+            with_worker_divisors(&with_workers(None), la_base, 12, 32),
+            la_base
+        );
+    }
 }
