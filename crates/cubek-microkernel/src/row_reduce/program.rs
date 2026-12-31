@@ -23,6 +23,9 @@ pub struct RowReduceProgram {
     pub load: Option<MapProgram>,
     /// Whether the held row is written too: a launch binds a second output exactly then.
     pub writes_held: bool,
+    /// Whether the largest finite magnitude of what is written is raised into a word: a launch
+    /// binds one exactly then.
+    pub writes_amax: bool,
     /// Per-element prologue evaluated in `f32` over `Input(0) = x` before reduction.
     pub prologue: MapProgram,
     /// Per-row scalar post-reduction program evaluated in `f32` over
@@ -82,6 +85,7 @@ impl RowReduceProgram {
             monoid: Monoid::Max,
             load: None,
             writes_held: false,
+            writes_amax: false,
             prologue: identity,
             scalar_post: MapProgram {
                 input_count: 3,

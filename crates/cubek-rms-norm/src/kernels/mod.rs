@@ -5,6 +5,7 @@
 //! [`RmsNormRoutineProblem`]'s [`Composable`](cubek_compose::Composable) problem graph: a group
 //! of cube units (the floor on every device), a single plane per row, or a cube of planes per row.
 
+mod amax;
 mod call;
 mod candidate;
 mod key;

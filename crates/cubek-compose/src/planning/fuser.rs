@@ -114,9 +114,9 @@ fn sole_static_reduce(node: &ProblemNode) -> Option<(ReduceProblemRef<'_>, Tenso
     reduce.runtime_k_input.is_none().then_some((reduce, output))
 }
 
-fn is_full_space_max_abs(node: &ProblemNode, operands: &[OperandSpec]) -> bool {
+fn is_full_space_finite_max_abs(node: &ProblemNode, operands: &[OperandSpec]) -> bool {
     sole_static_reduce(node).is_some_and(|(reduce, output)| {
-        reduce.algebra == Algebra::MaxAbs
+        reduce.algebra == Algebra::FiniteMaxAbs
             && !reduce.dims.is_empty()
             && find_spec(operands, output, |spec| spec.id).is_some_and(|spec| spec.dims.is_empty())
     })
@@ -174,7 +174,7 @@ fn append_node_to_groups(
 ) -> Option<StageShape> {
     let node_shape = classify_node(&node.problem);
     let bridge = node.problem.is_streaming_bridge();
-    let full_max_abs = is_full_space_max_abs(&node, operands);
+    let full_max_abs = is_full_space_finite_max_abs(&node, operands);
     let quantize_to = node
         .problem
         .as_map()
@@ -224,6 +224,9 @@ fn try_merge(
         }
         (StageShape::Contraction, StageShape::Reduction) if incoming_full_space_max_abs => {
             Some(StageShape::ClosedContraction)
+        }
+        (StageShape::Reduction, StageShape::Reduction) if incoming_full_space_max_abs => {
+            Some(StageShape::Reduction)
         }
         (StageShape::ClosedContraction, StageShape::Pointwise) if incoming_quantize_to => {
             Some(StageShape::ClosedContraction)
@@ -939,7 +942,7 @@ mod tests {
         let up = comp.restrict(proj, S, 1);
         let silu = comp.map(MapOp::Silu, &[gate]);
         let gated = comp.map(MapOp::Mul, &[silu, up]);
-        let amax = comp.reduce(gated, Algebra::MaxAbs, &[M, N]);
+        let amax = comp.reduce(gated, Algebra::FiniteMaxAbs, &[M, N]);
         comp.output(gated);
         comp.output(amax);
 
@@ -994,7 +997,7 @@ mod tests {
         let lhs = comp_partial_amax.input(&[M, K]);
         let rhs = comp_partial_amax.input(&[K, N]);
         let prod = comp_partial_amax.contract(lhs, rhs, Semiring::SumProd, &[K]);
-        let row_amax = comp_partial_amax.reduce(prod, Algebra::MaxAbs, &[N]);
+        let row_amax = comp_partial_amax.reduce(prod, Algebra::FiniteMaxAbs, &[N]);
         comp_partial_amax.output(row_amax);
         let stages = CompositionFuser::new().fuse(comp_partial_amax, &[]);
         assert_eq!(stages.len(), 2);
@@ -1008,12 +1011,61 @@ mod tests {
         let lhs = comp.input(&[M, K]);
         let rhs = comp.input(&[K, N]);
         let prod = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
-        let amax = comp.reduce(prod, Algebra::MaxAbs, &[M, N]);
+        let amax = comp.reduce(prod, Algebra::FiniteMaxAbs, &[M, N]);
         let scaled = comp.map(MapOp::Silu, &[amax]);
         comp.output(scaled);
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 2);
         assert!(stages[0].problem.has_contraction());
         assert!(stages[1].problem.is_pointwise());
+    }
+
+    #[test]
+    fn fuses_a_row_norm_and_the_finite_amax_of_its_output_into_one_stage() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 4), (N, 64)]));
+        let x = comp.input(&[M, N]);
+        let sq = comp.map(MapOp::Mul, &[x, x]);
+        let total = comp.reduce(sq, Monoid::Sum, &[N]);
+        let eps = comp.scalar();
+        let rsqrt = comp.map(MapOp::RsqrtEps, &[total, eps]);
+        let out = comp.map(MapOp::Mul, &[x, rsqrt]);
+        let amax = comp.reduce(out, Algebra::FiniteMaxAbs, &[M, N]);
+        comp.output(out);
+        comp.output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].problem.outputs(), &[out, amax]);
+    }
+
+    #[test]
+    fn splits_a_row_norm_from_an_amax_over_part_of_its_output() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 4), (N, 64)]));
+        let x = comp.input(&[M, N]);
+        let total = comp.reduce(x, Monoid::Sum, &[N]);
+        let out = comp.map(MapOp::Mul, &[x, total]);
+        let amax = comp.reduce(out, Algebra::FiniteMaxAbs, &[N]);
+        comp.output(out);
+        comp.output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+
+        assert_eq!(stages.len(), 2);
+    }
+
+    #[test]
+    fn splits_a_contraction_from_an_amax_that_does_not_skip_non_finite_values() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, N]);
+        let prod = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let amax = comp.reduce(prod, Algebra::MaxAbs, &[M, N]);
+        comp.output(prod);
+        comp.output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+
+        assert_eq!(stages.len(), 2);
     }
 }

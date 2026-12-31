@@ -13,13 +13,13 @@ use cubek_microkernel::reduce::{
 };
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernel;
-use cubek_microkernel::row_reduce::{D, window_optional};
+use cubek_microkernel::row_reduce::{D, RowAmax, window_optional};
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
-use crate::launch::raw_outputs::RawOutputs;
+use crate::launch::raw_outputs::{RawOutputs, extract_atomic_u32};
 use crate::planning::{
     ContractMicrokernel, MapMicrokernel, MicrokernelNode, PlaneWindowContractNode,
     ReduceMicrokernel,
@@ -132,6 +132,7 @@ pub fn plane_composition_kernel<
                     operands,
                     &served,
                     &aux0,
+                    raw_outputs,
                     &partitioning,
                     *microkernel,
                 );
@@ -343,6 +344,7 @@ fn run_plane_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     sum: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
@@ -353,6 +355,8 @@ fn run_plane_row_reduce<S: ServedDestination>(
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
     let dim_count = comptime!(x.space().extent(D));
+    let writes_amax = comptime!(microkernel.program().writes_amax);
+    let mut amax = RowAmax::new(writes_amax);
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
@@ -365,9 +369,17 @@ fn run_plane_row_reduce<S: ServedDestination>(
             &aux_plane,
             &mut row_out,
             &sum_plane,
+            &mut amax,
             scalar0,
             dim_count,
         );
+    }
+
+    let word = extract_atomic_u32(raw_outputs, writes_amax);
+    #[comptime]
+    match word {
+        ComptimeOption::Some(word) => microkernel.runtime().raise_amax(&amax, word),
+        ComptimeOption::None => {}
     }
 }
 

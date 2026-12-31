@@ -93,6 +93,7 @@ impl RowReduceProgramKind {
                     monoid: Monoid::Sum,
                     load: None,
                     writes_held: false,
+                    writes_amax: false,
                     prologue: MapProgram {
                         input_count: 1,
                         inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
@@ -146,6 +147,7 @@ impl RowReduceProgramKind {
                     monoid: Monoid::Max,
                     load: None,
                     writes_held: false,
+                    writes_amax: false,
                     prologue: identity,
                     scalar_post: MapProgram {
                         input_count: 3,
@@ -291,6 +293,7 @@ impl ScopeChecker for RowReduceChecker {
             out.clone().binding(),
             residual.as_ref().map(|(_, sum)| sum.clone().binding()),
             scalar0,
+            None,
         )?;
         let written = |name, tensor| Written {
             name,

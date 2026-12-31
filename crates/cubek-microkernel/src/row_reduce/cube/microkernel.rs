@@ -1,3 +1,4 @@
+use crate::row_reduce::RowAmax;
 use crate::row_reduce::held_row::window_optional;
 use crate::row_reduce::plane::PlaneRowReduceMicrokernel;
 use crate::row_store::{CubeStage, CubeStore, RunShare};
@@ -15,6 +16,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     aux: &ComptimeOption<Tile>,
     out: &Tile,
     sum: &ComptimeOption<Tile>,
+    amax: &mut RowAmax,
     scalar0: ComptimeOption<f32>,
     #[comptime] plane: PlaneRowReduceMicrokernel,
     #[comptime] plane_count: usize,
@@ -52,7 +54,15 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
 
         let mut run_out = store.owner(&run, slot * run_lines);
         let aux_run = window_optional(aux, &run);
-        owner.write::<E, N>(&row, &aux_run, &mut run_out, reduced, scalar0, dim_count);
+        owner.write::<E, N>(
+            &row,
+            &aux_run,
+            &mut run_out,
+            amax,
+            reduced,
+            scalar0,
+            dim_count,
+        );
     }
 
     store.finish();

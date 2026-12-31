@@ -49,6 +49,8 @@ pub enum Algebra {
     Monoid(Monoid),
     /// Maximum absolute value.
     MaxAbs,
+    /// Largest finite magnitude: NaN and infinity are skipped.
+    FiniteMaxAbs,
     /// Logical or bitwise conjunction.
     And,
     /// Logical or bitwise disjunction.

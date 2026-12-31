@@ -1,7 +1,8 @@
 use super::CubeGroupsRowReduceMicrokernelSettings;
 use super::microkernel::cube_groups_row_reduce_microkernel;
-use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
+use crate::row_reduce::{RowAmax, RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::{CubeStage, RunShare};
+use cubecl::features::Plane;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -35,6 +36,11 @@ pub struct CubeGroupsRowReduceMicrokernel {
     reduce: GroupReduce,
     #[cube(comptime)]
     program: RowReduceProgram,
+    #[cube(comptime)]
+    has_plane_ops: bool,
+    /// The plane width, where the device commits to one.
+    #[cube(comptime)]
+    lane_count: Option<usize>,
 }
 
 /// Strategy by which a unit group reduces its per-unit partials under a compile-time monoid.
@@ -129,7 +135,8 @@ impl CubeGroupsRowReduceMicrokernel {
     /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (and
     /// optional `addend` and `aux`), writing `out` through
     /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, and the held rows into
-    /// `sum` when given.
+    /// `sum` when given, recording what it writes into `amax`.
+    /// Call [`raise_amax`](Self::raise_amax) once after the row loop, or the word stays as it was.
     ///
     /// # Assumptions
     ///
@@ -142,6 +149,8 @@ impl CubeGroupsRowReduceMicrokernel {
     ///   `has_aux_input` is true.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
+    /// - `amax` is new or recorded by this microkernel, under [`program`](Self::program)'s
+    ///   `writes_amax`, which takes [`CubeStage::Direct`].
     /// - `cube` yields at most one group per unit per call, and every unit of the cube calls this
     ///   in uniform control flow.
     #[allow(clippy::too_many_arguments)]
@@ -153,6 +162,7 @@ impl CubeGroupsRowReduceMicrokernel {
         aux: &ComptimeOption<Tile>,
         out: &Tile,
         sum: &ComptimeOption<Tile>,
+        amax: &mut RowAmax,
         scalar0: ComptimeOption<f32>,
         #[comptime] group_count: usize,
         #[comptime] stage: CubeStage,
@@ -165,6 +175,7 @@ impl CubeGroupsRowReduceMicrokernel {
             aux,
             out,
             sum,
+            amax,
             scalar0,
             comptime!(RunShare {
                 elements: self.dim_count,
@@ -176,6 +187,23 @@ impl CubeGroupsRowReduceMicrokernel {
             stage,
         );
     }
+
+    /// Raises `word` by what `amax` recorded, once a plane where the cube's units meet by plane,
+    /// and once a unit elsewhere.
+    ///
+    /// # Assumptions
+    ///
+    /// - [`program`](Self::program)'s `writes_amax` is set, and `word` holds at least one word.
+    /// - `group_count` is the one `amax` was recorded under.
+    /// - Every unit of the cube calls this in uniform control flow.
+    pub fn raise_amax(&self, amax: &RowAmax, word: &[Atomic<u32>], #[comptime] group_count: usize) {
+        let by_plane = comptime!(raises_by_plane(
+            self.unit_count * group_count,
+            self.lane_count,
+            self.has_plane_ops,
+        ));
+        amax.raise(word, by_plane);
+    }
 }
 
 impl CubeGroupsRowReduceMicrokernel {
@@ -185,6 +213,14 @@ impl CubeGroupsRowReduceMicrokernel {
             units: self.unit_count,
         }
     }
+}
+
+/// Whether a plane reduction in a cube of `units` reads units of the cube alone: the polyfilled one
+/// shuffles past the end of a last plane that is partly filled, unless the cube is a power of two.
+fn raises_by_plane(units: usize, lane_count: Option<usize>, has_plane_ops: bool) -> bool {
+    let whole =
+        lane_count.is_none_or(|lanes| units.is_multiple_of(lanes) || units.is_power_of_two());
+    has_plane_ops && whole
 }
 
 impl core::fmt::Display for CubeGroupsRowReduceMicrokernel {
@@ -250,6 +286,8 @@ fn pick_candidate(
         dim_count: item.dim_count,
         reduce: GroupReduce::of(hw, unit_count),
         program: item.program,
+        has_plane_ops: hw.properties.features.plane.contains(Plane::Ops),
+        lane_count: hw.plane_dim().ok().map(|lanes| lanes as usize),
     }
 }
 
@@ -280,6 +318,36 @@ mod tests {
             assert_eq!(GroupReduce::of(&hw, 64), GroupReduce::Halving);
         }
         assert_eq!(GroupReduce::Halving.bytes_for_unit_count(64), 256);
+    }
+
+    #[test]
+    fn a_cube_of_a_partly_filled_last_plane_raises_by_unit() {
+        let hw = devices::h100();
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram::max_center_fixture(),
+            element: ElemType::Float(FloatKind::F32),
+            dim_count: 1024,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        let group = CubeGroupsRowReduceMicrokernel::best(
+            &hw,
+            &item,
+            &CubeGroupsRowReduceMicrokernelSettings::with_unit_count(16),
+        )
+        .unwrap();
+
+        assert_eq!(group.unit_count(), 16);
+        let by_plane = |groups| {
+            raises_by_plane(
+                group.unit_count() * groups,
+                group.lane_count,
+                group.has_plane_ops,
+            )
+        };
+        assert!(by_plane(1));
+        assert!(!by_plane(3));
+        assert!(by_plane(4));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! How an RMS-norm launch reads its operands and binds them.
 
+use crate::kernels::amax::RmsNormAmaxProblem;
 use crate::kernels::residual::RmsNormResidualProblem;
 use crate::kernels::{RmsNormOperands, RmsNormRoutineProblem};
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::prelude::BufferArg;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
@@ -39,7 +41,8 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// The output is `Out`: an [`RmsNormOutputBuffer`] the launch allocates or the caller supplies, a
 /// [`Geometry`] the caller binds, or an [`EncodedRows`] or [`TiledRows`] the caller allocates.
 ///
-/// With a residual, the rows normalized are those of `input + residual`.
+/// With a residual, the rows normalized are those of `input + residual`. With an amax word, a
+/// launch raises it by the output's largest finite magnitude.
 #[derive(Clone)]
 pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     client: Client,
@@ -49,6 +52,7 @@ pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     problem: RmsNormRoutineProblem,
     shape: Vec<usize>,
     residual: Option<RmsNormResidual>,
+    amax: Option<TensorHandle>,
 }
 
 /// The `[b, r, d]` views of a norm's second input and of the sum it writes.
@@ -66,6 +70,7 @@ impl<Out: core::fmt::Debug> core::fmt::Debug for RmsNormTensors<Out> {
             .field("out", &self.out)
             .field("problem", &self.problem)
             .field("residual", &self.residual)
+            .field("amax", &self.amax)
             .finish_non_exhaustive()
     }
 }
@@ -163,6 +168,15 @@ pub const RMS_NORM_RESIDUAL_DIFFERS: Decline = Decline::Unserved {
 pub const RMS_NORM_ROWS_IN_ENTRIES: Decline = Decline::Unserved {
     why: "a packed or tiled RMS norm writes dense rows, one batch entry of them",
 };
+
+/// What a launch of this kind declines before preparing anything: an amax word that is not an
+/// aligned 32-bit word of `f32` or `u32`.
+pub const RMS_NORM_AMAX_WORD_MISSTATED: Decline = Decline::Unserved {
+    why: "the amax is raised into an aligned 32-bit word of f32 or u32",
+};
+
+/// What binding tensors that hold an amax word by hand returns: the three operands state no amax.
+const AMAX_NEEDS_A_CANDIDATE: &str = "tensors holding an amax word launch through their candidate";
 
 /// What binding tensors that hold a residual by hand returns: the three operands state the norm of
 /// the input alone.
@@ -285,6 +299,7 @@ impl RmsNormInputs {
             problem,
             shape: self.shape,
             residual: None,
+            amax: None,
         }
     }
 
@@ -352,6 +367,25 @@ impl RmsNormTensors {
             return Err(RMS_NORM_OUTPUT_UNREAD);
         }
         Ok(RmsNormInputs::new(client, hw, input, weight, dims, false).into_contiguous(out))
+    }
+
+    /// These tensors, a launch also raising `word` to the bits of the output's largest finite
+    /// magnitude as `f32`, where those are greater than what `word` holds. NaN and infinity are
+    /// skipped, and no launch zeroes or lowers the word.
+    ///
+    /// # Assumptions
+    ///
+    /// - `word` lives on the tensors' device and shares no element with another operand.
+    ///
+    /// # Errors
+    ///
+    /// [`RMS_NORM_AMAX_WORD_MISSTATED`].
+    pub fn with_amax(mut self, word: TensorHandle) -> Result<Self, Decline> {
+        if !is_word(&word) {
+            return Err(RMS_NORM_AMAX_WORD_MISSTATED);
+        }
+        self.amax = Some(word);
+        Ok(self)
     }
 
     /// The output, in the input's shape.
@@ -496,7 +530,7 @@ impl<Out: RmsNormRowsOutput> RmsNormTensors<Out> {
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what `prepared` settled, or where the
-    /// tensors hold a residual.
+    /// tensors hold a residual or an amax word.
     pub fn bind(&self, prepared: &PreparedLaunch) -> Result<RmsNormBinding<Out::Operand>, Decline> {
         self.plain_only()?;
         self.bind_norm(prepared)
@@ -509,8 +543,8 @@ impl<Out> RmsNormTensors<Out> {
         &self.client
     }
 
-    /// The problem of the plain norm; with a residual, [`bind`](RmsNormTensors::bind) refuses
-    /// what it prepares.
+    /// The problem of the plain norm; with a residual or an amax word,
+    /// [`bind`](RmsNormTensors::bind) refuses what it prepares.
     pub fn problem(&self) -> &RmsNormRoutineProblem {
         &self.problem
     }
@@ -540,6 +574,22 @@ impl<Out> RmsNormTensors<Out> {
             })
     }
 
+    /// The problem a launch prepares where the tensors hold an amax word.
+    pub(crate) fn amax_problem(&self) -> Option<RmsNormAmaxProblem<'_>> {
+        self.amax.as_ref().map(|_| RmsNormAmaxProblem {
+            norm: &self.problem,
+            residual: self.residual_problem(),
+        })
+    }
+
+    /// The first word of the amax word, where held.
+    pub(crate) fn amax_arg(&self) -> Option<BufferArg> {
+        // SAFETY: `with_amax` admitted a buffer of at least one aligned 32-bit word.
+        self.amax
+            .as_ref()
+            .map(|word| unsafe { BufferArg::from_raw_parts(word.handle.clone(), 1) })
+    }
+
     /// The residual and the sum bound under `launcher` at `width`, each where held.
     pub(crate) fn bind_residual(
         &self,
@@ -561,12 +611,16 @@ impl<Out> RmsNormTensors<Out> {
 
 impl<Out> RmsNormTensors<Out> {
     fn plain_only(&self) -> Result<(), Decline> {
-        match self.residual {
-            None => Ok(()),
-            Some(_) => Err(Decline::Broken {
-                condition: RESIDUAL_NEEDS_A_CANDIDATE,
+        let broken = |condition| {
+            Err(Decline::Broken {
+                condition,
                 cause: None,
-            }),
+            })
+        };
+        match (&self.residual, &self.amax) {
+            (None, None) => Ok(()),
+            (Some(_), _) => broken(RESIDUAL_NEEDS_A_CANDIDATE),
+            (None, Some(_)) => broken(AMAX_NEEDS_A_CANDIDATE),
         }
     }
 
@@ -637,6 +691,22 @@ fn is_output_of(out: &TensorHandle, shape: &[usize], element: ElemType) -> bool 
     out.shape().iter().eq(shape.iter()) && out.dtype == element && dense
 }
 
+/// Whether `word` holds an aligned 32-bit word an `f32`'s bits are read back from.
+fn is_word(word: &TensorHandle) -> bool {
+    let word_bytes = core::mem::size_of::<u32>() as u64;
+    let typed = matches!(
+        word.dtype,
+        ElemType::Float(FloatKind::F32) | ElemType::UInt(UIntKind::U32)
+    );
+    let start = word.handle.offset_start.unwrap_or(0);
+    let end = word.handle.offset_end.unwrap_or(0);
+    let bytes = word.handle.size().saturating_sub(start).saturating_sub(end);
+    typed
+        && word.shape().iter().all(|&extent| extent > 0)
+        && bytes >= word_bytes
+        && start.is_multiple_of(word_bytes)
+}
+
 fn contiguous_rows(tensor: PlainTensor, [batch, rows, dim]: [usize; 3]) -> PlainTensor {
     tensor.viewed(Metadata::new([batch, rows, dim], [rows * dim, dim, 1]))
 }
@@ -685,6 +755,23 @@ mod tests {
             zeros(weight, weight_element),
         )
         .err()
+    }
+
+    #[test]
+    fn an_amax_word_of_another_element_declines() {
+        let tensors = RmsNormTensors::new(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[4, 8], F32),
+            zeros(&[8], F32),
+        )
+        .unwrap();
+        let word = TensorHandle::zeros(&client(), vec![2], F16);
+
+        assert_eq!(
+            tensors.with_amax(word).err(),
+            Some(RMS_NORM_AMAX_WORD_MISSTATED)
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The RMS-norm problem description ([`RmsNormRoutineProblem`]) and its composable graph lowering.
 
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Monoid;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
@@ -8,7 +8,8 @@ use cubek_compose::problem::MapOp;
 use cubek_compose::{Composable, CompositionRecorder};
 use cubek_microkernel::row_reduce::{B, D, R};
 use cubek_microkernel::row_store::RowStore;
-use cubek_std::operand::OperandBindingSpec;
+use cubek_std::algebra::Algebra;
+use cubek_std::operand::{OperandBindingSpec, TensorId};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::Placement;
 
@@ -80,16 +81,18 @@ impl RmsNormRoutineProblem {
 impl Composable for RmsNormRoutineProblem {
     #[inline]
     fn describe(&self, recorder: &mut CompositionRecorder) {
-        self.describe_rows(None, recorder);
+        self.describe_rows(None, false, recorder);
     }
 }
 
 impl RmsNormRoutineProblem {
-    /// Records the norm of the input's rows, or of their sum with `residual`.
+    /// Records the norm of the input's rows, or of their sum with `residual`, and under `amax`
+    /// the output's finite amax.
     #[inline]
     pub(crate) fn describe_rows(
         &self,
         residual: Option<&RmsNormResidualProblem>,
+        amax: bool,
         recorder: &mut CompositionRecorder,
     ) {
         let out_scheme = match self.store.try_into_quant_scheme() {
@@ -114,6 +117,9 @@ impl RmsNormRoutineProblem {
         let norm = recorder.map(MapOp::Mul, &[row, rsqrt]);
         let out = recorder.map(MapOp::Mul, &[norm, weight]);
         recorder.output(out).dynamic(&[B, R]);
+        if amax {
+            record_amax(out, recorder);
+        }
 
         recorder.bind_placed(
             input,
@@ -146,6 +152,13 @@ impl RmsNormRoutineProblem {
             }
         }
     }
+}
+
+fn record_amax(out: TensorId, recorder: &mut CompositionRecorder) {
+    let amax = recorder.reduce(out, Algebra::FiniteMaxAbs, &[B, R, D]);
+    recorder
+        .output(amax)
+        .bind_plain(amax, ElemType::Float(FloatKind::F32));
 }
 
 impl EstimatedProblem for RmsNormRoutineProblem {

@@ -375,7 +375,7 @@ fn vector_at_f32<V: Size>(cells: &Array<f32>, #[comptime] line: usize) -> Vector
 }
 
 #[cube(harness)]
-fn finite_abs<E: Float, V: Size>(value: Vector<E, V>) -> Vector<E, V> {
+pub fn finite_abs<E: Float, V: Size>(value: Vector<E, V>) -> Vector<E, V> {
     let abs = Vector::abs(value);
     let mut out = Vector::<E, V>::empty();
     #[unroll]
@@ -479,7 +479,7 @@ fn flush_cube_amax(cube_max: &Shared<[Atomic<u32>]>, amax: &[Atomic<u32>]) {
 }
 
 #[cube]
-fn raise_global_amax(amax: &[Atomic<u32>], bits: u32) {
+pub fn raise_global_amax(amax: &[Atomic<u32>], bits: u32) {
     if bits > 0u32 && bits < F32_INF_BITS {
         amax[0usize].fetch_max(bits);
     }

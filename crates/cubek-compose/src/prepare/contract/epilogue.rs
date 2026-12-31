@@ -1,5 +1,5 @@
 //! Structural extraction and hardware validation of fused region epilogues following a tiled
-//! contraction (`Contract -> Map* [+ Reduce(MaxAbs) | MapOp::QuantizeTo]`).
+//! contraction (`Contract -> Map* [+ Reduce(FiniteMaxAbs) | MapOp::QuantizeTo]`).
 
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
 use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
@@ -22,7 +22,7 @@ use crate::prepare::extract::StageExtractor;
 use crate::prepare::row_store::RowStorePreparer;
 use crate::problem::MapOp;
 
-/// Declined when a region-epilogue graph does not match `Contract -> Map* [+ MaxAbs | QuantizeTo]`.
+/// Declined when a region-epilogue graph does not match `Contract -> Map* [+ FiniteMaxAbs | QuantizeTo]`.
 pub const REGION_EPILOGUE_UNSUPPORTED: Decline = Decline::Unserved {
     why: "unsupported fused contraction region epilogue graph",
 };
@@ -91,7 +91,7 @@ pub enum RegionEpilogueOutput {
         alignment: ElemAlignment,
         /// Byte offset where the destination view starts past its allocation start.
         start_bytes: u64,
-        /// Whether a scalar `Reduce(Algebra::MaxAbs)` accompanies the float output.
+        /// Whether a scalar `Reduce(Algebra::FiniteMaxAbs)` accompanies the float output.
         with_amax: bool,
     },
     /// Quantized in-register NVFP4 output written to raw output buffers.
@@ -100,7 +100,7 @@ pub enum RegionEpilogueOutput {
         scheme: QuantScheme,
         /// Physical layout (`Rows` or `TileOrder`) derived from the output binding.
         layout: Nvfp4OutputLayoutKind,
-        /// Whether a scalar `Reduce(Algebra::MaxAbs)` also appeared alongside quantization
+        /// Whether a scalar `Reduce(Algebra::FiniteMaxAbs)` also appeared alongside quantization
         /// (declined in [`RegionEpilogueSpec::check_support`] with
         /// [`REGION_QUANTIZED_AMAX_UNSERVED`]).
         with_amax: bool,
@@ -256,7 +256,7 @@ impl RegionEpilogueSpec {
     }
 }
 
-/// Structural extractor compiling trailing `Map* [+ Reduce(MaxAbs) | MapOp::QuantizeTo]` nodes of
+/// Structural extractor compiling trailing `Map* [+ Reduce(FiniteMaxAbs) | MapOp::QuantizeTo]` nodes of
 /// a contraction [`StagePlan`] into a [`RegionEpilogueSpec`].
 pub struct RegionEpilogueExtractor<'a> {
     stage: &'a StagePlan,
@@ -415,7 +415,7 @@ fn record_trailing_node(
     if node
         .problem
         .as_reduce()
-        .is_some_and(|reduce| reduce.algebra == Algebra::MaxAbs)
+        .is_some_and(|reduce| reduce.algebra == Algebra::FiniteMaxAbs)
     {
         let (src, dst) = node.unary_io().ok_or(REGION_EPILOGUE_UNSUPPORTED)?;
         if amax_out.is_some() {

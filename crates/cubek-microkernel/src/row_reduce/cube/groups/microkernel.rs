@@ -1,7 +1,7 @@
 use super::GroupReduce;
 use crate::map::eval_scalar_map;
-use crate::row_reduce::RowReduceProgram;
 use crate::row_reduce::held_row::{HeldRow, window_optional};
+use crate::row_reduce::{RowAmax, RowReduceProgram};
 use crate::row_store::{CubeStage, CubeStore, RunShare};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile};
@@ -19,6 +19,7 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     aux: &ComptimeOption<Tile>,
     out: &Tile,
     sum: &ComptimeOption<Tile>,
+    amax: &mut RowAmax,
     scalar0: ComptimeOption<f32>,
     #[comptime] share: RunShare,
     #[comptime] reduce: GroupReduce,
@@ -55,7 +56,7 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
 
         let mut row_out = store.owner(&group, slot * row_lines);
         let aux_group = window_optional(aux, &group);
-        row.write(&aux_group, &mut row_out, unit, post_scalar, program);
+        row.write(&aux_group, &mut row_out, amax, unit, post_scalar, program);
     }
 
     store.finish();

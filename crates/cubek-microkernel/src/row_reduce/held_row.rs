@@ -1,5 +1,5 @@
 use crate::map::{MapProgram, eval_program, eval_program_f32};
-use crate::row_reduce::RowReduceProgram;
+use crate::row_reduce::{RowAmax, RowReduceProgram};
 use crate::row_store::{OwnerLines, RunShare, run_holds_line};
 use cubecl::std::tensor::layout::Coords1d;
 use cubecl::tile::kind::Masked;
@@ -52,11 +52,13 @@ impl<E: Float, N: Size> HeldRow<E, N> {
     }
 
     /// Evaluates `program.epilogue` in `f32` over each held line, `post_scalar`, and optional
-    /// `aux` tile, rounds once to `Vector<E, N>`, and writes in-run lines to `out`.
+    /// `aux` tile, rounds once to `Vector<E, N>`, writes in-run lines to `out`, and records
+    /// what lands into `amax`.
     pub fn write(
         &self,
         aux: &ComptimeOption<Tile>,
         out: &mut OwnerLines,
+        amax: &mut RowAmax,
         unit: usize,
         post_scalar: f32,
         #[comptime] program: RowReduceProgram,
@@ -65,6 +67,7 @@ impl<E: Float, N: Size> HeldRow<E, N> {
             &self.lines,
             aux,
             out,
+            amax,
             unit,
             post_scalar,
             self.shape,
@@ -84,6 +87,7 @@ fn write_lines<E: Float, N: Size>(
     lines: &Array<Vector<E, N>>,
     aux: &ComptimeOption<Tile>,
     out: &mut OwnerLines,
+    amax: &mut RowAmax,
     unit: usize,
     post_scalar: f32,
     #[comptime] shape: RunShare,
@@ -99,7 +103,15 @@ fn write_lines<E: Float, N: Size>(
     for i in 0..per_unit {
         let line = unit + i * shape.units;
         if run_holds_line::<N>(line, shape) {
-            eval_and_write_line::<E, N>(lines[i], &aux_flat, out, line, post_vec, program.epilogue);
+            eval_and_write_line::<E, N>(
+                lines[i],
+                &aux_flat,
+                out,
+                amax,
+                line,
+                post_vec,
+                program.epilogue,
+            );
         }
     }
 }
@@ -109,6 +121,7 @@ fn eval_and_write_line<E: Float, N: Size>(
     held: Vector<E, N>,
     aux_flat: &ComptimeOption<Masked<'_, Vector<E, N>, Coords1d>>,
     out: &mut OwnerLines,
+    amax: &mut RowAmax,
     line: usize,
     post_vec: Vector<f32, N>,
     #[comptime] epilogue: crate::map::MapProgram,
@@ -124,7 +137,9 @@ fn eval_and_write_line<E: Float, N: Size>(
         ComptimeOption::None => {}
     }
     let out_f32 = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), epilogue);
-    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
+    let value = Vector::<E, N>::cast_from(out_f32);
+    out.write::<E, N>(line, value);
+    amax.record::<E, N>(&*out, line, value);
 }
 
 #[cube]

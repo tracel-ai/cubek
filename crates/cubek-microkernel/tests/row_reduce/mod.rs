@@ -1,3 +1,4 @@
+mod amax;
 mod base;
 mod cube;
 mod plane;

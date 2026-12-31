@@ -306,6 +306,35 @@ impl RawOutputsLaunch {
     pub(crate) fn has_atomics_with_second(&self, needs_second: bool) -> bool {
         self.inner.has_atomics_with_second(needs_second)
     }
+
+    pub(crate) fn has_atomic_u32(&self) -> bool {
+        has_arg(&self.inner.atomic_u32)
+    }
+}
+
+/// The `atomic_u32` of `raw_outputs` where the kernel is compiled `with_word`.
+///
+/// # Assumptions
+///
+/// - `raw_outputs` is `Some` when `with_word`.
+#[cube]
+pub fn extract_atomic_u32(
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    #[comptime] with_word: bool,
+) -> ComptimeOption<&'static [Atomic<u32>]> {
+    if with_word {
+        bound_atomic_u32(raw_outputs)
+    } else {
+        ComptimeOption::new_None()
+    }
+}
+
+#[cube]
+fn bound_atomic_u32(
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+) -> ComptimeOption<&'static [Atomic<u32>]> {
+    let raw = raw_outputs.as_mut().unwrap();
+    raw.atomic_u32
 }
 
 fn has_arg<C: LaunchArg>(arg: &ComptimeOptionArgs<C>) -> bool {

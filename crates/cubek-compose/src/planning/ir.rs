@@ -547,14 +547,18 @@ const MISSING_ADDEND: &str = "a row reduce of a sum launches with its second inp
 const UNEXPECTED_ADDEND: &str = "a row reduce of one input launches without in2";
 const MISSING_SUM_OUTPUT: &str = "a row reduce that writes its sum launches with an aux_out";
 const UNEXPECTED_SUM_OUTPUT: &str = "a row reduce that writes no sum launches without an aux_out";
+const MISSING_AMAX_WORD: &str = "a row reduce that records an amax launches with an atomic_u32";
+const UNEXPECTED_AMAX_WORD: &str =
+    "a row reduce that records no amax launches without an atomic_u32";
 
 impl MicrokernelNode {
     /// A row reduce takes `in2` exactly when it adds a second input, and `aux_out` exactly when
-    /// it writes that sum; any other node passes.
+    /// it writes that sum, and the amax word exactly when it records one; any other node passes.
     pub(crate) fn check_row_reduce_operands(
         &self,
         has_addend: bool,
         has_sum: bool,
+        has_amax_word: bool,
     ) -> Result<(), Decline> {
         let Some(program) = row_reduce_program(self) else {
             return Ok(());
@@ -564,6 +568,8 @@ impl MicrokernelNode {
             (program.load.is_none() && has_addend, UNEXPECTED_ADDEND),
             (program.writes_held && !has_sum, MISSING_SUM_OUTPUT),
             (!program.writes_held && has_sum, UNEXPECTED_SUM_OUTPUT),
+            (program.writes_amax && !has_amax_word, MISSING_AMAX_WORD),
+            (!program.writes_amax && has_amax_word, UNEXPECTED_AMAX_WORD),
         ]
         .into_iter()
         .find_map(|(broken, condition)| broken.then_some(condition));
@@ -609,11 +615,15 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::launch::Decline;
     use cubecl::tile::{Monoid, Space};
+    use cubek_std::algebra::Algebra;
     use cubek_std::devices;
     use cubek_std::matmul_dimensions::{K, M};
     use cubek_std::operand::OperandBindingSpec;
 
-    use super::{MISSING_ADDEND, MISSING_SUM_OUTPUT, UNEXPECTED_ADDEND, UNEXPECTED_SUM_OUTPUT};
+    use super::{
+        MISSING_ADDEND, MISSING_AMAX_WORD, MISSING_SUM_OUTPUT, UNEXPECTED_ADDEND,
+        UNEXPECTED_AMAX_WORD, UNEXPECTED_SUM_OUTPUT,
+    };
     use crate::plan::ExecutionPlan;
     use crate::prepare::stage::{PreparedStage, StagePreparer};
     use crate::prepare::workspace::WorkspacePolicy;
@@ -622,8 +632,9 @@ mod tests {
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
-    /// A norm of `x`, or of `x + r`, its sum an output where `sum_written`.
-    fn row_norm(added: bool, sum_written: bool) -> PreparedStage {
+    /// A norm of `x`, or of `x + r`, its sum an output where `sum_written`, its finite
+    /// amax one where `amax_written`.
+    fn row_norm(added: bool, sum_written: bool, amax_written: bool) -> PreparedStage {
         let hw = devices::h100();
         let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
         let x = pc.input(&[M, K]);
@@ -635,11 +646,14 @@ mod tests {
         let rsqrt = pc.map(MapOp::RsqrtEps, &[total, eps]);
         let out = pc.map(MapOp::Mul, &[row, rsqrt]);
         let sum = sum_written.then_some(row);
-        for output in [out].into_iter().chain(sum) {
+        let amax = amax_written.then(|| pc.reduce(out, Algebra::FiniteMaxAbs, &[M, K]));
+        for output in [out].into_iter().chain(sum).chain(amax) {
             pc.output(output);
         }
         let ids = [x, out].into_iter().chain(r).chain(sum);
-        let bindings: Vec<_> = ids.map(|id| OperandBindingSpec::plain(id, F16)).collect();
+        let mut bindings: Vec<_> = ids.map(|id| OperandBindingSpec::plain(id, F16)).collect();
+        let word = ElemType::Float(FloatKind::F32);
+        bindings.extend(amax.map(|id| OperandBindingSpec::plain(id, word)));
         let plan = ExecutionPlan::plan(&hw, pc, &bindings).expect("the norm compiles");
         let settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
         StagePreparer::new()
@@ -656,16 +670,37 @@ mod tests {
 
     fn refusal(stage: &PreparedStage, has_addend: bool, has_sum: bool) -> &'static str {
         let node = stage.blueprint.node_at(0).expect("the norm has a node");
-        match node.check_row_reduce_operands(has_addend, has_sum) {
+        match node.check_row_reduce_operands(has_addend, has_sum, false) {
             Err(Decline::Broken { condition, .. }) => condition,
             other => panic!("expected a broken launch, got {other:?}"),
         }
     }
 
     #[test]
+    fn a_row_reduce_recording_no_amax_launched_with_a_word_is_broken() {
+        let stage = row_norm(false, false, false);
+        let node = stage.blueprint.node_at(0).expect("the norm has a node");
+
+        let refused = node.check_row_reduce_operands(false, false, true);
+
+        assert!(matches!(
+            refused,
+            Err(Decline::Broken { condition, .. }) if condition == UNEXPECTED_AMAX_WORD
+        ));
+    }
+
+    #[test]
+    fn a_row_reduce_recording_an_amax_launched_without_a_word_is_broken() {
+        assert_eq!(
+            refusal(&row_norm(false, false, true), false, false),
+            MISSING_AMAX_WORD
+        );
+    }
+
+    #[test]
     fn a_sum_row_reduce_launched_without_in2_is_broken() {
         assert_eq!(
-            refusal(&row_norm(true, false), false, false),
+            refusal(&row_norm(true, false, false), false, false),
             MISSING_ADDEND
         );
     }
@@ -673,7 +708,7 @@ mod tests {
     #[test]
     fn a_plain_row_reduce_launched_with_in2_is_broken() {
         assert_eq!(
-            refusal(&row_norm(false, false), true, false),
+            refusal(&row_norm(false, false, false), true, false),
             UNEXPECTED_ADDEND
         );
     }
@@ -681,7 +716,7 @@ mod tests {
     #[test]
     fn a_row_reduce_writing_its_sum_launched_without_aux_out_is_broken() {
         assert_eq!(
-            refusal(&row_norm(true, true), true, false),
+            refusal(&row_norm(true, true, false), true, false),
             MISSING_SUM_OUTPUT
         );
     }
@@ -689,7 +724,7 @@ mod tests {
     #[test]
     fn a_row_reduce_writing_no_sum_launched_with_aux_out_is_broken() {
         assert_eq!(
-            refusal(&row_norm(true, false), true, true),
+            refusal(&row_norm(true, false, false), true, true),
             UNEXPECTED_SUM_OUTPUT
         );
     }

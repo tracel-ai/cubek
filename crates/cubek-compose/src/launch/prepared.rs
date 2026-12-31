@@ -512,7 +512,13 @@ fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
     )?;
     check_raw_node_preconditions(inner, aux_out.is_some(), raw_outputs.as_ref())?;
     inner.blueprint.node_at(0).map_or(Ok(()), |node| {
-        node.check_row_reduce_operands(operands.operands.has_in2(), aux_out.is_some())
+        node.check_row_reduce_operands(
+            operands.operands.has_in2(),
+            aux_out.is_some(),
+            raw_outputs
+                .as_ref()
+                .is_some_and(RawOutputsLaunch::has_atomic_u32),
+        )
     })?;
     let max_elem_bytes = operands
         .elements

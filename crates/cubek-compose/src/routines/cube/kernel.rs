@@ -19,14 +19,14 @@ use cubek_microkernel::reduce::{
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
 };
-use cubek_microkernel::row_reduce::{R, window_optional};
+use cubek_microkernel::row_reduce::{R, RowAmax, window_optional};
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
-use crate::launch::raw_outputs::RawOutputs;
+use crate::launch::raw_outputs::{RawOutputs, extract_atomic_u32};
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
     CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
@@ -164,6 +164,7 @@ pub fn cube_composition_kernel<
                     operands,
                     &served,
                     &aux0,
+                    raw_outputs,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -175,6 +176,7 @@ pub fn cube_composition_kernel<
                     operands,
                     &served,
                     &aux0,
+                    raw_outputs,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -539,6 +541,7 @@ fn run_cube_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     sum: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
@@ -551,6 +554,8 @@ fn run_cube_row_reduce<S: ServedDestination>(
     let addend = operands.optional_input2_tile(partitioning);
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
+    let writes_amax = comptime!(microkernel.program().writes_amax);
+    let mut amax = RowAmax::new(writes_amax);
 
     for cube in partitioning {
         let aux_cube = window_optional(&aux, &cube);
@@ -563,9 +568,17 @@ fn run_cube_row_reduce<S: ServedDestination>(
             &aux_cube,
             &o.at(&cube),
             &sum_cube,
+            &mut amax,
             scalar0,
             stage.clone(),
         );
+    }
+
+    let word = extract_atomic_u32(raw_outputs, writes_amax);
+    #[comptime]
+    match word {
+        ComptimeOption::Some(word) => microkernel.runtime().raise_amax(&amax, word),
+        ComptimeOption::None => {}
     }
 }
 
@@ -574,6 +587,7 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     sum: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
@@ -589,6 +603,8 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
     let addend = operands.optional_input2_tile(partitioning);
     let o = served.tile();
     let scalar0 = operands.optional_f32_scalar();
+    let writes_amax = comptime!(microkernel.program().writes_amax);
+    let mut amax = RowAmax::new(writes_amax);
 
     for cube in partitioning {
         let aux_cube = window_optional(&aux, &cube);
@@ -601,10 +617,18 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
             &aux_cube,
             &o.at(&cube),
             &sum_cube,
+            &mut amax,
             scalar0,
             group_count,
             stage.clone(),
         );
+    }
+
+    let word = extract_atomic_u32(raw_outputs, writes_amax);
+    #[comptime]
+    match word {
+        ComptimeOption::Some(word) => microkernel.runtime().raise_amax(&amax, word, group_count),
+        ComptimeOption::None => {}
     }
 }
 

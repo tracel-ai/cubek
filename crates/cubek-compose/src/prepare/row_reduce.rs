@@ -3,7 +3,8 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::ir::ElemType;
+use cubecl::features::AtomicUsage;
+use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Level, Levels, Monoid, Partitioning, Space};
@@ -58,6 +59,11 @@ const TOO_MANY_STEPS: &str = "row-reduce stage exceeds MapProgram step capacity"
 /// Decline reason when a plane-scope row reduction is asked to write through an encoded store.
 pub const ENCODED_STORE_NEEDS_CUBE: &str =
     "plane row reduction requires a plain output store; encoded stores require cube scope";
+const UNSUPPORTED_ROW_AMAX: &str =
+    "a row reduce records one amax, of its whole written output, stored plain";
+/// Decline reason when the device cannot raise the word of a row reduce's amax.
+pub const ROW_AMAX_NEEDS_ATOMICS: &str =
+    "a row reduce's amax needs global u32 atomic load, store, min and max";
 const UNSUPPORTED_ROW_DOT: &str =
     "stage does not match a float Map(Mul) -> Reduce(Sum) trailing-dimension row dot product";
 const EMPTY_ROW_DOT_ROWS: &str = "row dot product requires non-zero row extents";
@@ -99,15 +105,17 @@ impl RowReduceSpecs {
     /// Returns [`Decline::Unserved`] if `stage` does not match a single trailing-dimension monoid
     /// reduction with float inputs, optional auxiliary and scalar inputs, and a supported
     /// [`RowStore`] output scheme. The row may be an `Add` of two inputs nothing else reads, and
-    /// that sum may be a second output.
+    /// that sum may be a second output. A [`FiniteMaxAbs`](Algebra::FiniteMaxAbs) over every
+    /// dimension of the written output, stored plain, is its amax.
     ///
     /// Whatever the graph's input order, a launch binds the row as `in0`, its weight as `in1`, the
     /// second input of the `Add` as `in2` and the sum as `aux_out`.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
-        let reduce = find_unique_monoid_reduce(stage)?;
+        let amax = find_amax(stage)?;
+        let reduce = find_unique_monoid_reduce(stage, amax)?;
         let add = find_leading_add(stage, reduce.index)?;
-        let (out_id, sum) = classify_outputs(stage, add)?;
+        let (out_id, sum) = classify_outputs(stage, add, amax)?;
         let out_operand = extractor.extract_operand(out_id, UNSUPPORTED_ROW_REDUCE)?;
         let row_dims = out_operand.non_scalar_dims(UNSUPPORTED_ROW_REDUCE)?;
         let Some((&last_dim, reduced_dims)) = row_dims.split_last() else {
@@ -138,6 +146,10 @@ impl RowReduceSpecs {
         if store == RowStore::Plain {
             out_operand.native_elem_matching(element, OUTPUT_ELEMENT_MISMATCH)?;
         }
+        let plain_output = store == RowStore::Plain && !out_binding.is_tiled;
+        amax.map_or(Ok(()), |amax| {
+            validate_amax(stage, &extractor, amax, out_id, row_dims, plain_output)
+        })?;
 
         let program = compile_row_reduce_program(
             stage,
@@ -145,6 +157,7 @@ impl RowReduceSpecs {
             &reduce,
             add,
             sum.is_some(),
+            amax,
             primary.id,
             aux.map(|spec| spec.id),
             scalar,
@@ -484,6 +497,7 @@ impl RowReducePreparer {
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         let specs = RowReduceSpecs::extract(stage)?;
+        check_amax_atomics(hw, specs.program)?;
         if specs.store != RowStore::Plain {
             return Err(Decline::Unserved {
                 why: ENCODED_STORE_NEEDS_CUBE,
@@ -523,7 +537,7 @@ impl RowReducePreparer {
                 lane_count: width,
                 output_element_count: specs.element_count(),
                 out_elem_size_bytes: specs.out_elem_size_bytes,
-                supports_sink: true,
+                supports_sink: !specs.program.writes_amax,
                 workspace_layout: None,
             },
             true,
@@ -552,6 +566,7 @@ impl RowReducePreparer {
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         let specs = RowReduceSpecs::extract(stage)?;
+        check_amax_atomics(hw, specs.program)?;
         let item = specs.widest_width(hw, stage);
         let target_planes =
             NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
@@ -713,7 +728,7 @@ fn finalize_cube_row_reduce(
             lane_count: width,
             output_element_count: specs.element_count(),
             out_elem_size_bytes: specs.out_elem_size_bytes,
-            supports_sink: true,
+            supports_sink: !specs.program.writes_amax,
             workspace_layout: None,
         },
         true,
@@ -789,7 +804,7 @@ fn finalize_cube_groups_row_reduce(
             lane_count: width,
             output_element_count: specs.element_count(),
             out_elem_size_bytes: specs.out_elem_size_bytes,
-            supports_sink: true,
+            supports_sink: !specs.program.writes_amax,
             workspace_layout: None,
         },
         true,
@@ -805,6 +820,81 @@ fn finalize_cube_groups_row_reduce(
     )
 }
 
+fn check_amax_atomics(hw: &Hardware, program: RowReduceProgram) -> Result<(), Decline> {
+    let word = Type::atomic(ElemType::UInt(UIntKind::U32));
+    let raises = hw
+        .properties
+        .atomic_type_usage(word)
+        .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax);
+    if program.writes_amax && !raises {
+        return Err(Decline::Unserved {
+            why: ROW_AMAX_NEEDS_ATOMICS,
+        });
+    }
+    Ok(())
+}
+
+/// The `FiniteMaxAbs` of a stage, which the row reduce records as it writes.
+#[derive(Debug, Clone, Copy)]
+struct AmaxNode<'a> {
+    index: usize,
+    source_id: TensorId,
+    out_id: TensorId,
+    dims: &'a [Dimension],
+}
+
+fn find_amax(stage: &StagePlan) -> Result<Option<AmaxNode<'_>>, Decline> {
+    let mut found = stage
+        .problem
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| amax_node(index, node));
+    let first = found.next();
+    match found.next() {
+        Some(_) => Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_AMAX,
+        }),
+        None => Ok(first),
+    }
+}
+
+fn amax_node(index: usize, node: &ProblemNode) -> Option<AmaxNode<'_>> {
+    let reduce = node.problem.as_reduce()?;
+    let (Algebra::FiniteMaxAbs, None) = (reduce.algebra, reduce.runtime_k_input) else {
+        return None;
+    };
+    let (source_id, out_id) = node.unary_io()?;
+    Some(AmaxNode {
+        index,
+        source_id,
+        out_id,
+        dims: reduce.dims,
+    })
+}
+
+fn validate_amax(
+    stage: &StagePlan,
+    extractor: &StageExtractor<'_>,
+    amax: AmaxNode<'_>,
+    out_id: TensorId,
+    row_dims: &[Dimension],
+    plain_output: bool,
+) -> Result<(), Decline> {
+    let whole_output = amax.source_id == out_id
+        && amax.dims.len() == row_dims.len()
+        && row_dims.iter().all(|dim| amax.dims.contains(dim));
+    if !(whole_output && plain_output && stage.problem.outputs().contains(&amax.out_id)) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_AMAX,
+        });
+    }
+    let word = extractor.extract_operand(amax.out_id, UNSUPPORTED_ROW_AMAX)?;
+    word.require_dims(&[], UNSUPPORTED_ROW_AMAX)?;
+    word.native_elem_matching(ElemType::Float(FloatKind::F32), UNSUPPORTED_ROW_AMAX)?;
+    Ok(())
+}
+
 struct ReduceNodeInfo {
     index: usize,
     monoid: Monoid,
@@ -813,9 +903,19 @@ struct ReduceNodeInfo {
     out_id: TensorId,
 }
 
-fn find_unique_monoid_reduce(stage: &StagePlan) -> Result<ReduceNodeInfo, Decline> {
+fn find_unique_monoid_reduce(
+    stage: &StagePlan,
+    amax: Option<AmaxNode<'_>>,
+) -> Result<ReduceNodeInfo, Decline> {
     let mut found: Option<ReduceNodeInfo> = None;
-    for (index, node) in stage.problem.nodes().iter().enumerate() {
+    let amax_at = amax.map(|amax| amax.index);
+    let others = stage
+        .problem
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| Some(index) != amax_at);
+    for (index, node) in others {
         record_monoid_reduce_node(index, node, &mut found)?;
     }
     found.ok_or(Decline::Unserved {
@@ -895,16 +995,22 @@ fn add_of_inputs(stage: &StagePlan, index: usize, node: &ProblemNode) -> Option<
     })
 }
 
-/// The row-reduced output and, where the stage writes it, the sum: any other output declines.
+/// The row-reduced output and, where the stage writes it, the sum: any output past them and the
+/// amax declines.
 fn classify_outputs(
     stage: &StagePlan,
     add: Option<LeadingAdd>,
+    amax: Option<AmaxNode<'_>>,
 ) -> Result<(TensorId, Option<TensorId>), Decline> {
     let outputs = stage.problem.outputs();
     let sum = add
         .map(|add| add.sum_id)
         .filter(|sum| outputs.contains(sum));
-    let mut others = outputs.iter().copied().filter(|&id| Some(id) != sum);
+    let amax = amax.map(|amax| amax.out_id);
+    let mut others = outputs
+        .iter()
+        .copied()
+        .filter(|&id| Some(id) != sum && Some(id) != amax);
     match (others.next(), others.next()) {
         (Some(out), None) => Ok((out, sum)),
         _ => Err(Decline::Unserved {
@@ -1015,6 +1121,7 @@ fn compile_row_reduce_program(
     reduce: &ReduceNodeInfo,
     add: Option<LeadingAdd>,
     writes_held: bool,
+    amax: Option<AmaxNode<'_>>,
     primary_id: TensorId,
     aux_id: Option<TensorId>,
     scalar_id: Option<TensorId>,
@@ -1041,7 +1148,13 @@ fn compile_row_reduce_program(
     let mut scalar_nodes: Vec<(MapOp, &ProblemNode, TensorId)> = Vec::new();
     let mut scalar_ids: Vec<TensorId> = vec![reduce.out_id];
     let mut epilogue_nodes: Vec<(MapOp, &ProblemNode, TensorId)> = Vec::new();
-    for node in &nodes[reduce.index + 1..] {
+    let amax_at = amax.map(|amax| amax.index);
+    let post_reduce = nodes
+        .iter()
+        .enumerate()
+        .skip(reduce.index + 1)
+        .filter(|&(index, _)| Some(index) != amax_at);
+    for (_, node) in post_reduce {
         let (op, dst) = single_map_output(node, extractor)?;
         classify_post_reduce_node(
             op,
@@ -1079,6 +1192,7 @@ fn compile_row_reduce_program(
         monoid: reduce.monoid,
         load,
         writes_held,
+        writes_amax: amax.is_some(),
         prologue,
         scalar_post,
         epilogue,
@@ -1376,6 +1490,8 @@ fn split_batch_and_rows(space: &Space, leading: &[Dimension]) -> (usize, usize) 
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{
         BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
@@ -1384,9 +1500,10 @@ mod tests {
     use cubecl::tile::{Monoid, Space};
     use cubek_microkernel::map::{MapOperand, MapStepOp};
     use cubek_microkernel::row_store::RowStore;
+    use cubek_std::algebra::Algebra;
     use cubek_std::devices;
     use cubek_std::matmul_dimensions::{K, M};
-    use cubek_std::operand::OperandBindingSpec;
+    use cubek_std::operand::{OperandBindingSpec, TensorId};
     use cubek_std::sink::SinkContract;
 
     use crate::plan::ExecutionPlan;
@@ -1759,6 +1876,110 @@ mod tests {
                 "{graph:?} extracts"
             );
         }
+    }
+
+    /// Where a norm's amax graph departs from the one the row reduce records.
+    #[derive(Debug, Clone, Copy)]
+    enum Misread {
+        OfSum,
+        OfIntermediate,
+        Twice,
+        OfPackedStore,
+    }
+
+    fn packed(out: TensorId) -> OperandBindingSpec {
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let (elem, scheme) = store.try_into_quant_scheme().unwrap().unwrap();
+        OperandBindingSpec::stored(out, elem, scheme)
+    }
+
+    fn amax_norm_plan(graph: Option<Misread>) -> ExecutionPlan {
+        let hw = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let r = pc.input(&[M, K]);
+        let added = pc.map(MapOp::Add, &[x, r]);
+        let sq = pc.map(MapOp::Mul, &[added, added]);
+        let total = pc.reduce(sq, Monoid::Sum, &[K]);
+        let eps = pc.scalar();
+        let rsqrt = pc.map(MapOp::RsqrtEps, &[total, eps]);
+        let normed = pc.map(MapOp::Mul, &[added, rsqrt]);
+        let weight = pc.input(&[K]);
+        let out = pc.map(MapOp::Mul, &[normed, weight]);
+        let read = match graph {
+            Some(Misread::OfSum) => added,
+            Some(Misread::OfIntermediate) => normed,
+            _ => out,
+        };
+        let amax = pc.reduce(read, Algebra::FiniteMaxAbs, &[M, K]);
+        let twice = matches!(graph, Some(Misread::Twice))
+            .then(|| pc.reduce(out, Algebra::FiniteMaxAbs, &[M, K]));
+        for output in [out, added, amax].into_iter().chain(twice) {
+            pc.output(output);
+        }
+        let out_binding = match graph {
+            Some(Misread::OfPackedStore) => packed(out),
+            _ => OperandBindingSpec::plain(out, F16),
+        };
+        let mut bindings = vec![
+            OperandBindingSpec::plain(x, F16),
+            OperandBindingSpec::plain(r, F16),
+            OperandBindingSpec::plain(added, F16),
+            OperandBindingSpec::plain(weight, F16),
+            out_binding,
+        ];
+        let words = [amax].into_iter().chain(twice);
+        bindings.extend(words.map(|id| OperandBindingSpec::plain(id, F32)));
+        ExecutionPlan::plan(&hw, pc, &bindings).expect("the amax norm compiles")
+    }
+
+    fn amax_extraction(graph: Option<Misread>) -> Result<super::RowReduceSpecs, Decline> {
+        let plan = amax_norm_plan(graph);
+        assert_eq!(plan.stages().len(), 1, "{graph:?}");
+        super::RowReduceSpecs::extract(&plan.stages()[0])
+    }
+
+    #[test]
+    fn a_finite_amax_of_the_written_output_is_recorded() {
+        let specs = amax_extraction(None).expect("the amax norm extracts");
+
+        assert!(specs.program.writes_amax && specs.sum.is_some());
+    }
+
+    #[test]
+    fn an_amax_the_row_reduce_does_not_record_declines() {
+        for graph in [
+            Misread::OfIntermediate,
+            Misread::Twice,
+            Misread::OfPackedStore,
+        ] {
+            let declined = amax_extraction(Some(graph));
+
+            assert_eq!(
+                declined.err(),
+                Some(Decline::Unserved {
+                    why: super::UNSUPPORTED_ROW_AMAX
+                }),
+                "{graph:?}"
+            );
+        }
+    }
+
+    /// The sum's amax is ready before the row's squares are reduced, so the fuser orders it there
+    /// and the second reduction starts a stage of its own.
+    #[test]
+    fn an_amax_of_the_sum_splits_the_stage_and_none_records_it() {
+        let plan = amax_norm_plan(Some(Misread::OfSum));
+
+        let extracted = plan.stages().iter().map(super::RowReduceSpecs::extract);
+        let recorded: Vec<bool> = extracted
+            .map(|specs| specs.is_ok_and(|specs| specs.program.writes_amax))
+            .collect();
+
+        assert_eq!(recorded, [false, false]);
     }
 
     #[test]

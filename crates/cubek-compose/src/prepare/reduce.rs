@@ -1488,7 +1488,7 @@ fn map_algebra(
         (Algebra::TopK | Algebra::ArgTopK, _) => ReduceOperation::ArgTopK {
             k: extract_topk_k(space, input_dims, out, reduce_dim)?,
         },
-        (Algebra::OnlineSoftmax | Algebra::LinearRecurrence(_), _) => {
+        (Algebra::FiniteMaxAbs | Algebra::OnlineSoftmax | Algebra::LinearRecurrence(_), _) => {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ALGEBRA,
             });

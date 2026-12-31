@@ -1,7 +1,7 @@
 use super::CubeRowReduceMicrokernelSettings;
 use super::microkernel::cube_row_reduce_microkernel;
 use crate::row_reduce::plane::PlaneRowReduceMicrokernel;
-use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
+use crate::row_reduce::{RowAmax, RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::CubeStage;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Region, Tile};
@@ -70,7 +70,8 @@ impl CubeRowReduceMicrokernel {
 impl CubeRowReduceMicrokernel {
     /// Evaluates `self.program()` over `cube`'s row of `input` (and optional `addend` and `aux`),
     /// writing `out` through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, and
-    /// the held row into `sum` when given.
+    /// the held row into `sum` when given, recording what it writes into `amax`.
+    /// Call [`raise_amax`](Self::raise_amax) once after the row loop, or the word stays as it was.
     ///
     /// # Assumptions
     ///
@@ -81,6 +82,8 @@ impl CubeRowReduceMicrokernel {
     /// - `sum` is shaped like `input` and aliases no other operand.
     /// - `aux` is `ComptimeOption::Some` if and only if `self.program().has_aux_input`.
     /// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
+    /// - `amax` is new or recorded by this microkernel, under `self.program().writes_amax`, which
+    ///   takes [`CubeStage::Direct`].
     /// - Every unit of the cube calls this once in uniform control flow.
     #[allow(clippy::too_many_arguments, reason = "each operand is its own tile")]
     pub fn row_reduce<E: Float>(
@@ -91,6 +94,7 @@ impl CubeRowReduceMicrokernel {
         aux: &ComptimeOption<Tile>,
         out: &Tile,
         sum: &ComptimeOption<Tile>,
+        amax: &mut RowAmax,
         scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
@@ -102,11 +106,22 @@ impl CubeRowReduceMicrokernel {
             aux,
             out,
             sum,
+            amax,
             scalar0,
             self.plane,
             self.plane_count,
             stage,
         );
+    }
+
+    /// Raises `word` by what `amax` recorded, once a plane.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.program().writes_amax` is set, and `word` holds at least one word.
+    /// - Every unit of the cube calls this in uniform control flow.
+    pub fn raise_amax(&self, amax: &RowAmax, word: &[Atomic<u32>]) {
+        amax.raise(word, true);
     }
 }
 

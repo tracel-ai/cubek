@@ -2,6 +2,7 @@
 //! auxiliary+scalar programs (RMS norm) and aux-free/scalar-free programs (max centering).
 
 use cubecl::prelude::*;
+use cubecl::server::Handle;
 use cubecl::tile::launch::{Decline, Grid, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Launcher, Levels, Partitioning, Space, TileTensor};
@@ -14,7 +15,7 @@ use cubek_microkernel::row_reduce::plane::{
     PlaneRowReduceMicrokernel, PlaneRowReduceMicrokernelSettings,
 };
 use cubek_microkernel::row_reduce::{
-    B, D, R, RowReduceOperand, RowReduceProgram, RowReduceWorkItem,
+    B, D, R, RowAmax, RowReduceOperand, RowReduceProgram, RowReduceWorkItem,
 };
 use cubek_microkernel::row_store::{CubeStage, OwnerLines, RowStore};
 use cubek_std::Hardware;
@@ -108,7 +109,7 @@ impl RowReduceLaunch {
     }
 
     /// Launches the selected row-reduce microkernel with optional `addend` rows, `aux` tile,
-    /// `sum` rows and `scalar0`.
+    /// `sum` rows, `scalar0` and, where the program records an amax, the `word` it raises.
     #[allow(
         clippy::too_many_arguments,
         reason = "each operand is its own argument"
@@ -122,6 +123,7 @@ impl RowReduceLaunch {
         out: TensorBinding,
         sum: Option<TensorBinding>,
         scalar0: Option<f32>,
+        word: Option<Handle>,
     ) -> Result<(), Decline> {
         let (store, dim) = (self.item.store, self.item.dim_count);
         let space = Space::new(&[(B, 1), (R, self.rows), (D, dim)]);
@@ -174,9 +176,12 @@ impl RowReduceLaunch {
             Some(v) => ComptimeOptionArgs::Some(v),
             None => ComptimeOptionArgs::None,
         };
+        let writes_amax = self.item.program.writes_amax;
+        let word = word.unwrap_or_else(|| client.empty(size_of::<u32>()));
         // SAFETY: every operand is bound through the launcher at the problem's own extents, which
-        // masks the rows a group past the last one reaches.
+        // masks the rows a group past the last one reaches, and `word` holds a `u32`.
         unsafe {
+            let word = BufferArg::from_raw_parts(word, 1);
             match self.microkernel {
                 RowReduceMicrokernel::Plane(mk) => plane_row_reduce_kernel::launch_unchecked(
                     client,
@@ -188,8 +193,10 @@ impl RowReduceLaunch {
                     out,
                     sum,
                     scalar0,
+                    word,
                     launcher.partitioning_arg(),
                     mk,
+                    writes_amax,
                     element,
                 ),
                 RowReduceMicrokernel::Cube(mk) => cube_row_reduce_kernel::launch_unchecked(
@@ -202,8 +209,10 @@ impl RowReduceLaunch {
                     out,
                     sum,
                     scalar0,
+                    word,
                     launcher.partitioning_arg(),
                     mk,
+                    writes_amax,
                     element,
                 ),
                 RowReduceMicrokernel::CubeGroups {
@@ -219,9 +228,11 @@ impl RowReduceLaunch {
                     out,
                     sum,
                     scalar0,
+                    word,
                     launcher.partitioning_arg(),
                     microkernel,
                     group_count,
+                    writes_amax,
                     element,
                 ),
             }
@@ -238,6 +249,7 @@ impl RowReduceLaunch {
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
+/// - `word`: the `u32` raised to the amax, where `writes_amax`.
 /// - `partitioning`: launch planes and rows.
 #[cube(launch_unchecked)]
 fn plane_row_reduce_kernel<E: Float>(
@@ -247,8 +259,10 @@ fn plane_row_reduce_kernel<E: Float>(
     out: &mut TileTensor<'_>,
     sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
+    word: &[Atomic<u32>],
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
+    #[comptime] writes_amax: bool,
     #[define(E)] _element: ElemType,
 ) {
     let x = input.tile(&partitioning);
@@ -257,6 +271,7 @@ fn plane_row_reduce_kernel<E: Float>(
     let o = out.tile_mut(&partitioning);
     let s = opt_tile_mut(sum, &partitioning);
     let dim_count = comptime!(x.space().extent(D));
+    let mut amax = RowAmax::new(writes_amax);
     for plane in &partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         let w_plane = opt_at(&w, &plane);
@@ -266,9 +281,13 @@ fn plane_row_reduce_kernel<E: Float>(
             &w_plane,
             &mut row_out,
             &opt_at(&s, &plane),
+            &mut amax,
             scalar0,
             dim_count,
         );
+    }
+    if writes_amax {
+        microkernel.runtime().raise_amax(&amax, word);
     }
 }
 
@@ -280,6 +299,7 @@ fn plane_row_reduce_kernel<E: Float>(
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
+/// - `word`: the `u32` raised to the amax, where `writes_amax`.
 /// - `partitioning`: launch cubes and plane runs.
 #[cube(launch_unchecked)]
 fn cube_row_reduce_kernel<E: Float>(
@@ -289,8 +309,10 @@ fn cube_row_reduce_kernel<E: Float>(
     out: &mut TileTensor<'_>,
     sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
+    word: &[Atomic<u32>],
     partitioning: Partitioning,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
+    #[comptime] writes_amax: bool,
     #[define(E)] _element: ElemType,
 ) {
     let x = input.tile(&partitioning);
@@ -298,6 +320,7 @@ fn cube_row_reduce_kernel<E: Float>(
     let addend = opt_tile(addend, &partitioning);
     let o = out.tile_mut(&partitioning);
     let s = opt_tile_mut(sum, &partitioning);
+    let mut amax = RowAmax::new(writes_amax);
     for cube in &partitioning {
         let w_cube = opt_at(&w, &cube);
         microkernel.runtime().row_reduce::<E>(
@@ -307,9 +330,13 @@ fn cube_row_reduce_kernel<E: Float>(
             &w_cube,
             &o.at(&cube),
             &opt_at(&s, &cube),
+            &mut amax,
             scalar0,
             CubeStage::Direct,
         );
+    }
+    if writes_amax {
+        microkernel.runtime().raise_amax(&amax, word);
     }
 }
 
@@ -321,6 +348,7 @@ fn cube_row_reduce_kernel<E: Float>(
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `sum`: optional held rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
+/// - `word`: the `u32` raised to the amax, where `writes_amax`.
 /// - `partitioning`: launch cubes and unit groups.
 #[cube(launch_unchecked)]
 fn cube_groups_row_reduce_kernel<E: Float>(
@@ -330,9 +358,11 @@ fn cube_groups_row_reduce_kernel<E: Float>(
     out: &mut TileTensor<'_>,
     sum: &mut ComptimeOption<TileTensor<'_>>,
     scalar0: ComptimeOption<f32>,
+    word: &[Atomic<u32>],
     partitioning: Partitioning,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
     #[comptime] group_count: usize,
+    #[comptime] writes_amax: bool,
     #[define(E)] _element: ElemType,
 ) {
     let x = input.tile(&partitioning);
@@ -340,6 +370,7 @@ fn cube_groups_row_reduce_kernel<E: Float>(
     let addend = opt_tile(addend, &partitioning);
     let o = out.tile_mut(&partitioning);
     let s = opt_tile_mut(sum, &partitioning);
+    let mut amax = RowAmax::new(writes_amax);
     for cube in &partitioning {
         let w_cube = opt_at(&w, &cube);
         microkernel.runtime().row_reduce::<E>(
@@ -349,10 +380,14 @@ fn cube_groups_row_reduce_kernel<E: Float>(
             &w_cube,
             &o.at(&cube),
             &opt_at(&s, &cube),
+            &mut amax,
             scalar0,
             group_count,
             CubeStage::Direct,
         );
+    }
+    if writes_amax {
+        microkernel.runtime().raise_amax(&amax, word, group_count);
     }
 }
 

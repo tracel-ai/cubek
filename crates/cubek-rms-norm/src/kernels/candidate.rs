@@ -13,7 +13,8 @@ use cubek_compose::settings::{
     CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings, ScopeSettings,
 };
 use cubek_compose::{
-    ENCODED_STORE_NEEDS_CUBE, KernelOperandsLaunch, LaunchOperands, PreparedLaunch, WorkspacePolicy,
+    ENCODED_STORE_NEEDS_CUBE, KernelOperandsLaunch, LaunchOperands, PreparedLaunch,
+    RawOutputsLaunch, WorkspacePolicy,
 };
 use cubek_matmul::kernels::tensor::{EncodedRows, PlainTensor, StoredRead, StoredTensor};
 use cubek_microkernel::row_reduce::cube::{
@@ -432,7 +433,7 @@ impl RmsNormCandidate {
         let elem = tensors.problem().element;
         let accum = ElemType::Float(FloatKind::F32);
         let (residual, sum) = tensors.bind_residual(&binding.launcher, prepared.width())?;
-        prepared.execute_with_input::<O, StoredTileOperand>(
+        prepared.execute_raw::<O, StoredTileOperand>(
             tensors.client(),
             LaunchOperands {
                 partitioning: binding.launcher.partitioning_arg(),
@@ -449,6 +450,7 @@ impl RmsNormCandidate {
             None,
             binding.out,
             sum,
+            tensors.amax_arg().map(RawOutputsLaunch::atomic_u32),
             None,
         )
     }
@@ -457,13 +459,13 @@ impl RmsNormCandidate {
         &self,
         tensors: &RmsNormTensors<Out>,
     ) -> Result<PreparedLaunch, Decline> {
-        match tensors.residual_problem() {
-            Some(problem) => PreparedLaunch::prepare_composable(
-                &self.hw,
-                &problem,
-                &self.settings.scope_settings(),
-            ),
-            None => self.prepare(tensors.problem()),
+        let settings = self.settings.scope_settings();
+        match (tensors.amax_problem(), tensors.residual_problem()) {
+            (Some(problem), _) => PreparedLaunch::prepare_composable(&self.hw, &problem, &settings),
+            (None, Some(problem)) => {
+                PreparedLaunch::prepare_composable(&self.hw, &problem, &settings)
+            }
+            (None, None) => self.prepare(tensors.problem()),
         }
     }
 

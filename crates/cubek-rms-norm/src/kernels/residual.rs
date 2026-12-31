@@ -33,6 +33,6 @@ impl RmsNormResidualProblem<'_> {
 impl Composable for RmsNormResidualProblem<'_> {
     #[inline]
     fn describe(&self, recorder: &mut CompositionRecorder) {
-        self.norm.describe_rows(Some(self), recorder);
+        self.norm.describe_rows(Some(self), false, recorder);
     }
 }

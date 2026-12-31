@@ -318,7 +318,7 @@ fn inner_dim_for_layout(which: MatmulOperand, layout: MatmulLayout) -> Option<Di
 /// Appends the full-tensor absolute-maximum reduction of `gated` as a composition output.
 fn append_amax_output(recorder: &mut CompositionRecorder, gated: TensorId, batches: &[Dimension]) {
     let (reduce_dims, len) = stack_dims(batches, &[M, N]);
-    let amax = recorder.reduce(gated, Algebra::MaxAbs, &reduce_dims[..len]);
+    let amax = recorder.reduce(gated, Algebra::FiniteMaxAbs, &reduce_dims[..len]);
     recorder.output(amax);
     recorder.bind_plain(amax, ElemType::Float(FloatKind::F32));
 }

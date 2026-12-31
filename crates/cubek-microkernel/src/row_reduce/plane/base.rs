@@ -3,7 +3,7 @@ use super::microkernel::{
     plane_row_reduce_microkernel, plane_row_reduce_partial, plane_row_reduce_write,
 };
 use crate::row_reduce::held_row::HeldRow;
-use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
+use crate::row_reduce::{RowAmax, RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::{OwnerLines, RunShare};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::Vectorization;
@@ -65,7 +65,9 @@ impl PlaneRowReduceMicrokernel {
 impl PlaneRowReduceMicrokernel {
     /// Evaluates [`program`](Self::program) over the plane's run of `input` (and optional `addend`
     /// and `aux`), writing results into `out`, and the held row into `sum` when given, with
-    /// optional runtime scalar `scalar0` and row extent `dim_count`.
+    /// optional runtime scalar `scalar0` and row extent `dim_count`, recording what it writes
+    /// into `amax`.
+    /// Call [`raise_amax`](Self::raise_amax) once after the row loop, or the word stays as it was.
     ///
     /// # Assumptions
     ///
@@ -77,6 +79,7 @@ impl PlaneRowReduceMicrokernel {
     ///   `has_aux_input` is true.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
+    /// - `amax` is new under [`program`](Self::program)'s `writes_amax`.
     /// - Every lane of the plane calls this once in uniform control flow.
     #[allow(clippy::too_many_arguments, reason = "each operand is its own tile")]
     pub fn row_reduce<E: Float>(
@@ -86,6 +89,7 @@ impl PlaneRowReduceMicrokernel {
         aux: &ComptimeOption<Tile>,
         out: &mut OwnerLines,
         sum: &ComptimeOption<Tile>,
+        amax: &mut RowAmax,
         scalar0: ComptimeOption<f32>,
         dim_count: usize,
     ) {
@@ -96,6 +100,7 @@ impl PlaneRowReduceMicrokernel {
             aux,
             out,
             sum,
+            amax,
             scalar0,
             dim_count,
             comptime!(RunShare {
@@ -104,6 +109,16 @@ impl PlaneRowReduceMicrokernel {
             }),
             self.program,
         );
+    }
+
+    /// Raises `word` by what `amax` recorded, once for the plane.
+    ///
+    /// # Assumptions
+    ///
+    /// - [`program`](Self::program)'s `writes_amax` is set, and `word` holds at least one word.
+    /// - Every lane of the plane calls this in uniform control flow.
+    pub fn raise_amax(&self, amax: &RowAmax, word: &[Atomic<u32>]) {
+        amax.raise(word, true);
     }
 }
 
@@ -136,11 +151,21 @@ impl PlaneRowReduceMicrokernel {
         row: &HeldRow<E, N>,
         aux: &ComptimeOption<Tile>,
         out: &mut OwnerLines,
+        amax: &mut RowAmax,
         reduced: f32,
         scalar0: ComptimeOption<f32>,
         dim_count: usize,
     ) {
-        plane_row_reduce_write::<E, N>(row, aux, out, reduced, scalar0, dim_count, self.program);
+        plane_row_reduce_write::<E, N>(
+            row,
+            aux,
+            out,
+            amax,
+            reduced,
+            scalar0,
+            dim_count,
+            self.program,
+        );
     }
 }
 

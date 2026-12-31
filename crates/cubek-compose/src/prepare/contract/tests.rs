@@ -317,7 +317,7 @@ impl Composable for FusedGatedRegion {
                         }),
                 );
                 if with_amax {
-                    let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                    let amax = recorder.reduce(gated, Algebra::FiniteMaxAbs, &[M, N]);
                     recorder.output(amax);
                     recorder.bind_plain(amax, F32);
                 }
@@ -356,7 +356,7 @@ impl Composable for FusedGatedRegion {
                     },
                     &[gated],
                 );
-                let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                let amax = recorder.reduce(gated, Algebra::FiniteMaxAbs, &[M, N]);
                 recorder.output(q).output(amax);
                 recorder.bind(OperandBindingSpec::stored(q, F16, QuantScheme::nvfp4()));
                 recorder.bind_plain(amax, F32);
@@ -1142,7 +1142,7 @@ fn cube_region_contract_float_amax_and_nvfp4_modes() {
         )
     ));
 
-    // NVFP4 declines on unaligned columns, missing conversions, and QuantizeTo + MaxAbs.
+    // NVFP4 declines on unaligned columns, missing conversions, and QuantizeTo + FiniteMaxAbs.
     let bad_cols = FusedGatedRegion {
         n_half: 96,
         ..nvfp4_rows
@@ -1428,8 +1428,8 @@ fn quantize_after_amax_fuses_and_declines_quantized_amax_unserved() {
             let up = recorder.restrict(proj, S, 1);
             let silu = recorder.map(MapOp::Silu, &[gate]);
             let gated = recorder.map(MapOp::Mul, &[silu, up]);
-            // Record Reduce(MaxAbs) BEFORE Map(QuantizeTo) to verify recording-order independence.
-            let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+            // Record Reduce(FiniteMaxAbs) BEFORE Map(QuantizeTo) to verify recording-order independence.
+            let amax = recorder.reduce(gated, Algebra::FiniteMaxAbs, &[M, N]);
             let q = recorder.map(
                 MapOp::QuantizeTo {
                     target_scheme: QuantScheme::nvfp4(),

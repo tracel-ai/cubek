@@ -39,6 +39,14 @@ impl OwnerLines {
     }
 }
 
+#[cube]
+impl OwnerLines {
+    /// Whether a write to `line` lands: a window running past the output's end drops it.
+    pub(crate) fn lands<E: Float, N: Size>(&self, line: usize) -> bool {
+        self.tile.flat::<E, N>().is_in_bounds(self.first + line)
+    }
+}
+
 /// Line `at` of `tile`, laid out flat, written as `value`.
 #[cube]
 fn write_line<E: Float, N: Size>(tile: &mut Tile, at: usize, value: Vector<E, N>) {

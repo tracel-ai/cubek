@@ -680,6 +680,7 @@ const fn encode_algebra(algebra: Algebra) -> u64 {
         Algebra::ArgTopK => 11,
         Algebra::OnlineSoftmax => 12,
         Algebra::LinearRecurrence(rule) => 13 + (rule as u64),
+        Algebra::FiniteMaxAbs => 15,
     }
 }
 

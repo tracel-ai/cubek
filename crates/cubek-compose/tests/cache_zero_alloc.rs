@@ -1308,7 +1308,7 @@ impl Composable for RegionContractCacheFixture {
                     }),
             );
             if self.with_amax {
-                let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                let amax = recorder.reduce(gated, Algebra::FiniteMaxAbs, &[M, N]);
                 recorder.output(amax);
                 recorder.bind_plain(amax, F32);
             }

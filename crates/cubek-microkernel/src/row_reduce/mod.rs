@@ -7,6 +7,7 @@
 //! optional auxiliary tile through the program's epilogue before writing out through
 //! [`OwnerLines`](crate::row_store::OwnerLines) or [`CubeStore`](crate::row_store::CubeStore).
 
+mod amax;
 pub mod cube;
 mod dimensions;
 mod held_row;
@@ -15,6 +16,7 @@ pub mod plane;
 mod program;
 mod work_item;
 
+pub use amax::RowAmax;
 pub use dimensions::{B, D, R};
 pub use held_row::window_optional;
 pub use operand::{RowReduceOperand, RowReduceOperands};
