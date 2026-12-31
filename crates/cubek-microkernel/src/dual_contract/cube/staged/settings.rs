@@ -325,7 +325,9 @@ impl CubeStagedDualContractMicrokernelSettings {
         // 32768, three slots ahead of two from 2048 keys up; four heads a cube were 5% behind two,
         // and four planes along the queries 4% behind two. The one-by-eight box on two such slots
         // is 1.15 to 1.22 times as fast again: 96.3 to 84.0 µs over 2048 keys, 342.0 to 284.7 over
-        // 8192 and 1324 to 1085 over 32768, timed in one run.
+        // 8192 and 1324 to 1085 over 32768, timed in one run. The four-head double-buffered
+        // `PaddedBlocks` entry serves element-wise strided-read targets where `PaddedBlocks`
+        // transposes values along `S` in shared memory (unlike `SwizzledBlocks`, which does not).
         let pipelined = [
             (2, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
             (2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),

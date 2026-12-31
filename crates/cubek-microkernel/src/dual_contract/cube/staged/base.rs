@@ -627,24 +627,20 @@ impl CubeStagedDualContractPlan<'_> {
     fn staged_cache(&self, hw: &Hardware, item: &DualContractWorkItem) -> [StagedOperand; 2] {
         let served = self.cube.served(item);
         let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
-        let side =
-            |operand: StagedOperand, stored: ElemType, read: ElemType, contracted: Dimension| {
-                let operand = operand.contracted_along(contracted);
-                let operand = if stored != read {
-                    operand
-                        .unscaled_decoded_from_bits(stored.size_bits())
-                        .without_register_fetch()
-                } else {
-                    operand
-                };
-                let operand = match item.cache {
-                    DualContractCacheKind::Pages { .. } => operand.without_register_fetch(),
-                    // Its sides are stated at the element they decode to, which reads as a plain copy.
-                    DualContractCacheKind::Packed => operand.converted_by_fill(),
-                    DualContractCacheKind::Sequences => operand,
-                };
-                operand.moved_on(hw)
+        let side = |operand: StagedOperand,
+                    stored: ElemType,
+                    read: ElemType,
+                    contracted: Dimension| {
+            let operand = operand.contracted_along(contracted);
+            let operand = match (item.cache, stored != read) {
+                // Its sides are stated at the element they decode to, which reads as a plain copy.
+                (DualContractCacheKind::Packed, _) => operand.converted_by_fill(),
+                (_, true) => operand.unscaled_decoded_from_bits(stored.size_bits()),
+                (DualContractCacheKind::Pages { .. }, false) => operand.without_register_fetch(),
+                (DualContractCacheKind::Sequences, false) => operand,
             };
+            operand.moved_on(hw)
+        };
         [
             side(key, item.elements.rhs0, served.elements.rhs0, D),
             side(value, item.elements.rhs1, served.elements.rhs1, S),
@@ -881,10 +877,10 @@ mod tests {
     use crate::dual_contract::{DualContractCacheKind, DualContractReading, G, Q};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::launch::Decline;
+    use cubecl::tile::launch::{Decline, MoveFill};
     use cubecl::tile::stage::Pipelining;
     use cubek_std::devices;
-    use cubek_std::microkernel::CubeFootprint;
+    use cubek_std::microkernel::{CubeFootprint, StagedContraction};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
@@ -1593,5 +1589,135 @@ mod tests {
             mk.walk_then_shared_memory(&hw, &item, &storage, after),
             prefix.next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES) + after
         );
+    }
+
+    #[test]
+    fn staged_cache_marks_key_contracted_along_d_and_value_along_s() {
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
+        let item = f16_item();
+        let mk = CubeStagedDualContractMicrokernel::best(
+            &hw,
+            &item,
+            &CubeStagedDualContractMicrokernelSettings::DEFAULT,
+        )
+        .expect("the device runs f16 fragment attention");
+        let [key, value] = mk.staged_cache(&hw, &item);
+        assert_eq!(key.contraction, Some(StagedContraction { contracted: D }));
+        assert_eq!(value.contraction, Some(StagedContraction { contracted: S }));
+    }
+
+    #[test]
+    fn staged_cache_marks_widened_float_cache_as_unscaled_decoded() {
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
+        let fp8 = DualContractWorkItem {
+            elements: DualContractOperands {
+                rhs0: E4M3,
+                rhs1: E4M3,
+                ..f16_item().elements
+            },
+            ..f16_item()
+        };
+        let mk = CubeStagedDualContractMicrokernel::best(
+            &hw,
+            &fp8,
+            &CubeStagedDualContractMicrokernelSettings::DEFAULT,
+        )
+        .expect("the device widens e4m3 stages to f16");
+        let [key, value] = mk.staged_cache(&hw, &fp8);
+        assert!(key.unscaled_decoded && value.unscaled_decoded);
+        assert!(!key.register_fetchable && !value.register_fetchable);
+        assert_eq!(key.fill, MoveFill::Decoded { value_bits: 8 });
+        assert_eq!(value.fill, MoveFill::Decoded { value_bits: 8 });
+    }
+
+    #[test]
+    fn staged_cache_leaves_matching_float_cache_unmarked() {
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
+        let item = f16_item();
+        let mk = CubeStagedDualContractMicrokernel::best(
+            &hw,
+            &item,
+            &CubeStagedDualContractMicrokernelSettings::DEFAULT,
+        )
+        .expect("the device runs f16 fragment attention");
+        let [key, value] = mk.staged_cache(&hw, &item);
+        assert!(!key.unscaled_decoded && !value.unscaled_decoded);
+        assert!(key.register_fetchable && value.register_fetchable);
+        assert_eq!(key.fill, MoveFill::AsStored);
+        assert_eq!(value.fill, MoveFill::AsStored);
+    }
+
+    #[test]
+    fn staged_cache_converts_packed_cache_without_unscaled_decoded() {
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
+        let packed = DualContractWorkItem {
+            elements: DualContractOperands {
+                rhs0: E4M3,
+                rhs1: E4M3,
+                ..f16_item().elements
+            },
+            cache: DualContractCacheKind::Packed,
+            ..f16_item()
+        };
+        let mk = CubeStagedDualContractMicrokernel::best(
+            &hw,
+            &packed,
+            &CubeStagedDualContractMicrokernelSettings::DEFAULT,
+        )
+        .expect("the device runs packed cache fragment attention");
+        let [key, value] = mk.staged_cache(&hw, &packed);
+        assert!(!key.unscaled_decoded && !value.unscaled_decoded);
+        assert_eq!(key.fill, MoveFill::Converted);
+        assert_eq!(value.fill, MoveFill::Converted);
+    }
+
+    #[test]
+    fn staged_cache_disables_register_fetch_for_paged_cache() {
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
+        let paged = DualContractWorkItem {
+            cache: DualContractCacheKind::Pages { page_size: 64 },
+            ..f16_item()
+        };
+        let mk = CubeStagedDualContractMicrokernel::best(
+            &hw,
+            &paged,
+            &CubeStagedDualContractMicrokernelSettings::DEFAULT,
+        )
+        .expect("the device runs paged cache fragment attention");
+        let [key, value] = mk.staged_cache(&hw, &paged);
+        assert!(!key.unscaled_decoded && !value.unscaled_decoded);
+        assert!(!key.register_fetchable && !value.register_fetchable);
+        assert_eq!(key.fill, MoveFill::AsStored);
+        assert_eq!(value.fill, MoveFill::AsStored);
+    }
+
+    /// On an element-wise strided-read target (`strix_halo`), a `PaddedBlocks` stage transposes
+    /// values along their contracted `S` dimension with bank-conflict padding (8 elements per
+    /// transposed row), enlarging the value stage beyond the untransposed key stage.
+    #[test]
+    fn transposed_value_stage_adds_padding_bytes_on_strix_halo() {
+        let hw = devices::strix_halo();
+        let item = f16_item();
+        let settings = CubeStagedDualContractMicrokernelSettings {
+            layout: StageLayout::PaddedBlocks,
+            ..CubeStagedDualContractMicrokernelSettings::DEFAULT
+        };
+        let mk = CubeStagedDualContractMicrokernel::best(&hw, &item, &settings)
+            .expect("strix_halo runs PaddedBlocks f16 fragment attention");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk.seq_kv()),
+            (D, item.head_dim),
+            (DV, item.val_dim),
+        ]);
+        let storage = mk.stage_storage(&stage);
+        let [key, value] = mk.staged_cache(&hw, &item);
+        let key_bytes = key.bytes(&hw, OperandSource::Direct, &storage);
+        let value_bytes = value.bytes(&hw, OperandSource::Direct, &storage);
+        // Key is 16 × (128 + 8) × 2 B = 4352 B; transposed value is 128 × (16 + 8) × 2 B = 6144 B.
+        assert_eq!(key_bytes, 16 * (128 + 8) * 2);
+        assert_eq!(value_bytes, 128 * (16 + 8) * 2);
+        assert!(value_bytes > key_bytes);
     }
 }
