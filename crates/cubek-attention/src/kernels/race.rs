@@ -70,6 +70,7 @@ impl AttentionRace {
                 AttentionKernel::Unit,
                 AttentionKernel::CubeStaged,
                 AttentionKernel::CubeShuffle,
+                AttentionKernel::HypercubeLastArrivalFragment,
             ],
         }
     }

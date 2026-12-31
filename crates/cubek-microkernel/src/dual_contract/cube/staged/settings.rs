@@ -574,6 +574,27 @@ impl CubeStagedDualContractMicrokernelSettings {
                 plane: plane.along(CacheLines::AlongSteps),
                 ..listed
             });
+        // Single-buffered swizzled multi-head `(2, 2)` and `(2, 4)` boxes: holding the query in
+        // registers removes query shared memory and avoids register prefetch pressure on devices
+        // without an asynchronous copy engine, keeping more cubes resident per worker while all
+        // heads of a group share each KV stage.
+        let single_held_query_blocks = [
+            (2, 2, 4, 1, LhsHolder::Registers),
+            (2, 2, 2, 2, LhsHolder::Registers),
+            (2, 4, 4, 1, LhsHolder::Registers),
+            (2, 2, 4, 1, LhsHolder::Stage),
+        ]
+        .map(|(rows, keys, heads, planes_along_queries, query)| Self {
+            heads: count(heads),
+            planes_along_queries: count(planes_along_queries),
+            pipelining: Pipelining::SINGLE,
+            layout: StageLayout::SwizzledBlocks,
+            ..with(
+                PlaneFragmentDualContractMicrokernelSettings::fragments(rows, keys)
+                    .querying(query)
+                    .along(CacheLines::AsStored),
+            )
+        });
         [lead, fragments(2, 2), fragments(2, 4)]
             .into_iter()
             .chain(wide)
@@ -594,6 +615,7 @@ impl CubeStagedDualContractMicrokernelSettings {
             .chain(compact_split_values)
             .chain([held_query])
             .chain(compact_held_query)
+            .chain(single_held_query_blocks)
             .chain(decode_held_query)
             .chain(fragments_ahead)
             .chain(one_head_planes)
