@@ -59,10 +59,10 @@ impl HypercubeStagedDualContractMicrokernelSettings {
             .collect()
     }
 
-    /// Decode-targeted settings for last-arrival fragment attention on `hw`, `self` first: the
-    /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one,
-    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single-, double-, and
-    /// triple-buffered).
+    /// Last-arrival fragment attention settings on `hw`, `self` first: the lead, then swizzled
+    /// `(1, 8)` and compact `(1, 4)` register-held-query boxes across one, four, and eight heads
+    /// and `planes_along_values ∈ {1, 2, 4}` (single-, double-, and triple-buffered), plus
+    /// single-buffered multi-query `(2, 2)` and `(2, 4)` register-held-query swizzled boxes.
     ///
     /// # Assumptions
     ///
@@ -130,10 +130,29 @@ impl HypercubeStagedDualContractMicrokernelSettings {
                 ..cube
             },
         });
-        [lead].into_iter().chain(held_query).fold(
-            Vec::new(),
-            CubeStagedDualContractMicrokernelSettings::push_unique,
-        )
+        let multi_query_held = [(2, 2, 4, 1), (2, 2, 2, 2), (2, 4, 4, 1)].map(
+            |(seq_q, seq_kv, heads, planes_along_queries)| Self {
+                cube: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(seq_q, seq_kv)
+                        .querying(LhsHolder::Registers)
+                        .along(CacheLines::AsStored),
+                    heads: count(heads),
+                    planes_along_queries: count(planes_along_queries),
+                    planes_along_values: count(1),
+                    pipelining: Pipelining::SINGLE,
+                    layout: StageLayout::SwizzledBlocks,
+                    ..cube
+                },
+            },
+        );
+        [lead]
+            .into_iter()
+            .chain(held_query)
+            .chain(multi_query_held)
+            .fold(
+                Vec::new(),
+                CubeStagedDualContractMicrokernelSettings::push_unique,
+            )
     }
 
     /// Its default, then:
@@ -523,15 +542,16 @@ mod tests {
         );
     }
 
-    /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all twelve `(1, 8)`
-    /// and twelve `(1, 4)` register-held-query swizzled settings without duplicates, and
-    /// deduplicates when `lead` matches one of those entries.
+    /// On manual-MMA hardware, `last_arrival_listed` lists the lead, all twenty-four decode
+    /// `(1, 8)` and `(1, 4)` register-held-query swizzled settings, and the three single-buffered
+    /// multi-query `(2, 2)` and `(2, 4)` register-held-query swizzled settings without duplicates,
+    /// and deduplicates when `lead` matches one of those entries.
     #[test]
     fn last_arrival_listed_includes_one_by_eight_and_one_by_four_decode_settings_on_manual_mma() {
         let hw = manual_mma_hardware();
         let listed =
             HypercubeStagedDualContractMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 28);
         assert_eq!(
             listed[0],
             HypercubeStagedDualContractMicrokernelSettings::DEFAULT
@@ -542,7 +562,7 @@ mod tests {
                 "{settings} is listed twice"
             );
         }
-        let decode_entries: Vec<(usize, usize, usize, Pipelining)> = listed[1..]
+        let decode_entries: Vec<(usize, usize, usize, Pipelining)> = listed[1..25]
             .iter()
             .map(|s| {
                 assert!(s.cube.is_decode_held_query());
@@ -583,9 +603,31 @@ mod tests {
                 (4, 1, 4, Pipelining::TRIPLE),
             ]
         );
+        let multi_query_entries: Vec<(usize, usize, usize, usize, Pipelining)> = listed[25..]
+            .iter()
+            .map(|s| {
+                assert_eq!(s.cube.plane.query, LhsHolder::Registers);
+                assert_eq!(s.cube.layout, StageLayout::SwizzledBlocks);
+                (
+                    s.cube.plane.seq_q.get(),
+                    s.cube.plane.seq_kv.get(),
+                    s.cube.heads.get(),
+                    s.cube.planes_along_queries.get(),
+                    s.cube.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            multi_query_entries,
+            vec![
+                (2, 2, 4, 1, Pipelining::SINGLE),
+                (2, 2, 2, 2, Pipelining::SINGLE),
+                (2, 4, 4, 1, Pipelining::SINGLE),
+            ]
+        );
 
         let deduped = listed[13].last_arrival_listed(&hw);
-        assert_eq!(deduped.len(), 24);
+        assert_eq!(deduped.len(), 27);
         assert_eq!(deduped[0], listed[13]);
     }
 
