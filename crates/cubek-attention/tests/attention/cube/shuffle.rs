@@ -1,10 +1,11 @@
 //! The cube shuffle routine: a cube's planes of shuffles reading each step's keys where they lie.
 
-use cubek_attention::AttentionKernel;
+use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
+    AttentionCase, DECODE_WIDE_BF16_FP8, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE,
+    DECODES_WIDE_FP8, DECODES_WIDE_MIXED_FP8_PER_TENSOR, DECODES_WIDE_PAGED,
     DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
     LOOKAHEAD_OVER_UNEQUAL_RUNS, LOOKAHEADS, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
     PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
@@ -92,4 +93,34 @@ fn the_cube_shuffle_routine_sees_its_lookahead_over_queries_end_to_end() {
     });
     forward.check(forward.at_its_lead(&end_to_end));
     forward.check(forward.at_its_lead(&[LOOKAHEAD_OVER_UNEQUAL_RUNS]));
+}
+
+/// `Q = BF16` over `e4m3` keys and values: SWAR repack runs on the `f32` query path with the
+/// `256.0` unscale folded into `score_scale` and `value_scale`.
+#[test]
+fn cube_shuffle_reads_bf16_query_over_fp8_cache() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&[DECODE_WIDE_BF16_FP8]));
+}
+
+/// Mixed `(e4m3, f16)` and `(f16, e4m3)` caches with non-unit per-tensor scales exercise
+/// independent `score_scale` and `value_scale` unscaling.
+#[test]
+fn cube_shuffle_reads_mixed_fp8_cache_per_tensor() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&DECODES_WIDE_MIXED_FP8_PER_TENSOR));
+}
+
+/// Eight units per key on paged `f16` query over `e4m3` keys and values.
+#[test]
+fn cube_shuffle_units_8_reads_paged_fp8_decode() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    let units_8 = forward.settings().into_iter().filter(|settings| {
+        matches!(
+            settings,
+            AttentionRoutineSettings::CubeShuffle(settings)
+                if settings.microkernel.plane.units_per_key.get() == 8
+        )
+    });
+    forward.check(forward.at(units_8, &[DECODES_WIDE_PAGED[1]]));
 }

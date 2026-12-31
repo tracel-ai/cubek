@@ -229,6 +229,30 @@ pub(crate) const PROMPT_SUNK_FP8: AttentionCase = AttentionCase {
 /// The wide decode step over every FP8 cache.
 pub(crate) const DECODES_WIDE_FP8: [AttentionCase; 3] = fp8_caches(DECODE_WIDE);
 
+/// The wide decode step with a `bf16` query over an `e4m3` cache.
+pub(crate) const DECODE_WIDE_BF16_FP8: AttentionCase = AttentionCase {
+    query: FloatKind::BF16,
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    ..DECODE_WIDE
+};
+
+/// The wide decode step over mixed `e4m3`/`f16` caches quantized per tensor ([`PER_TENSOR`]).
+pub(crate) const DECODES_WIDE_MIXED_FP8_PER_TENSOR: [AttentionCase; 2] = [
+    AttentionCase {
+        keys: FloatKind::E4M3,
+        values: FloatKind::F16,
+        scales: Some(PER_TENSOR),
+        ..DECODE_WIDE
+    },
+    AttentionCase {
+        keys: FloatKind::F16,
+        values: FloatKind::E4M3,
+        scales: Some(PER_TENSOR),
+        ..DECODE_WIDE
+    },
+];
+
 /// `case` over a cache quantized per tensor ([`PER_TENSOR`]): `e4m3` keys and values, and `f16`
 /// ones, each side under its own scale.
 pub(crate) const fn per_tensor_caches(case: AttentionCase) -> [AttentionCase; 2] {
@@ -1412,7 +1436,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 41] = [
+    let every_case: [(&str, &[AttentionCase]); 43] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -1422,6 +1446,11 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
         ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
         ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
+        ("DECODE_WIDE_BF16_FP8", &[DECODE_WIDE_BF16_FP8]),
+        (
+            "DECODES_WIDE_MIXED_FP8_PER_TENSOR",
+            &DECODES_WIDE_MIXED_FP8_PER_TENSOR,
+        ),
         ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
         (
             "PROMPT_WIDE_FP8_KEYS_PER_TENSOR",
