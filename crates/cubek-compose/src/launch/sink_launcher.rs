@@ -1,33 +1,22 @@
-//! Unified sink launcher ([`SinkLauncher`]) and composable arrival-counter zeroing helper.
+//! Unified sink launcher ([`SinkLauncher`]).
 
 use cubecl::client::Client;
-use cubecl::ir::{AddressType, ElemType, UIntKind};
-use cubecl::prelude::{BufferArg, LaunchArg};
-use cubecl::std::tensor::TensorHandle;
+use cubecl::ir::{AddressType, ElemType};
+use cubecl::prelude::LaunchArg;
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::kind::Write;
-use cubecl::tile::launch::{
-    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound,
-};
-use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound};
 use cubek_microkernel::arrival::HypercubeArrivalGate;
-use cubek_microkernel::reduce::BATCH;
 use cubek_std::Hardware;
-use cubek_std::operand::OperandBindingSpec;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkError, SinkOutputShape};
-use cubek_std::tensor::{ArrivalCounters, Placement};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
-use crate::launch::prepared::{LaunchOperands, PreparedLaunch};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_binding::{HypercubeExchange, SinkBinding};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
-use crate::problem::{Composable, CompositionRecorder, MapOp};
 use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
-use crate::settings::{ScopeSettings, UnitCompositionSettings};
 
 const HYPERCUBE_MISSING_EXCHANGE: &str =
     "hypercube sink binding requires scratch slots and arrival counters";
@@ -100,7 +89,7 @@ impl SinkLauncher {
         self.output_shape.clone()
     }
 
-    /// Launches the validated sink kernel into `O`, zeroing arrival counters for
+    /// Launches the validated sink kernel into `O`, passing pre-zeroed arrival counters for
     /// [`Scope::Hypercube`].
     pub fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
         let width = self.output_shape.width_count;
@@ -157,7 +146,7 @@ impl SinkLauncher {
                         None,
                         None,
                         Some(exchange.slots),
-                        Some(zero_arrival_counters(&self.client, exchange.arrivals)),
+                        Some(exchange.arrivals.into_arg()),
                         self.partitioning,
                         self.blueprint,
                         self.elements,
@@ -289,109 +278,4 @@ fn validate_hypercube_exchange(
         cause: None,
     })?;
     Ok(SinkTarget::Hypercube(Box::new(exchange)))
-}
-
-struct ArrivalZeroProblem {
-    count: usize,
-    alignment: ElemAlignment,
-    start_bytes: u64,
-}
-
-impl Composable for ArrivalZeroProblem {
-    fn describe(&self, recorder: &mut CompositionRecorder) {
-        let u32_elem = ElemType::UInt(UIntKind::U32);
-        recorder.dims(&[(BATCH, self.count)]);
-        let out = recorder.map_into(MapOp::Zero, &[], &[BATCH]);
-        recorder.output(out).dynamic(&[BATCH]);
-        recorder.bind(
-            OperandBindingSpec::plain(out, u32_elem).with_placement(Placement {
-                elem_alignment: self.alignment,
-                start_bytes: self.start_bytes,
-            }),
-        );
-    }
-}
-
-/// Zeroes the bounded counter region of `counters` on `client` through [`PreparedLaunch`] over a
-/// composable 1-D [`MapOp::Zero`] problem and returns its raw [`BufferArg`] without touching words
-/// past `counters`'s count.
-fn zero_arrival_counters(client: &Client, counters: ArrivalCounters) -> BufferArg {
-    let (memory, count) = counters.into_raw();
-    if count > 0 {
-        zero_bounded_counters(client, &memory, count);
-    }
-    // SAFETY: `memory` holds at least `count` `u32` words, checked by `ArrivalCounters::new`.
-    unsafe { BufferArg::from_raw_parts(memory, count) }
-}
-
-fn zero_bounded_counters(client: &Client, memory: &cubecl::server::Handle, count: usize) {
-    let u32_elem = ElemType::UInt(UIntKind::U32);
-    let hw = Hardware::from_client(client);
-    let handle = TensorHandle::new_contiguous([count], memory.clone(), u32_elem);
-    let binding = handle.binding();
-    let problem = ArrivalZeroProblem {
-        count,
-        alignment: ElemAlignment::new(&binding.shape, &binding.strides),
-        start_bytes: memory.offset_start.unwrap_or(0),
-    };
-    let settings = ScopeSettings::Unit(UnitCompositionSettings {
-        units_per_cube_count: UnitCompositionSettings::clamped_dispatch_plane(&hw),
-        ..UnitCompositionSettings::DEFAULT
-    });
-    let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &settings)
-        .expect("1D arrival-counter zeroing prepares on every device");
-    let launcher = prepared
-        .launcher(client)
-        .expect("1D arrival-counter launcher matches its grid");
-    let width = prepared.width();
-    let out = launcher
-        .arg(binding, u32_elem)
-        .dimensions(&[BATCH])
-        .vectorize(width)
-        .build()
-        .expect("contiguous u32 arrival counters bind");
-    prepared
-        .execute::<Buffered>(
-            client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::empty(),
-                elements: [u32_elem; 4],
-                output_width_count: width,
-            },
-            (out, Write::Replace),
-            None,
-        )
-        .expect("1D arrival-counter zeroing executes");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::zero_arrival_counters;
-    use cubecl::prelude::CubeElement;
-    use cubek_std::tensor::ArrivalCounters;
-
-    #[test]
-    fn zeroes_its_counters_and_no_word_past_them() {
-        let client = cubecl::test_device().client();
-        let memory = client.create_from_slice(u32::as_bytes(&[7; 1003]));
-        let _ = zero_arrival_counters(&client, ArrivalCounters::new(memory.clone(), 1001));
-        let words = client.read_one(memory).expect("the counters read back");
-        let words = u32::from_bytes(&words);
-        assert!(words[..1001].iter().all(|word| *word == 0));
-        assert_eq!(words[1001..], [7, 7]);
-    }
-
-    #[test]
-    fn zeroes_offset_arrival_counters_without_panicking() {
-        let client = cubecl::test_device().client();
-        let memory = client.create_from_slice(u32::as_bytes(&[9; 12]));
-        let offset = memory.clone().offset_start(4);
-        let _ = zero_arrival_counters(&client, ArrivalCounters::new(offset, 8));
-        let words = client.read_one(memory).expect("the counters read back");
-        let words = u32::from_bytes(&words);
-        assert_eq!(words[0], 9);
-        assert!(words[1..9].iter().all(|word| *word == 0));
-        assert_eq!(words[9..], [9, 9, 9]);
-    }
 }

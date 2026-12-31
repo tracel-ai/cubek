@@ -654,6 +654,30 @@ fn cube_staged_variants_and_tma_sink_decline_matrix() {
     .expect("CubeStaged Region accepts region-handoff SinkContract");
     assert!(!region_prepared.uses_tma_store());
     assert!(region_prepared.supports_region_handoff());
+
+    let hc_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+        contract: Some(HypercubeTiledContractSettings::Staged {
+            microkernel: HypercubeStagedMatmulMicrokernelSettings::CUBE_BOX,
+            cubes_per_worker_count: NonZeroUsize::new(4).expect("nonzero"),
+        }),
+        ..HypercubeCompositionSettings::DEFAULT
+    });
+    let sink_contract = SinkContract {
+        requires_uniform_control_flow: true,
+        single_write_per_cell: true,
+        allow_plane_group_region: true,
+        ..SinkContract::default()
+    };
+    let hc_prepared = PreparedLaunch::prepare_composable_with_contract(
+        &h100,
+        &problem,
+        &hc_settings,
+        WorkspacePolicy::Unbounded,
+        Some(&sink_contract),
+    )
+    .expect("HypercubeStaged accepts SinkContract");
+    assert!(hc_prepared.supports_sink());
+    assert!(!hc_prepared.uses_tma_store());
 }
 
 #[test]

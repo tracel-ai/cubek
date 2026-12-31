@@ -424,14 +424,26 @@ impl CubeStagedMatmulRoutineSettings {
                 })
             })
             .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
+        let strip_compact = PACKED_STRIP_COMPACT
+            .into_iter()
+            .filter(|&(_, _, pipelining, _)| {
+                supports_multi_stage || pipelining == Pipelining::SINGLE
+            })
+            .map(|(steps, planes, pipelining, stage_steps)| {
+                CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
+                    .stage_steps(stage_steps)
+            });
         let strip_stored = core::iter::once(Self::STORED[0])
             .chain(core::iter::once(Self::STORED_WIDEST[0]).filter(|_| decodes));
-        let in_strips = strip_boxed.chain(strip_stored).flat_map(|microkernel| {
-            CUBE_STRIPS.map(|cube_order| Self {
-                microkernel,
-                cube_order,
-            })
-        });
+        let in_strips = strip_boxed
+            .chain(strip_compact)
+            .chain(strip_stored)
+            .flat_map(|microkernel| {
+                CUBE_STRIPS.map(|cube_order| Self {
+                    microkernel,
+                    cube_order,
+                })
+            });
         let [along_m, _] = CUBE_STRIPS;
         let lhs_in_place = PACKED_IN_PLACE_BOXES
             .into_iter()
@@ -601,6 +613,12 @@ const PACKED_ONE_STEP_PLANES_ALONG_K: [usize; 2] = [4, 8];
 
 const PACKED_STRIP_BOXES: [((usize, usize), (usize, usize)); 3] =
     [((4, 4), (2, 4)), ((4, 4), (4, 2)), ((4, 2), (2, 4))];
+
+#[allow(clippy::type_complexity)]
+const PACKED_STRIP_COMPACT: [((usize, usize), (usize, usize), Pipelining, usize); 2] = [
+    ((4, 4), (1, 4), Pipelining::SINGLE, 4),
+    ((4, 4), (1, 4), Pipelining::DOUBLE, 2),
+];
 
 #[allow(clippy::type_complexity)]
 const PACKED_ONE_STEP_STAGE: [((usize, usize), (usize, usize), Pipelining); 10] = [
