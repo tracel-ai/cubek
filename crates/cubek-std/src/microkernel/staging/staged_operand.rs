@@ -30,6 +30,8 @@ pub struct StagedOperand {
     /// Whether the tile layer's register fetch can hold this operand's fill across waiting stages
     /// (false where block scales are staged beside values or cannot be held as stored words).
     pub register_fetchable: bool,
+    /// Whether this operand is an unscaled packed cache (no scales or codebook) decoded on load.
+    pub unscaled_decoded: bool,
     /// How this operand's cells lie in its source buffer: gathered projections cannot be held in
     /// registers or moved by an async copy engine.
     pub source: OperandSource,
@@ -132,6 +134,7 @@ impl StagedOperand {
             engine: CopyEngine::Units,
             contraction: None,
             register_fetchable: true,
+            unscaled_decoded: false,
             source: OperandSource::Direct,
         }
     }
@@ -142,6 +145,7 @@ impl StagedOperand {
         Self {
             fill: MoveFill::AsStored,
             register_fetchable: false,
+            unscaled_decoded: false,
             ..self
         }
     }
@@ -173,6 +177,27 @@ impl StagedOperand {
     pub fn decoded_by_fill(self, value_bits: usize) -> Self {
         Self {
             fill: MoveFill::Decoded { value_bits },
+            unscaled_decoded: false,
+            ..self
+        }
+    }
+
+    /// This operand with a fill that decodes unscaled packed values of `value_bits` bits (with no
+    /// scales or codebook) into the stage element.
+    ///
+    /// # Assumptions
+    ///
+    /// - `value_bits` is the non-zero stored bit width of each packed value (e.g., `8` for `e4m3`,
+    ///   `32` for `f32`).
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `fill` to `MoveFill::Decoded { value_bits }` and marks `unscaled_decoded = true`,
+    ///   enabling [`StageStorage::bytes_read_by_fragments`] sizing when contracted.
+    pub fn unscaled_decoded_from_bits(self, value_bits: usize) -> Self {
+        Self {
+            fill: MoveFill::Decoded { value_bits },
+            unscaled_decoded: true,
             ..self
         }
     }
@@ -182,6 +207,7 @@ impl StagedOperand {
     pub fn converted_by_fill(self) -> Self {
         Self {
             fill: MoveFill::Converted,
+            unscaled_decoded: false,
             ..self
         }
     }
@@ -288,7 +314,9 @@ impl StagedOperand {
         let rows = self.rows();
         let row = self.space.extent(self.innermost);
         let bits = self.element.size_bits();
-        let read_by_fragments = self.contraction.filter(|_| self.fill == MoveFill::AsStored);
+        let read_by_fragments = self
+            .contraction
+            .filter(|_| self.fill == MoveFill::AsStored || self.unscaled_decoded);
         let laid = |width: usize| match read_by_fragments {
             Some(contraction) => storage.bytes_read_by_fragments(
                 &FactorStage {
@@ -297,10 +325,10 @@ impl StagedOperand {
                     elem_bits: bits,
                     vector_value_count: width,
                     delivery: self.engine,
-                    // A fill that copies the operand as stored copies its values as they lie.
                     source: StageSource {
-                        served: true,
-                        plain: true,
+                        served: !self.unscaled_decoded,
+                        plain: !self.unscaled_decoded,
+                        unscaled_packed: self.unscaled_decoded,
                         own_width: true,
                         memory: true,
                         direct: source == OperandSource::Direct,
@@ -315,19 +343,6 @@ impl StagedOperand {
             .map(laid)
             .max()
             .expect("a row holds whole bytes")
-    }
-
-    /// Its box with the dimension it is bound innermost along last, which the stage's rows run
-    /// along.
-    fn rows(&self) -> Space {
-        let dimensions: Vec<(Dimension, usize)> = self
-            .space
-            .dimensions()
-            .filter(|&dimension| dimension != self.innermost)
-            .chain([self.innermost])
-            .map(|dimension| (dimension, self.space.extent(dimension)))
-            .collect();
-        Space::new(&dimensions)
     }
 
     /// What one of `units` units holds while it fills its share of one stage of it, each load a
@@ -358,6 +373,21 @@ impl StagedOperand {
                 addresses: turns,
             },
         }
+    }
+}
+
+impl StagedOperand {
+    /// Its box with the dimension it is bound innermost along last, which the stage's rows run
+    /// along.
+    fn rows(&self) -> Space {
+        let dimensions: Vec<(Dimension, usize)> = self
+            .space
+            .dimensions()
+            .filter(|&dimension| dimension != self.innermost)
+            .chain([self.innermost])
+            .map(|dimension| (dimension, self.space.extent(dimension)))
+            .collect();
+        Space::new(&dimensions)
     }
 
     /// Every width it could bind at on `hw`: the powers of two up to the widest line `hw` reads.
@@ -546,6 +576,35 @@ mod tests {
         assert_eq!(
             decoded.bytes(&hw, OperandSource::Direct, &storage),
             256 * (128 + 32)
+        );
+    }
+
+    #[test]
+    fn unscaled_decoded_contracted_operand_sizes_along_run_on_element_wise_target() {
+        let hw = devices::strix_halo();
+        let space = Space::new(&[(K, 16), (M, 64)]);
+        let storage =
+            crate::microkernel::StageLayout::Blocks.storage(&space, vec![(K, 16), (M, 16)]);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let unscaled = StagedOperand::new(bf16, space.clone(), M)
+            .contracted_along(K)
+            .unscaled_decoded_from_bits(8);
+        let scaled = StagedOperand::new(bf16, space.clone(), M)
+            .contracted_along(K)
+            .decoded_by_fill(8);
+        let converted = unscaled.clone().converted_by_fill();
+        assert_eq!(
+            unscaled.bytes(&hw, OperandSource::Direct, &storage),
+            64 * (16 + 8) * 2
+        );
+        assert_eq!(
+            scaled.bytes(&hw, OperandSource::Direct, &storage),
+            64 * 16 * 2
+        );
+        assert!(!converted.unscaled_decoded);
+        assert_eq!(
+            converted.bytes(&hw, OperandSource::Direct, &storage),
+            64 * 16 * 2
         );
     }
 }
