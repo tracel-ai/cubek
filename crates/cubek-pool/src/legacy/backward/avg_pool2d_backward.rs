@@ -25,7 +25,7 @@ pub(crate) struct PoolBackwardArgs {
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn avg_pool2d_backward_kernel<E: Numeric, N: Size>(
+fn avg_pool2d_backward_kernel<E: Numeric, EA: Numeric, N: Size>(
     grad: &Tensor<Vector<E, N>>,
     mut output: ViewMut<'_, Vector<E, N>, Position>,
     out_shape: Sequence<FastDivmod<usize>>,
@@ -35,6 +35,7 @@ fn avg_pool2d_backward_kernel<E: Numeric, N: Size>(
     #[comptime] kernel_size_1: i32,
     #[comptime] count_include_pad: bool,
     #[define(E)] _dtype: ElemType,
+    #[define(EA)] _acc_dtype: ElemType,
 ) {
     if ABSOLUTE_POS >= working_units {
         terminate!();
@@ -45,7 +46,7 @@ fn avg_pool2d_backward_kernel<E: Numeric, N: Size>(
     let (batch, ih, iw, channel) =
         decompose_linear(ABSOLUTE_POS * output.vector_size(), &out_shape);
 
-    let mut grad_acc = Vector::zero();
+    let mut grad_acc = Vector::<EA, N>::zero();
 
     let (oh_start, oh_end, ow_start, ow_end) = loop_ranges(
         ih as i32,
@@ -104,22 +105,22 @@ fn avg_pool2d_backward_kernel<E: Numeric, N: Size>(
                             kernel_size_1,
                             (border_right + padding_1 - iw_start).div_ceil(dilation_1),
                         );
-                        grad_acc +=
-                            grad[index / vector_size] / Vector::cast_from(padded_h * padded_w);
+                        grad_acc += Vector::<EA, N>::cast_from(grad[index / vector_size])
+                            / Vector::cast_from(padded_h * padded_w);
                     } else {
                         let ih_diff = (ih_end - ih_start).div_ceil(dilation_0)
                             - padding_0.saturating_sub(ih_start).div_ceil(dilation_0);
                         let iw_diff = (iw_end - iw_start).div_ceil(dilation_1)
                             - padding_1.saturating_sub(iw_start).div_ceil(dilation_1);
                         let count = Vector::cast_from(ih_diff * iw_diff);
-                        grad_acc += grad[index / vector_size] / count;
+                        grad_acc += Vector::<EA, N>::cast_from(grad[index / vector_size]) / count;
                     }
                 }
             }
         }
     }
 
-    output.write((batch, ih, iw, channel), grad_acc);
+    output.write((batch, ih, iw, channel), Vector::cast_from(grad_acc));
 }
 
 #[cube]
@@ -153,10 +154,11 @@ pub(crate) fn avg_pool2d_backward_launch(
 ) -> Result<(), PoolError> {
     super::super::validate_dilation(&options.dilation)?;
 
+    let acc_dtype = accumulator_dtype(dtype);
     let vector_size = tensor_vector_size_parallel(
         client
             .properties()
-            .vector_sizes_in_registers(accumulator_dtype(dtype).size(), LIVE_VECTORS),
+            .vector_sizes_in_registers(acc_dtype.size(), LIVE_VECTORS),
         &input.shape,
         &input.strides,
         input.shape.len() - 1,
@@ -193,6 +195,7 @@ pub(crate) fn avg_pool2d_backward_launch(
             options.window.kernel_size[1] as i32,
             options.count_include_pad,
             dtype,
+            acc_dtype,
         )
     };
 

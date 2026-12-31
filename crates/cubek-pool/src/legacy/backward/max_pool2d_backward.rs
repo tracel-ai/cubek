@@ -12,7 +12,7 @@ use cubecl::{
 /// The gradient sum and the match mask: taps are operands, the current index a splat.
 const LIVE_VECTORS: usize = 2;
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn max_pool2d_with_indices_backward_kernel<E: Numeric, I: Int, N: Size>(
+fn max_pool2d_with_indices_backward_kernel<E: Numeric, EA: Numeric, I: Int, N: Size>(
     grad: &Tensor<Vector<E, N>>,
     indices: &Tensor<Vector<I, N>>,
     output: &mut Tensor<Vector<E, N>>,
@@ -21,7 +21,7 @@ fn max_pool2d_with_indices_backward_kernel<E: Numeric, I: Int, N: Size>(
     args: &PoolBackwardArgs,
     #[comptime] kernel_size_0: i32,
     #[comptime] kernel_size_1: i32,
-    #[define(E, I)] _dtypes: [ElemType; 2],
+    #[define(E, EA, I)] _dtypes: [ElemType; 3],
 ) {
     if ABSOLUTE_POS >= working_units {
         terminate!();
@@ -44,7 +44,7 @@ fn max_pool2d_with_indices_backward_kernel<E: Numeric, I: Int, N: Size>(
         kernel_size_1,
     );
 
-    let mut grad_acc = Vector::zero();
+    let mut grad_acc = Vector::<EA, N>::zero();
 
     let grad_idx_base = batch * grad.stride(0) + channel * grad.stride(3);
     let ind_idx_base = batch * indices.stride(0) + channel * indices.stride(3);
@@ -59,7 +59,7 @@ fn max_pool2d_with_indices_backward_kernel<E: Numeric, I: Int, N: Size>(
 
             grad_acc += select_many(
                 index_max.equal(&Vector::cast_from(index_current)),
-                grad[grad_index / vector_size],
+                Vector::<EA, N>::cast_from(grad[grad_index / vector_size]),
                 Vector::zero(),
             );
         }
@@ -71,7 +71,7 @@ fn max_pool2d_with_indices_backward_kernel<E: Numeric, I: Int, N: Size>(
         + channel * output.stride(3);
     let index_output = index_output / output.vector_size();
 
-    output[index_output] = grad_acc;
+    output[index_output] = Vector::cast_from(grad_acc);
 }
 
 #[cube]
@@ -106,11 +106,11 @@ pub(crate) fn max_pool2d_with_indices_backward_launch(
     dtype: ElemType,
     indices_dtype: ElemType,
 ) -> Result<(), PoolError> {
+    let acc_dtype = accumulator_dtype(dtype);
     let vector_size = tensor_vector_size_parallel(
-        client.properties().vector_sizes_in_registers(
-            accumulator_dtype(dtype).size().max(indices_dtype.size()),
-            LIVE_VECTORS,
-        ),
+        client
+            .properties()
+            .vector_sizes_in_registers(acc_dtype.size().max(indices_dtype.size()), LIVE_VECTORS),
         &input.shape,
         &input.strides,
         input.shape.len() - 1,
@@ -146,7 +146,7 @@ pub(crate) fn max_pool2d_with_indices_backward_launch(
             ),
             options.window.kernel_size[0] as i32,
             options.window.kernel_size[1] as i32,
-            [dtype, indices_dtype],
+            [dtype, acc_dtype, indices_dtype],
         )
     };
 

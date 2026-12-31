@@ -1,7 +1,10 @@
 use super::make_problem;
 use crate::pool::{PoolBackward, Seeded, Unpooled};
 use crate::pool::{build_output_tensor, output_host_f32, validate_test};
-use cubecl::zspace::Shape;
+use cubecl::{
+    ir::{ElemType, FloatKind},
+    zspace::Shape,
+};
 use cubek_pool::{
     definition::AvgPoolOptions, eval::cpu_reference::cpu_reference_pool_backward, pool2d_backward,
 };
@@ -180,4 +183,39 @@ fn run_dilated_ceil_case(count_include_pad: bool) {
         },
         tolerance: AVG_POOL2D_BACKWARD_TOLERANCE,
     }]);
+}
+
+/// Center pixel (63, 63) is covered by all 64x64 = 4096 windows. With upstream gradient 4096.0
+/// and window area 4096, each window contributes 1.0; an f16 accumulator saturates at 2048.
+#[test]
+fn test_avg_pool2d_backward_f16_large_window_accumulates_in_f32() {
+    let client = cubecl::test_device().client();
+    let dtype = ElemType::Float(FloatKind::F16);
+    let input_shape = vec![1, 127, 127, 1];
+    let out_grad_shape = vec![1, 64, 64, 1];
+
+    for count_include_pad in [true, false] {
+        let input = build_output_tensor(&client, input_shape.clone(), dtype);
+        let out_grad = TestInput::builder(client.clone(), out_grad_shape.clone())
+            .dtype(dtype)
+            .custom(vec![4096.0; out_grad_shape.iter().product()])
+            .generate_without_host_data();
+        let in_grad = build_output_tensor(&client, input_shape.clone(), dtype);
+
+        pool2d_backward(
+            &client,
+            input.binding(),
+            out_grad.binding(),
+            in_grad.clone().binding(),
+            AvgPoolOptions::new([64, 64], [1, 1], [0, 0], false, count_include_pad).into(),
+            dtype,
+        )
+        .expect("f16 avg pool 2d backward should launch");
+
+        let actual = output_host_f32(&client, in_grad).get_f32(&[0, 63, 63, 0]);
+        assert!(
+            (actual - 4096.0).abs() <= 1.0,
+            "count_include_pad={count_include_pad}: expected 4096, got {actual}"
+        );
+    }
 }
