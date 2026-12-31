@@ -61,6 +61,7 @@ impl AttentionRace {
             Self::OneQuery => &[
                 AttentionKernel::Unit,
                 AttentionKernel::CubeStaged,
+                AttentionKernel::CubeShuffle,
                 AttentionKernel::HypercubeLastArrivalShuffle,
                 AttentionKernel::HypercubeShufflePartial,
                 AttentionKernel::HypercubeLastArrivalFragment,

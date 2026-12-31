@@ -7,6 +7,8 @@ use crate::dual_contract::{
     DualContractStagingCount, DualContractWorkItem, G, Q, S, StepRange, VisibleSteps,
 };
 use core::num::NonZeroUsize;
+use cubecl::features::TypeUsage;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Space};
 use cubecl::tile::{Region, Tile};
@@ -42,6 +44,12 @@ pub struct PlaneShuffleDualContractMicrokernel {
     /// crate's rule: the teams' partials are summed across exactly this many lanes.
     #[cube(comptime)]
     teams: usize,
+    /// Whether the device supports converting to and from `f16`.
+    #[cube(comptime)]
+    f16_conversion: bool,
+    /// Whether the device supports both `f16` conversion and `f16` arithmetic.
+    #[cube(comptime)]
+    f16_arithmetic: bool,
 }
 
 #[cube]
@@ -105,6 +113,8 @@ impl PlaneShuffleDualContractMicrokernel {
                 units_per_key: self.units_per_key,
                 keys_in_flight: self.keys_in_flight,
                 teams: self.teams,
+                f16_conversion: self.f16_conversion,
+                f16_arithmetic: self.f16_arithmetic,
             }),
         )
     }
@@ -159,6 +169,9 @@ impl Microkernel for PlaneShuffleDualContractMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let settings = *settings;
         let width = hw.plane_dim().ok().map(|width| width as usize);
+        let f16_usage = hw.properties.type_usage(ElemType::Float(FloatKind::F16));
+        let f16_conversion = f16_usage.contains(TypeUsage::Conversion);
+        let f16_arithmetic = f16_usage.is_superset(TypeUsage::Arithmetic | TypeUsage::Conversion);
         width
             .filter(|width| {
                 width.is_power_of_two()
@@ -170,6 +183,8 @@ impl Microkernel for PlaneShuffleDualContractMicrokernel {
                 units_per_key: settings.units_per_key.get(),
                 keys_in_flight: settings.keys_in_flight.get(),
                 teams: width / settings.units_per_key,
+                f16_conversion,
+                f16_arithmetic,
             })
             .into_iter()
     }
@@ -271,6 +286,16 @@ impl PlaneShuffleDualContractMicrokernel {
         self.teams
     }
 
+    /// Whether the device supports converting to and from `f16`.
+    pub(crate) fn supports_f16_conversion(&self) -> bool {
+        self.f16_conversion
+    }
+
+    /// Whether the device supports both `f16` conversion and `f16` arithmetic.
+    pub(crate) fn supports_f16_arithmetic(&self) -> bool {
+        self.f16_arithmetic
+    }
+
     /// The settings it was resolved from, which tell its candidates apart.
     pub(crate) fn listed_as(&self) -> PlaneShuffleDualContractMicrokernelSettings {
         let count = |count: usize| NonZeroUsize::new(count).expect("a resolved count is positive");
@@ -331,16 +356,14 @@ mod tests {
     use super::*;
     use crate::dual_contract::{DualContractCacheKind, DualContractReading};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
 
-    /// A unit's values in flight count at the value's element: an `e4m3` cache's keys beside
-    /// `f16` values keep more registers than the same keys beside `e4m3` values.
-    #[test]
-    fn values_in_flight_count_at_their_own_element() {
+    fn sample_item(value: ElemType) -> DualContractWorkItem {
         let (e4m3, f16) = (
             ElemType::Float(FloatKind::E4M3),
             ElemType::Float(FloatKind::F16),
         );
-        let item = |value| DualContractWorkItem {
+        DualContractWorkItem {
             elements: DualContractOperands {
                 lhs: f16,
                 rhs0: e4m3,
@@ -353,12 +376,66 @@ mod tests {
             group: 4,
             head_dim: 128,
             val_dim: 128,
-        };
+        }
+    }
+
+    /// A unit's values in flight count at the value's element: an `e4m3` cache's keys beside
+    /// `f16` values keep more registers than the same keys beside `e4m3` values.
+    #[test]
+    fn values_in_flight_count_at_their_own_element() {
+        let (e4m3, f16) = (
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::Float(FloatKind::F16),
+        );
         let settings = PlaneShuffleDualContractMicrokernelSettings::DEFAULT;
         // Two keys in flight, each unit holding 8 of a value's 128 elements, one byte more each.
         assert_eq!(
-            registers_per_unit(settings, &item(f16)) - registers_per_unit(settings, &item(e4m3)),
+            registers_per_unit(settings, &sample_item(f16))
+                - registers_per_unit(settings, &sample_item(e4m3)),
             2 * 8 / 4
         );
+    }
+
+    /// Candidates record `f16` conversion and arithmetic capabilities from `Hardware`.
+    #[test]
+    fn candidates_gate_f16_repack_and_arithmetic_on_hardware_capabilities() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = sample_item(ElemType::Float(FloatKind::E4M3));
+        let settings = PlaneShuffleDualContractMicrokernelSettings::DEFAULT;
+
+        let capable = devices::h100();
+        let candidate = PlaneShuffleDualContractMicrokernel::candidates(&capable, &item, &settings)
+            .next()
+            .expect("h100 exposes a committed plane width");
+        assert!(candidate.supports_f16_conversion());
+        assert!(candidate.supports_f16_arithmetic());
+
+        let mut conversion_only = devices::h100();
+        devices::features(&mut conversion_only)
+            .types
+            .elem
+            .remove(&f16);
+        std::sync::Arc::make_mut(&mut conversion_only.properties)
+            .register_type_usage(f16, TypeUsage::Conversion);
+        let candidate =
+            PlaneShuffleDualContractMicrokernel::candidates(&conversion_only, &item, &settings)
+                .next()
+                .expect("conversion-only device keeps its committed plane width");
+        assert!(candidate.supports_f16_conversion());
+        assert!(!candidate.supports_f16_arithmetic());
+
+        let mut arithmetic_only = devices::h100();
+        devices::features(&mut arithmetic_only)
+            .types
+            .elem
+            .remove(&f16);
+        std::sync::Arc::make_mut(&mut arithmetic_only.properties)
+            .register_type_usage(f16, TypeUsage::Arithmetic);
+        let candidate =
+            PlaneShuffleDualContractMicrokernel::candidates(&arithmetic_only, &item, &settings)
+                .next()
+                .expect("arithmetic-only device keeps its committed plane width");
+        assert!(!candidate.supports_f16_conversion());
+        assert!(!candidate.supports_f16_arithmetic());
     }
 }

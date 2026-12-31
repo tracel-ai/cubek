@@ -359,7 +359,7 @@ fn list_hypercube_shuffle_settings(
     let lead_plane = PlaneShuffleDualContractMicrokernelSettings::DEFAULT;
     let microkernels = HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT.listed();
     let mut base = map_per_cube(
-        &[8, 16, 32],
+        &[8, 16, 32, 64],
         &microkernels,
         |microkernel, cubes_along_keys| HypercubeShuffleAttentionRoutineSettings {
             microkernel,

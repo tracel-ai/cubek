@@ -1,12 +1,13 @@
 //! The hypercubes of planes of shuffles: each box's keys cut across its cubes, the partials merged
 //! by the box's last arrival, or by the split-keys merge launched after the partial routine.
 
-use cubek_attention::AttentionKernel;
+use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODE_WINDOWED, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
-    DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
+    DECODE, DECODE_WIDE_BF16_FP8, DECODE_WINDOWED, DECODE_WINDOWED_LONG,
+    DECODE_WINDOWED_LONG_PAGED, DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE,
+    DECODES_WIDE_FP8, DECODES_WIDE_MIXED_FP8_PER_TENSOR, DECODES_WIDE_PAGED,
     DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
     LOOKAHEADS,
 };
@@ -124,4 +125,38 @@ fn the_partial_routine_merged_sees_its_lookahead() {
 fn the_last_arrival_routine_sees_its_lookahead() {
     let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
     forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+/// `Q = BF16` over `e4m3` keys and values: SWAR repack runs on the `f32` query path with the
+/// `256.0` unscale folded into `score_scale` and `value_scale`.
+#[test]
+fn last_arrival_reads_bf16_query_over_fp8_cache() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    forward.check(forward.at_its_lead(&[DECODE_WIDE_BF16_FP8]));
+}
+
+/// Mixed `(e4m3, f16)` and `(f16, e4m3)` caches with non-unit per-tensor scales exercise
+/// independent `score_scale` and `value_scale` unscaling.
+#[test]
+fn last_arrival_reads_mixed_fp8_cache_per_tensor() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    forward.check(forward.at_its_lead(&DECODES_WIDE_MIXED_FP8_PER_TENSOR));
+}
+
+/// Sixty-four cubes along keys with `(rows = 4, planes_along_keys = 2, units_per_key = 8)` on
+/// paged `f16` query over `e4m3` keys and values.
+#[test]
+fn last_arrival_64_cubes_reads_paged_fp8_decode() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    let selected = forward.settings().into_iter().filter(|settings| {
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeLastArrivalShuffle(settings)
+                if settings.cubes_along_keys.get() == 64
+                    && settings.microkernel.cube.plane.seq_q.get() == 4
+                    && settings.microkernel.cube.planes_along_keys.get() == 2
+                    && settings.microkernel.cube.plane.units_per_key.get() == 8
+        )
+    });
+    forward.check(forward.at(selected, &[DECODES_WIDE_PAGED[1]]));
 }

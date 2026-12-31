@@ -136,7 +136,7 @@ fn unstaged_walk<
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
 ) -> PlaneShuffleDualContract<EA, N> {
-    let mut planes = PlaneShuffleDualContract::<EA, N>::open::<E>(
+    let mut planes = PlaneShuffleDualContract::<EA, N>::open::<E, K::Element>(
         walk,
         query,
         scale,

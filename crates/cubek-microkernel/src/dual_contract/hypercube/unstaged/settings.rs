@@ -23,10 +23,9 @@ impl HypercubeUnstagedDualContractMicrokernelSettings {
     };
 
     /// The hypercube's settings worth trying, this lead first: every one of two, four and eight
-    /// rows a plane, eight and sixteen units on a key and two and
-    /// four keys in flight, a plane a cube; then four planes along a cube's run of the keys over
-    /// the same units and keys at two rows, four and eight planes at four rows, and four planes at
-    /// eight rows.
+    /// rows a plane, eight and sixteen units on a key and two and four keys in flight, a plane a
+    /// cube; then four planes along a cube's run of the keys over the same units and keys at two
+    /// rows, two, four and eight planes at four rows, and four planes at eight rows.
     ///
     /// A decode step's rows are its head group: two, four or eight query heads to a key head. A
     /// plane of four rows on a group of two spends half its arithmetic on rows that hold no query.
@@ -43,7 +42,7 @@ impl HypercubeUnstagedDualContractMicrokernelSettings {
                 keys_in_flight: count(keys_in_flight),
             };
         let mut layouts = Vec::new();
-        for (rows, planes_along_keys) in [(2, 1), (4, 1), (8, 1), (2, 4), (4, 4), (4, 8)] {
+        for (rows, planes_along_keys) in [(2, 1), (4, 1), (8, 1), (2, 4), (4, 2), (4, 4), (4, 8)] {
             for units_per_key in [8, 16] {
                 for keys_in_flight in [2, 4] {
                     layouts.push((
