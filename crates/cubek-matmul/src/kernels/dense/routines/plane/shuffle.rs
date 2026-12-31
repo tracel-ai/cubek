@@ -191,5 +191,7 @@ fn wide_plane_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
         on(one_tile_by_block, 8),
         persistent(one_tile_by_block, 4, 32),
         persistent(one_tile_by_block, 4, 48),
+        on(Block::stepping(2, None).by_block(), 1),
+        on(Block::stepping(4, None).by_block(), 2),
     ]
 }

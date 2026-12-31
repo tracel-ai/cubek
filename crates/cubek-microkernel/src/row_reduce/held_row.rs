@@ -133,17 +133,43 @@ fn load_lines<E: Float, N: Size>(
     let identity = Vector::<f32, N>::new(Monoid::identity::<f32>(monoid));
 
     let mut partial = Monoid::identity::<f32>(monoid);
-    #[unroll(unrolled)]
-    for i in 0..per_unit {
-        let line = unit + i * shape.units;
-        let held = read.read(min(line, run_lines - 1));
-        lines[i] = held;
-        let mut loaded = Sequence::<Vector<f32, N>>::new();
-        loaded.push(Vector::<f32, N>::cast_from(held));
-        let mapped = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), program.prologue);
-        let masked = select(run_holds_line::<N>(line, shape), mapped, identity);
-        partial = monoid.combine::<f32>(partial, Monoid::reduce::<f32, N>(masked, width, monoid));
+    if unrolled {
+        #[unroll]
+        for i in 0..per_unit {
+            let line = unit + i * shape.units;
+            lines[i] = read.read(min(line, run_lines - 1));
+        }
+        #[unroll]
+        for i in 0..per_unit {
+            let line = unit + i * shape.units;
+            partial = accumulate_line::<E, N>(lines[i], line, partial, identity, shape, program);
+        }
+    } else {
+        for i in 0..per_unit {
+            let line = unit + i * shape.units;
+            let held = read.read(min(line, run_lines - 1));
+            lines[i] = held;
+            partial = accumulate_line::<E, N>(held, line, partial, identity, shape, program);
+        }
     }
 
     partial
+}
+
+#[cube]
+fn accumulate_line<E: Float, N: Size>(
+    held: Vector<E, N>,
+    line: usize,
+    partial: f32,
+    identity: Vector<f32, N>,
+    #[comptime] shape: RunShare,
+    #[comptime] program: RowReduceProgram,
+) -> f32 {
+    let width = N::value();
+    let monoid = program.monoid;
+    let mut loaded = Sequence::<Vector<f32, N>>::new();
+    loaded.push(Vector::<f32, N>::cast_from(held));
+    let mapped = eval_program_f32::<N>(&loaded, ComptimeOption::new_None(), program.prologue);
+    let masked = select(run_holds_line::<N>(line, shape), mapped, identity);
+    monoid.combine::<f32>(partial, Monoid::reduce::<f32, N>(masked, width, monoid))
 }
