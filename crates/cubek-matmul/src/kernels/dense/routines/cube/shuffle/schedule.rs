@@ -148,10 +148,50 @@ impl LoadingSchedule {
         ..Self::ONE_TILE_WIDE_LOAD
     };
 
+    /// One stored tile read per plane with one column per unit and two planes along `K`, cutting
+    /// barrier and slot-reduction overhead while keeping full cube parallelism on wide-block packed
+    /// projections.
+    pub const ONE_TILE_TWO_PLANES: Self = Self {
+        planes: NonZeroUsize::new(2).unwrap(),
+        ..Self::ONE_TILE_COMPACT
+    };
+
+    /// [`ONE_TILE_COMPACT`](Self::ONE_TILE_COMPACT) narrowed to four planes along `K` for lower
+    /// reduction overhead without sacrificing wave occupancy.
+    pub const ONE_TILE_FOUR_PLANES: Self = Self {
+        planes: NonZeroUsize::new(4).unwrap(),
+        ..Self::ONE_TILE_COMPACT
+    };
+
+    /// Whole-plane `by_block` split with two columns per unit and four planes along `K` uncapped,
+    /// matching row-laid wide-block packed weights where each turn covers a full scale word.
+    pub const WHOLE_PLANE_WIDE_FOUR_PLANES: Self = Self {
+        columns: NonZeroUsize::new(2).unwrap(),
+        planes: NonZeroUsize::new(4).unwrap(),
+        cubes_per_worker: None,
+        ..Self::SPLIT_K
+    };
+
+    /// Whole-plane `by_block` split with four columns per unit and two planes along `K` uncapped,
+    /// maximizing activation reuse per block load with minimal intra-cube reduction overhead.
+    pub const WHOLE_PLANE_QUAD_TWO_PLANES: Self = Self {
+        columns: NonZeroUsize::new(4).unwrap(),
+        planes: NonZeroUsize::new(2).unwrap(),
+        cubes_per_worker: None,
+        ..Self::SPLIT_K
+    };
+
+    /// [`WHOLE_PLANE_QUAD_TWO_PLANES`](Self::WHOLE_PLANE_QUAD_TWO_PLANES) expanded to four planes
+    /// along `K` for longer contractions.
+    pub const WHOLE_PLANE_QUAD_FOUR_PLANES: Self = Self {
+        planes: NonZeroUsize::new(4).unwrap(),
+        ..Self::WHOLE_PLANE_QUAD_TWO_PLANES
+    };
+
     /// The schedules measured fastest somewhere, which the few-rows autotune races against a
     /// packed rhs: the rest of [`space`](Self::space) would multiply every tune for points no
     /// projection has been measured to win on.
-    pub const MEASURED: [Self; 12] = [
+    pub const MEASURED: [Self; 17] = [
         Self::SPLIT_K,
         Self::ONE_TRANSACTION,
         Self::ONE_TILE,
@@ -164,10 +204,15 @@ impl LoadingSchedule {
         Self::ONE_TILE_COMPACT_PERSISTENT_UNROLLED,
         Self::ONE_TILE_WIDE_LOAD,
         Self::ONE_TILE_WIDE_LOAD_PERSISTENT,
+        Self::ONE_TILE_TWO_PLANES,
+        Self::ONE_TILE_FOUR_PLANES,
+        Self::WHOLE_PLANE_WIDE_FOUR_PLANES,
+        Self::WHOLE_PLANE_QUAD_TWO_PLANES,
+        Self::WHOLE_PLANE_QUAD_FOUR_PLANES,
     ];
 
     /// Every schedule the cube shuffle can run: each load mode, each placement of a plane's units,
-    /// one to eight columns a unit, one or two K-steps a turn, four to thirty-two planes, and the
+    /// one to eight columns a unit, one or two K-steps a turn, two to thirty-two planes, and the
     /// cubes a box each or one to four a compute unit. Schedules a layout or device cannot size
     /// decline when prepared. What a bench explores to find the next point of
     /// [`MEASURED`](Self::MEASURED).
@@ -182,7 +227,7 @@ impl LoadingSchedule {
             ] {
                 for columns in [1, 2, 4, 8].map(count) {
                     for depth in [1, 2].map(count) {
-                        for planes in [4, 8, 16, 32].map(count) {
+                        for planes in [2, 4, 8, 16, 32].map(count) {
                             for cubes_per_worker in [None, Some(1), Some(2), Some(3), Some(4)] {
                                 space.push(Self {
                                     by_block,
@@ -271,6 +316,11 @@ mod tests {
                 "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=8 load_words=4",
                 "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=8 load_words=4 \
                  cubes_per_worker=4",
+                "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=2 by_block",
+                "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=4 by_block",
+                "cube-shuffle-matmul block=2x1 k_split=whole-plane planes_along_k=4 by_block",
+                "cube-shuffle-matmul block=4x1 k_split=whole-plane planes_along_k=2 by_block",
+                "cube-shuffle-matmul block=4x1 k_split=whole-plane planes_along_k=4 by_block",
             ]
         );
     }
