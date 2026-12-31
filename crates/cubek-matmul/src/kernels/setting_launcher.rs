@@ -85,7 +85,7 @@ impl MatmulSettingLauncher {
         if prepared.blueprint().scope() == Scope::Hypercube {
             let binding = tensors.bind_prepared(prepared)?;
             let merge = tensors.bind_last_arrival_prepared(prepared, &binding.launcher)?;
-            let arrivals = merge.arrivals.into_zeroed_arg(tensors.client());
+            let arrivals = merge.arrivals.into_arg();
             return prepared.execute_hypercube::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 LaunchOperands {

@@ -17,7 +17,8 @@ use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 pub struct HypercubeExchange {
     /// Bound scratch partial-sum tile tensor used to exchange split-reduction partials.
     pub slots: TileTensorLaunch,
-    /// Caller-owned arrival counters zeroed immediately before launching the kernel.
+    /// Caller-owned arrival counters already initialized to `0u32` (reset to `0u32` by each
+    /// last-arrival kernel before finishing).
     pub arrivals: ArrivalCounters,
 }
 
@@ -54,7 +55,7 @@ pub struct SinkOperands {
 ///   launcher that produced `partitioning` and `unbound`, matching `blueprint` and `grid`.
 /// - When `scope` is [`Scope::Hypercube`], `hypercube` is `Some`, its `slots` hold at least the
 ///   partitioning's arrival slots in `elements[0]`, and its `arrivals` hold at least the
-///   partitioning's arrival counters.
+///   partitioning's arrival counters, initialized to `0u32`.
 /// - `elements` matches the `[accum, lhs, rhs, out]` element types expected by `blueprint`.
 pub struct SinkBinding {
     /// Execution scope owning the output region handed to the sink.
