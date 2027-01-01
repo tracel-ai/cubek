@@ -99,9 +99,13 @@ const fn non_zero(count: usize) -> NonZeroUsize {
     NonZeroUsize::MIN.saturating_add(count - 1)
 }
 
-const CUBE_GROUP_SETTINGS: [RmsNormSettings; 5] = [
+const CUBE_GROUP_SETTINGS: [RmsNormSettings; 6] = [
     RmsNormSettings::CubeGroups {
         unit_count: non_zero(256),
+        group_count: non_zero(1),
+    },
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(128),
         group_count: non_zero(1),
     },
     RmsNormSettings::CubeGroups {
