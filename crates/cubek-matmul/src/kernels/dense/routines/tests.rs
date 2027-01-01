@@ -252,8 +252,8 @@ fn meta_span(meta: &Metadata) -> usize {
         + 1
 }
 
-fn zeros(c: &cubecl::client::Client, shape: &[usize], elem: ElemType) -> PlainTensor {
-    PlainTensor::from_handle(TensorHandle::zeros(c, shape.to_vec(), elem))
+fn empty(c: &cubecl::client::Client, shape: &[usize], elem: ElemType) -> PlainTensor {
+    PlainTensor::from_handle(TensorHandle::empty(c, shape.to_vec(), elem))
 }
 
 fn is_broken_storage_tile(decline: &Decline) -> bool {
@@ -284,6 +284,53 @@ fn rdna4_with_bf16() -> Hardware {
     )
 }
 
+fn tiled_routine_settings(hw: &Hardware) -> Vec<MatmulRoutineSettings> {
+    let mut seen = std::collections::HashSet::new();
+    CubeStagedMatmulRoutineSettings::packed_list(hw)
+        .into_iter()
+        .chain(CubeStagedMatmulRoutineSettings::packed_one_step_list())
+        .chain(CubeStagedMatmulRoutineSettings::block_scaled_list(hw))
+        .map(MatmulRoutineSettings::from)
+        .chain(
+            CubeStagedFillerMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            CubeStagedRegistersMatmulRoutineSettings::list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            CubeShuffleMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            PlaneShuffleMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .chain(HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw))
+                .map(MatmulRoutineSettings::from),
+        )
+        .chain(
+            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        )
+        .filter(|settings| seen.insert(*settings))
+        .collect()
+}
+
 #[test]
 fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
     let Some(c) = bf16_client() else {
@@ -306,11 +353,24 @@ fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
         (4224, 2304),
         (4224, 2816),
     ];
-    let mut checked = 0usize;
-    let mut declined_storage_tile = 0usize;
-    let mut broken = Vec::new();
-    for (mname, hw) in &target_machines {
-        let load_words = hw.load_values(U32);
+    let per_machine: Vec<(
+        &'static str,
+        &Hardware,
+        Vec<MatmulRoutineSettings>,
+        Vec<PlaneDequantizeMatmulRoutineSettings>,
+    )> = target_machines
+        .iter()
+        .map(|(mname, hw)| {
+            (
+                *mname,
+                hw,
+                tiled_routine_settings(hw),
+                PlaneDequantizeMatmulRoutineSettings::list(hw),
+            )
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for (machine_idx, &(_, hw, ..)) in per_machine.iter().enumerate() {
         for &(sname, value, block, scale, has_global) in &schemes {
             let col_scheme = scheme(value, K, block, scale);
             let row_block = BlockScale::per_block([block], scale);
@@ -342,6 +402,7 @@ fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
                 orders_spec.push(("dev-rbr", TileWords::RowByRow, (tk, tn)));
                 orders_spec.push(("dev-bbb", TileWords::BlockByBlock, (tk, tn)));
             }
+            let mut seen_orders = std::collections::HashSet::new();
             for &(olabel, tw, (tile_k, tile_n)) in &orders_spec {
                 let Some(base_order) = TileOrder::laid(&col_scheme, tw, (tile_k, tile_n)) else {
                     continue;
@@ -356,146 +417,174 @@ fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
                     } else {
                         base_order.for_matrix(k, n)
                     };
-                    let val_meta = order.kernel_values_read(k, (N, n), load_words);
-                    let words_len = meta_span(&val_meta).max(n * k / row_scheme.num_quants());
-                    let scale_block = block as usize;
-                    let scale_len = order
-                        .kernel_scales_read(k, (N, n), 1)
-                        .map(|m| meta_span(&m))
-                        .unwrap_or(0)
-                        .max(n * (k / scale_block) / 4);
-                    let rhs = StoredTensor::new(
-                        zeros(&c, &[words_len], U32),
-                        zeros(&c, &[scale_len], U32),
-                        has_global.then(|| zeros(&c, &[1, 1], U32)),
-                        row_scheme,
-                        K,
-                        Some(StoredTiles {
+                    if seen_orders.insert((order, n, k)) {
+                        tasks.push((
+                            machine_idx,
+                            sname,
+                            block,
+                            has_global,
+                            row_scheme,
+                            olabel,
+                            tile_k,
+                            tile_n,
                             order,
-                            across: N,
-                            words: load_words,
-                        }),
-                        [(N, n), (K, k)],
-                    );
-                    let deq_lhs = StoredTensor::plain(zeros(&c, &[1, k], BF16));
-                    if let Ok(deq_tensors) =
-                        MatmulTensors::new(&c, deq_lhs, rhs.clone(), MatmulRowsKind::Whole)
-                        && let Ok(deq_prob) =
-                            MatmulDequantizeProblem::from_matmul_problem(&deq_tensors.problem())
-                    {
-                        for settings in PlaneDequantizeMatmulRoutineSettings::list(hw) {
-                            if let Ok(prepared) =
-                                MatmulDequantizer::prepare(hw, &deq_prob, &settings)
-                            {
-                                let mut grid = prepared.grid().clone();
-                                grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
-                                grid.shared_memory = 0;
-                                let rhs_width =
-                                    prepared.operand_widths().expect("dequantize widths")[1];
-                                checked += 1;
-                                let out = zeros(&c, &[n, k], BF16);
-                                let res = grid
-                                    .launcher(&c, || {
-                                        (
-                                            prepared.blueprint().partitioning().clone(),
-                                            prepared.concrete_space().clone(),
-                                        )
-                                    })
-                                    .and_then(|l| {
-                                        MatmulDequantizeBinding::new(&rhs, &out, l, rhs_width)
-                                            .map(|_| ())
-                                    });
-                                if let Err(decline) = res
-                                    && is_broken_storage_tile(&decline)
-                                {
-                                    broken.push(format!(
-                                        "{mname} {sname} {olabel} ({tile_k}x{tile_n}) n={n} k={k} plane-dequantize {settings}: {decline}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    let all_settings: Vec<MatmulRoutineSettings> =
-                        CubeStagedMatmulRoutineSettings::packed_list(hw)
-                            .into_iter()
-                            .chain(CubeStagedMatmulRoutineSettings::packed_one_step_list())
-                            .chain(CubeStagedMatmulRoutineSettings::block_scaled_list(hw))
-                            .map(MatmulRoutineSettings::from)
-                            .chain(
-                                CubeStagedFillerMatmulRoutineSettings::packed_list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                CubeStagedRegistersMatmulRoutineSettings::list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                CubeShuffleMatmulRoutineSettings::packed_list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                PlaneShuffleMatmulRoutineSettings::packed_list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw)
-                                    .into_iter()
-                                    .chain(HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw))
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .chain(
-                                HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw)
-                                    .into_iter()
-                                    .map(MatmulRoutineSettings::from),
-                            )
-                            .collect();
-                    for m in [1usize, 16, 2048] {
-                        let lhs = StoredTensor::plain(zeros(&c, &[m, k], BF16));
-                        let Ok(tensors) =
-                            MatmulTensors::new(&c, lhs, rhs.clone(), MatmulRowsKind::Whole)
-                        else {
-                            continue;
-                        };
-                        let problem = tensors
-                            .problem()
-                            .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
-                        for &settings in &all_settings {
-                            let prepared = match MatmulPrepared::prepare(hw, &problem, settings) {
-                                Ok(p) => p,
-                                Err(decline) if decline == MATMUL_STORAGE_TILE_OVERHANGS => {
-                                    declined_storage_tile += 1;
-                                    continue;
-                                }
-                                Err(_) => continue,
-                            };
-                            let mut grid = prepared.grid().clone();
-                            grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
-                            grid.shared_memory = 0;
-                            checked += 1;
-                            if let Err(decline) =
-                                tensors.bind_prepared_with_grid(prepared.prepared_launch(), &grid)
-                                && is_broken_storage_tile(&decline)
-                            {
-                                broken.push(format!(
-                                    "{mname} {sname} {olabel} ({tile_k}x{tile_n} {:?}) m={m} n={n} k={k} {settings}: {decline}",
-                                    order.words()
-                                ));
-                            }
-                        }
+                            n,
+                            k,
+                        ));
                     }
                 }
             }
         }
     }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(tasks.len().max(1));
+    let results: Vec<(usize, usize, Vec<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let c = c.clone();
+                let tasks = &tasks;
+                let per_machine = &per_machine;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut checked = 0usize;
+                    let mut declined_storage_tile = 0usize;
+                    let mut broken = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(
+                            machine_idx,
+                            sname,
+                            block,
+                            has_global,
+                            row_scheme,
+                            olabel,
+                            tile_k,
+                            tile_n,
+                            order,
+                            n,
+                            k,
+                        )) = tasks.get(idx)
+                        else {
+                            break;
+                        };
+                        let (mname, hw, ref all_settings, ref deq_settings) =
+                            per_machine[machine_idx];
+                        let load_words = hw.load_values(U32);
+                        let val_meta = order.kernel_values_read(k, (N, n), load_words);
+                        let words_len = meta_span(&val_meta).max(n * k / row_scheme.num_quants());
+                        let scale_block = block as usize;
+                        let scale_len = order
+                            .kernel_scales_read(k, (N, n), 1)
+                            .map(|m| meta_span(&m))
+                            .unwrap_or(0)
+                            .max(n * (k / scale_block) / 4);
+                        let rhs = StoredTensor::new(
+                            empty(&c, &[words_len], U32),
+                            empty(&c, &[scale_len], U32),
+                            has_global.then(|| empty(&c, &[1, 1], U32)),
+                            row_scheme,
+                            K,
+                            Some(StoredTiles {
+                                order,
+                                across: N,
+                                words: load_words,
+                            }),
+                            [(N, n), (K, k)],
+                        );
+                        let deq_lhs = StoredTensor::plain(empty(&c, &[1, k], BF16));
+                        if let Ok(deq_tensors) =
+                            MatmulTensors::new(&c, deq_lhs, rhs.clone(), MatmulRowsKind::Whole)
+                            && let Ok(deq_prob) =
+                                MatmulDequantizeProblem::from_matmul_problem(&deq_tensors.problem())
+                        {
+                            let out = empty(&c, &[n, k], BF16);
+                            for settings in deq_settings {
+                                if let Ok(prepared) =
+                                    MatmulDequantizer::prepare(hw, &deq_prob, settings)
+                                {
+                                    let mut grid = prepared.grid().clone();
+                                    grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                                    grid.shared_memory = 0;
+                                    let rhs_width =
+                                        prepared.operand_widths().expect("dequantize widths")[1];
+                                    checked += 1;
+                                    let res = grid
+                                        .launcher(&c, || {
+                                            (
+                                                prepared.blueprint().partitioning().clone(),
+                                                prepared.concrete_space().clone(),
+                                            )
+                                        })
+                                        .and_then(|l| {
+                                            MatmulDequantizeBinding::new(&rhs, &out, l, rhs_width)
+                                                .map(|_| ())
+                                        });
+                                    if let Err(decline) = res
+                                        && is_broken_storage_tile(&decline)
+                                    {
+                                        broken.push(format!(
+                                            "{mname} {sname} {olabel} ({tile_k}x{tile_n}) n={n} k={k} plane-dequantize {settings}: {decline}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        for m in [1usize, 16, 2048] {
+                            let lhs = StoredTensor::plain(empty(&c, &[m, k], BF16));
+                            let Ok(tensors) =
+                                MatmulTensors::new(&c, lhs, rhs.clone(), MatmulRowsKind::Whole)
+                            else {
+                                continue;
+                            };
+                            let problem = tensors
+                                .problem()
+                                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+                            for &settings in all_settings {
+                                let prepared =
+                                    match MatmulPrepared::prepare(hw, &problem, settings) {
+                                        Ok(p) => p,
+                                        Err(decline)
+                                            if decline == MATMUL_STORAGE_TILE_OVERHANGS =>
+                                        {
+                                            declined_storage_tile += 1;
+                                            continue;
+                                        }
+                                        Err(_) => continue,
+                                    };
+                                let mut grid = prepared.grid().clone();
+                                grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                                grid.shared_memory = 0;
+                                checked += 1;
+                                if let Err(decline) = tensors
+                                    .bind_prepared_with_grid(prepared.prepared_launch(), &grid)
+                                    && is_broken_storage_tile(&decline)
+                                {
+                                    broken.push(format!(
+                                        "{mname} {sname} {olabel} ({tile_k}x{tile_n} {:?}) m={m} n={n} k={k} {settings}: {decline}",
+                                        order.words()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    (checked, declined_storage_tile, broken)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let checked: usize = results.iter().map(|(c, ..)| *c).sum();
+    let declined_storage_tile: usize = results.iter().map(|(_, d, _)| *d).sum();
+    let broken: Vec<String> = results.into_iter().flat_map(|(.., b)| b).collect();
     assert!(checked > 0, "expected at least one prepared tiled plan");
     assert!(
         declined_storage_tile > 0,
