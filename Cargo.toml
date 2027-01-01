@@ -91,9 +91,9 @@ opt-level = 0
 opt-level = 3
 
 # Kernels are compiled when a test first launches them, by pliron and cubecl's
-# optimizer, and a debug build runs those unoptimized, so a cpu suite spends
-# most of its time compiling. Optimizing the compiler crates alone keeps the
-# code under test debuggable.
+# optimizer, and preparation/binding walks cubecl-tile's layout and zspace
+# solvers. Optimizing these external dependency crates keeps the workspace code
+# under test debuggable while cutting CPU test suite wall time sharply.
 [profile.dev.package.pliron]
 opt-level = 3
 [profile.dev.package.pliron-llvm]
@@ -101,4 +101,8 @@ opt-level = 3
 [profile.dev.package.cubecl-opt]
 opt-level = 3
 [profile.dev.package.cubecl-llvm]
+opt-level = 3
+[profile.dev.package.cubecl-tile]
+opt-level = 3
+[profile.dev.package.cubecl-zspace]
 opt-level = 3

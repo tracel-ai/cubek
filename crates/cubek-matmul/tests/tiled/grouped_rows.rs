@@ -1031,16 +1031,24 @@ fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
     })
 }
 
-/// On a one-unit plane, a step beside fp8 rows is 32 elements deep, past the 16 of an NVFP4 block:
-/// only a `K` in whole steps of 64 has a setting left.
+/// On a one-unit plane, a step beside fp8 rows is `hw.load_values(E4M3)` elements deep (32 on
+/// AVX2, 64 on AVX-512): when that passes a packed format's scale block (16 for NVFP4, 32 for
+/// MXFP4/MXFP8), only a `K` in whole words of scales (`block * 4`) has a setting left.
 fn one_unit_plane_may_decline(hw: &Hardware, product: &GatheredRowsProduct) -> bool {
-    hw.plane_size() == Ok(1)
-        && matches!(
-            product.stack,
-            GatheredStack::Fp8Rows(PackedFormat::Nvfp4)
-                | GatheredStack::Fp8Pool(PackedFormat::Nvfp4)
-        )
-        && !product.k.is_multiple_of(64)
+    if hw.plane_size() != Ok(1) {
+        return false;
+    }
+    let format = match product.stack {
+        GatheredStack::Fp8Rows(format) | GatheredStack::Fp8Pool(format) => format,
+        _ => return false,
+    };
+    let fp8_load = hw.load_values(ElemType::Float(FloatKind::E4M3));
+    let block = match format {
+        PackedFormat::Nvfp4 => 16usize,
+        PackedFormat::Mxfp4 | PackedFormat::Mxfp8 => 32usize,
+        _ => return false,
+    };
+    fp8_load > block && !product.k.is_multiple_of(block * 4)
 }
 
 /// Every packed product the plane shuffle holds the rows of launches some setting: one refused of
