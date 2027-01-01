@@ -13,6 +13,7 @@ pub const PREFETCH_LOAD_BITS: usize = 128;
 ///
 /// # Assumptions
 ///
+/// - Whenever `fill` is `MoveFill::Decoded { value_bits }`, `value_bits` is greater than zero.
 /// - Whenever `unscaled_decoded` is `true`, `fill` is `MoveFill::Decoded { .. }` and
 ///   `register_fetchable` is `false`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +201,15 @@ impl StagedOperand {
     ///
     /// - Sets `fill` to `MoveFill::Decoded { value_bits }` and clears `unscaled_decoded` to
     ///   `false`, preserving all other fields.
+    ///
+    /// # Panics
+    ///
+    /// - Panics if `value_bits` is zero.
     pub fn decoded_by_fill(self, value_bits: usize) -> Self {
+        assert!(
+            value_bits > 0,
+            "StagedOperand: value_bits must be greater than zero"
+        );
         Self {
             fill: MoveFill::Decoded { value_bits },
             unscaled_decoded: false,
@@ -219,8 +228,17 @@ impl StagedOperand {
     ///
     /// - Sets `fill` to `MoveFill::Decoded { value_bits }`, `register_fetchable` to `false`, and
     ///   `unscaled_decoded` to `true`, enabling [`StageStorage::bytes_read_by_fragments`] sizing
-    ///   when contracted while preventing register-held ring pipelining.
+    ///   when contracted while preventing register-held ring pipelining, preserving all other
+    ///   fields.
+    ///
+    /// # Panics
+    ///
+    /// - Panics if `value_bits` is zero.
     pub fn unscaled_decoded_from_bits(self, value_bits: usize) -> Self {
+        assert!(
+            value_bits > 0,
+            "StagedOperand: value_bits must be greater than zero"
+        );
         Self {
             fill: MoveFill::Decoded { value_bits },
             register_fetchable: false,
@@ -251,10 +269,16 @@ impl StagedOperand {
     }
 
     /// This operand moved by the engine the tile's Lowering chooses for it on `hw`, bound as a
-    /// buffer ([`Hardware::stage_engine`]): the units where its fill converts or decodes it, the
-    /// copy engine where the device has it and its widest line is one the engine moves whole, the
-    /// units otherwise. Asked before the operands' widths are settled and with no edge known, so
-    /// it is the engine of its widest binding read inside the problem.
+    /// buffer ([`Hardware::stage_engine`]): the units where its fill converts or decodes it or its
+    /// source is gathered, the copy engine where the device has it and its widest line is one the
+    /// engine moves whole, the units otherwise. Asked before the operands' widths are settled and
+    /// with no edge known, so it is the engine of its widest binding read inside the problem.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `engine` to the [`CopyEngine`] selected by [`Hardware::stage_engine`] for a global
+    ///   source with `lies_in_order: self.source == OperandSource::Direct` and `self.fill`,
+    ///   preserving all other fields.
     pub fn moved_on(self, hw: &Hardware) -> Self {
         let line_bits = hw.vector_ceiling(self.element) * self.element.size_bits();
         let source = MoveSource {
@@ -262,7 +286,7 @@ impl StagedOperand {
             fill: self.fill,
             line_bits,
             edge: None,
-            lies_in_order: true,
+            lies_in_order: self.source == OperandSource::Direct,
             tensor_map: None,
         };
         let destination = MoveDestination {
@@ -298,6 +322,13 @@ impl StagedOperand {
     /// way in; its packed words where any is scaled decoded; the lines they load otherwise. How
     /// the tile lays the ring out is the tile's alone; this is what a kernel selection sizes
     /// shared memory by before the kernel expands, never refusing an operand the fetch might hold.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns [`RingFill::Unheld`] if any operand uses a non-unit engine, a converted fill,
+    ///   `register_fetchable == false`, or [`OperandSource::Gathered`]; [`RingFill::Decoded`] if
+    ///   all operands are unit-filled, direct, and register-fetchable and at least one uses
+    ///   [`MoveFill::Decoded`]; and [`RingFill::Copied`] otherwise.
     pub fn ring_fill(operands: &[StagedOperand]) -> RingFill {
         operands
             .iter()
@@ -306,19 +337,14 @@ impl StagedOperand {
                     operand.engine,
                     operand.fill,
                     operand.register_fetchable,
-                    operand.unscaled_decoded,
                     operand.source,
                 ) {
-                    (CopyEngine::Units, MoveFill::AsStored, true, _, OperandSource::Direct) => {
+                    (CopyEngine::Units, MoveFill::AsStored, true, OperandSource::Direct) => {
                         RingFill::Copied
                     }
-                    (
-                        CopyEngine::Units,
-                        MoveFill::Decoded { .. },
-                        true,
-                        false,
-                        OperandSource::Direct,
-                    ) => RingFill::Decoded,
+                    (CopyEngine::Units, MoveFill::Decoded { .. }, true, OperandSource::Direct) => {
+                        RingFill::Decoded
+                    }
                     _ => RingFill::Unheld,
                 }
             })
@@ -351,6 +377,9 @@ impl StagedOperand {
     /// # Assumptions
     ///
     /// - `self.innermost` is a dimension of `self.space`.
+    /// - `storage` is a shared-memory [`StageStorage`] (`StageStorage::Tiled` or
+    ///   `StageStorage::Strided`), and when `StageStorage::Tiled`, its `block` states an edge for
+    ///   every dimension of `self.space` that divides that dimension's extent.
     /// - At least one power-of-two binding width of `self` on `hw` divides
     ///   `self.space.extent(self.innermost)` and forms whole bytes with `self.element.size_bits()`.
     ///
@@ -358,24 +387,25 @@ impl StagedOperand {
     ///
     /// - Returns the maximum stage byte count over all valid binding widths on `hw`.
     /// - Uses [`StageStorage::bytes_read_by_fragments`] when `self.contraction` is `Some` and
-    ///   either `self.fill == MoveFill::AsStored` or both `self.unscaled_decoded` is `true` and
-    ///   `self.fill` is `MoveFill::Decoded { .. }` (marking `StageSource::unscaled_packed`); uses
-    ///   [`StageStorage::bytes`] otherwise.
+    ///   either `self.fill == MoveFill::AsStored` or `self.unscaled_decoded` is `true` (marking
+    ///   `StageSource::unscaled_packed`); uses [`StageStorage::bytes`] otherwise.
     ///
     /// # Panics
     ///
+    /// - Panics if `self.fill` is `MoveFill::Decoded { value_bits: 0 }`.
     /// - Panics if `self.innermost` is not a dimension of `self.space`.
+    /// - Panics if `storage` is `StageStorage::Lines`, or if `storage` is `StageStorage::Tiled`
+    ///   and its `block` lacks an edge for a dimension of `self.space` or an edge does not divide
+    ///   that dimension's extent.
     /// - Panics if no valid binding width on `hw` divides `self.space.extent(self.innermost)` with
     ///   a whole-byte line size.
     pub fn bytes(&self, hw: &Hardware, source: OperandSource, storage: &StageStorage) -> usize {
         let rows = self.rows();
         let row = self.space.extent(self.innermost);
         let bits = self.element.size_bits();
-        let unscaled_decoded =
-            self.unscaled_decoded && matches!(self.fill, MoveFill::Decoded { .. });
         let read_by_fragments = self
             .contraction
-            .filter(|_| self.fill == MoveFill::AsStored || unscaled_decoded);
+            .filter(|_| self.fill == MoveFill::AsStored || self.unscaled_decoded);
         let laid = |width: usize| match read_by_fragments {
             Some(contraction) => storage.bytes_read_by_fragments(
                 &FactorStage {
@@ -385,9 +415,9 @@ impl StagedOperand {
                     vector_value_count: width,
                     delivery: self.engine,
                     source: StageSource {
-                        served: !unscaled_decoded,
-                        plain: !unscaled_decoded,
-                        unscaled_packed: unscaled_decoded,
+                        served: !self.unscaled_decoded,
+                        plain: !self.unscaled_decoded,
+                        unscaled_packed: self.unscaled_decoded,
                         own_width: true,
                         memory: true,
                         direct: source == OperandSource::Direct,
@@ -412,10 +442,27 @@ impl StagedOperand {
     /// each load, two a line for a scaled decoding fill whose words and scale word load apart, and
     /// one a line otherwise. Nothing for an engine that moves memory to memory, which holds no
     /// line in a unit's registers.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns [`FillRegisters::default`] when `self.engine` is not [`CopyEngine::Units`].
+    /// - Otherwise counts fetched, decoded, and address registers per unit across
+    ///   `self.cells().div_ceil(width).div_ceil(units.max(1))` loads of width
+    ///   `(PREFETCH_LOAD_BITS / self.element.size_bits()).max(1)`, omitting the scale word and
+    ///   extra address register when `self.unscaled_decoded` is `true`.
+    ///
+    /// # Panics
+    ///
+    /// - Panics if `self.engine == CopyEngine::Units` and `self.fill` is
+    ///   `MoveFill::Decoded { value_bits: 0 }`.
     pub fn fill_registers(&self, units: usize) -> FillRegisters {
         if self.engine != CopyEngine::Units {
             return FillRegisters::default();
         }
+        assert!(
+            !matches!(self.fill, MoveFill::Decoded { value_bits: 0 }),
+            "StagedOperand: value_bits must be greater than zero"
+        );
         let bits = self.element.size_bits();
         let width = (PREFETCH_LOAD_BITS / bits).max(1);
         // Each unit takes its turn over the stage's lines, the last turn ragged.
@@ -460,13 +507,17 @@ impl StagedOperand {
     /// values per line (`u32` vector ceiling times values per word), which can exceed a plain
     /// vector of the decoded element.
     fn widths(&self, hw: &Hardware) -> impl Iterator<Item = usize> {
+        assert!(
+            !matches!(self.fill, MoveFill::Decoded { value_bits: 0 }),
+            "StagedOperand: value_bits must be greater than zero"
+        );
         let plain = hw.vector_ceiling(self.element);
         let packed = match self.fill {
-            MoveFill::Decoded { value_bits } if value_bits > 0 => {
+            MoveFill::Decoded { value_bits } => {
                 hw.vector_ceiling(ElemType::UInt(UIntKind::U32))
                     * (u32::BITS as usize / value_bits).max(1)
             }
-            MoveFill::AsStored | MoveFill::Converted | MoveFill::Decoded { .. } => 0,
+            MoveFill::AsStored | MoveFill::Converted => 0,
         };
         let ceiling = plain.max(packed);
         (0..=ceiling.ilog2()).map(|power| 1 << power)
@@ -644,7 +695,7 @@ mod tests {
         );
     }
 
-    fn element_wise_stage_fixture() -> (Hardware, StagedOperand, StageStorage) {
+    fn element_wise_stage() -> (Hardware, StagedOperand, StageStorage) {
         let hw = devices::strix_halo();
         let space = Space::new(&[(K, 16), (M, 64)]);
         let storage =
@@ -654,8 +705,18 @@ mod tests {
     }
 
     #[test]
+    fn copied_contracted_operand_sizes_along_run_on_element_wise_target() {
+        let (hw, base, storage) = element_wise_stage();
+        let copied = base.contracted_along(K);
+        assert_eq!(
+            copied.bytes(&hw, OperandSource::Direct, &storage),
+            64 * (16 + 8) * 2
+        );
+    }
+
+    #[test]
     fn unscaled_decoded_contracted_operand_sizes_along_run_on_element_wise_target() {
-        let (hw, base, storage) = element_wise_stage_fixture();
+        let (hw, base, storage) = element_wise_stage();
         let unscaled = base.contracted_along(K).unscaled_decoded_from_bits(8);
         assert_eq!(
             unscaled.bytes(&hw, OperandSource::Direct, &storage),
@@ -665,7 +726,7 @@ mod tests {
 
     #[test]
     fn scaled_decoded_contracted_operand_uses_plain_storage_bytes() {
-        let (hw, base, storage) = element_wise_stage_fixture();
+        let (hw, base, storage) = element_wise_stage();
         let scaled = base.contracted_along(K).decoded_by_fill(8);
         assert_eq!(
             scaled.bytes(&hw, OperandSource::Direct, &storage),
@@ -674,13 +735,18 @@ mod tests {
     }
 
     #[test]
-    fn converted_by_fill_clears_unscaled_decoded_and_reverts_sizing() {
-        let (hw, base, storage) = element_wise_stage_fixture();
-        let converted = base
-            .contracted_along(K)
+    fn converted_by_fill_clears_unscaled_decoded() {
+        let converted = operand(MoveFill::AsStored)
             .unscaled_decoded_from_bits(8)
             .converted_by_fill();
         assert!(!converted.unscaled_decoded);
+        assert_eq!(converted.fill, MoveFill::Converted);
+    }
+
+    #[test]
+    fn converted_contracted_operand_uses_plain_storage_bytes() {
+        let (hw, base, storage) = element_wise_stage();
+        let converted = base.contracted_along(K).converted_by_fill();
         assert_eq!(
             converted.bytes(&hw, OperandSource::Direct, &storage),
             64 * 16 * 2
@@ -707,7 +773,7 @@ mod tests {
 
     #[test]
     fn uncontracted_unscaled_decoded_operand_uses_plain_storage_bytes() {
-        let (hw, base, storage) = element_wise_stage_fixture();
+        let (hw, base, storage) = element_wise_stage();
         let unscaled = base.unscaled_decoded_from_bits(8);
         assert_eq!(
             unscaled.bytes(&hw, OperandSource::Direct, &storage),
@@ -716,14 +782,9 @@ mod tests {
     }
 
     #[test]
-    fn ring_fill_is_unheld_for_unscaled_decoded_operand() {
-        let stored = operand(MoveFill::AsStored);
-        let unscaled = stored.clone().unscaled_decoded_from_bits(8);
+    fn unscaled_decoded_from_bits_disables_register_fetch() {
+        let unscaled = operand(MoveFill::AsStored).unscaled_decoded_from_bits(8);
         assert!(!unscaled.register_fetchable);
-        assert_eq!(
-            StagedOperand::ring_fill(&[stored, unscaled]),
-            RingFill::Unheld
-        );
     }
 
     #[test]
@@ -739,5 +800,43 @@ mod tests {
                 addresses: 2,
             }
         );
+    }
+
+    #[test]
+    fn a_gathered_operand_is_moved_by_units_even_with_async_copy() {
+        let gathered = operand(MoveFill::AsStored).from_source(OperandSource::Gathered);
+        assert_eq!(
+            gathered.moved_on(&devices::h100()).engine,
+            CopyEngine::Units
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "value_bits must be greater than zero")]
+    fn unscaled_decoded_from_bits_panics_on_zero_bits() {
+        let _ = operand(MoveFill::AsStored).unscaled_decoded_from_bits(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "value_bits must be greater than zero")]
+    fn decoded_by_fill_panics_on_zero_bits() {
+        let _ = operand(MoveFill::AsStored).decoded_by_fill(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "value_bits must be greater than zero")]
+    fn fill_registers_panics_on_zero_decoded_value_bits() {
+        let _ = operand(MoveFill::Decoded { value_bits: 0 }).fill_registers(32);
+    }
+
+    #[test]
+    #[should_panic(expected = "value_bits must be greater than zero")]
+    fn bytes_panics_on_zero_decoded_value_bits() {
+        let (hw, base, storage) = element_wise_stage();
+        let zero = StagedOperand {
+            fill: MoveFill::Decoded { value_bits: 0 },
+            ..base
+        };
+        let _ = zero.bytes(&hw, OperandSource::Direct, &storage);
     }
 }
