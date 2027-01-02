@@ -62,22 +62,56 @@ fn at_least_one_value_per_bin_int_uniform() {
     assert_at_least_one_value_per_bin(&output_data, 10, -10., 10.);
 }
 
+/// Every integer of an interval reaching below zero is drawn as often as the others, its lower
+/// bound included.
+#[test]
+fn signed_integers_are_drawn_evenly_below_zero() {
+    let shape = &[256, 256];
+
+    for (low, high) in [(-3, 3), (-6, -1), (0, 5)] {
+        let output_data = get_random_uniform_data_of::<i32>(shape, low as f32, high as f32);
+
+        let counts: Vec<usize> = (low..high)
+            .map(|value| output_data.iter().filter(|&&drawn| drawn == value).count())
+            .collect();
+        let expected = output_data.len() / counts.len();
+
+        assert_eq!(
+            counts.iter().sum::<usize>(),
+            output_data.len(),
+            "a value lies outside [{low}, {high})"
+        );
+        assert!(
+            counts.iter().all(|&c| c.abs_diff(expected) < expected / 10),
+            "[{low}, {high}) drew each integer {counts:?} times, expected about {expected}"
+        );
+    }
+}
+
 fn get_random_uniform_data(shape: &[usize], lower_bound: f32, upper_bound: f32) -> Vec<TestDType> {
+    get_random_uniform_data_of::<TestDType>(shape, lower_bound, upper_bound)
+}
+
+fn get_random_uniform_data_of<E: CubeElement + Scalar>(
+    shape: &[usize],
+    lower_bound: f32,
+    upper_bound: f32,
+) -> Vec<E> {
     let client = cubecl::test_device().client();
-    let output = TensorHandle::empty(&client, shape.to_vec(), TestDType::elem_type_native());
+    let output = TensorHandle::empty(&client, shape.to_vec(), E::elem_type_native());
 
     random_uniform(
         &client,
         lower_bound,
         upper_bound,
         output.clone().binding(),
-        TestDType::elem_type_native(),
+        E::elem_type_native(),
         0,
     )
     .unwrap();
 
     let output_data = client.read_one_unchecked_tensor(output.into_copy_descriptor());
-    let output_data = TestDType::from_bytes(&output_data);
+    let output_data = E::from_bytes(&output_data);
 
     output_data.to_owned()
 }

@@ -227,10 +227,16 @@ impl<N: Size> PrngState<N> {
         match generator {
             MapGenerator::Uniform => {
                 let unit = to_unit_interval_closed_open(self.advance());
-                let uniform = fma(unit, params.primary, params.secondary);
-                drawn.push(Vector::<E, N>::cast_from(
-                    uniform.min(params.uniform_largest),
-                ));
+                let uniform =
+                    fma(unit, params.primary, params.secondary).min(params.uniform_largest);
+                // A cast truncates toward zero, which would draw zero twice as often as the
+                // integers around it and a negative lower bound almost never.
+                let element = elem_type_of::<E>();
+                let uniform = match comptime!(matches!(element, ElemType::Int(_))) {
+                    true => uniform.floor(),
+                    false => uniform,
+                };
+                drawn.push(Vector::<E, N>::cast_from(uniform));
             }
             MapGenerator::Normal { form } => {
                 let unit_0 = to_unit_interval_open(self.advance());
