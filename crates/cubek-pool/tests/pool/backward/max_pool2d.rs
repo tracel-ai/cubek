@@ -1,8 +1,12 @@
 use super::make_problem;
 use crate::pool::{PoolBackward, Seeded, Unpooled};
-use cubecl::zspace::Shape;
-use cubek_pool::definition::MaxPoolOptions;
-use cubek_test_utils::ScopeChecker;
+use crate::pool::{build_output_tensor, output_host_f32};
+use cubecl::{
+    ir::{ElemType, FloatKind, IntKind},
+    zspace::Shape,
+};
+use cubek_pool::{definition::MaxPoolOptions, pool2d_with_indices_backward};
+use cubek_test_utils::{ScopeChecker, TestInput};
 
 const MAX_POOL2D_BACKWARD_TOLERANCE: f32 = 0.0;
 
@@ -74,4 +78,45 @@ fn test_max_pool2d_backward_ceil_mode() {
         },
         tolerance: MAX_POOL2D_BACKWARD_TOLERANCE,
     }]);
+}
+
+/// Center pixel (63, 63) is the argmax of all 64x64 = 4096 windows. Each window routes a 1.0
+/// gradient to it; an f16 accumulator saturates at 2048.
+#[test]
+fn test_max_pool2d_backward_f16_large_window_accumulates_in_f32() {
+    let client = cubecl::test_device().client();
+    let dtype = ElemType::Float(FloatKind::F16);
+    let indices_dtype = ElemType::Int(IntKind::I32);
+    let input_shape = vec![1, 127, 127, 1];
+    let out_grad_shape = vec![1, 64, 64, 1];
+    let center_index = (63 * 127 + 63) as f32;
+
+    let input = build_output_tensor(&client, input_shape.clone(), dtype);
+    let out_grad = TestInput::builder(client.clone(), out_grad_shape.clone())
+        .dtype(dtype)
+        .custom(vec![1.0; out_grad_shape.iter().product()])
+        .generate_without_host_data();
+    let indices = TestInput::builder(client.clone(), out_grad_shape.clone())
+        .dtype(indices_dtype)
+        .custom(vec![center_index; out_grad_shape.iter().product()])
+        .generate_without_host_data();
+    let in_grad = build_output_tensor(&client, input_shape, dtype);
+
+    pool2d_with_indices_backward(
+        &client,
+        input.binding(),
+        out_grad.binding(),
+        indices.binding(),
+        in_grad.clone().binding(),
+        MaxPoolOptions::new([64, 64], [1, 1], [0, 0], [1, 1], false).into(),
+        dtype,
+        indices_dtype,
+    )
+    .expect("f16 max pool 2d backward should launch");
+
+    let actual = output_host_f32(&client, in_grad).get_f32(&[0, 63, 63, 0]);
+    assert!(
+        (actual - 4096.0).abs() <= 1.0,
+        "expected 4096, got {actual}"
+    );
 }
