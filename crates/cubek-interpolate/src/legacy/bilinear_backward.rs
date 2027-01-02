@@ -2,6 +2,7 @@ use crate::definition::InterpolateError;
 use cubecl::{
     calculate_cube_count_elemwise,
     client::Client,
+    ir::FloatKind,
     num_traits::Zero,
     prelude::*,
     std::FastDivmod,
@@ -38,6 +39,12 @@ pub(crate) fn interpolate_bilinear_backward_launch(
     let address_type = out_grad
         .required_address_type(dtype.size())
         .max(input_grad.required_address_type(dtype.size()));
+    let acc_dtype = match dtype {
+        ElemType::Float(FloatKind::F16 | FloatKind::BF16 | FloatKind::Flex32) => {
+            ElemType::Float(FloatKind::F32)
+        }
+        other => other,
+    };
 
     unsafe {
         execute_interpolate_bilinear_backward::launch_unchecked(
@@ -51,7 +58,7 @@ pub(crate) fn interpolate_bilinear_backward_launch(
             shape,
             layout,
             align_corners,
-            dtype,
+            [dtype, acc_dtype],
         )
     };
     Ok(())
@@ -60,13 +67,13 @@ pub(crate) fn interpolate_bilinear_backward_launch(
 /// Each input pixel gathers its contributing output gradients. No atomics or
 /// pre-zeroed output buffer are needed, and the loops stay small for upsampling.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn execute_interpolate_bilinear_backward<F: Float, N: Size>(
+fn execute_interpolate_bilinear_backward<F: Float, Acc: Float, N: Size>(
     grad: &Tensor<Vector<F, N>>,
     input_grad: &mut Tensor<Vector<F, N>>,
     input_shape: Sequence<FastDivmod<usize>>,
     input_layout: LinearLayout,
     #[comptime] align_corners: bool,
-    #[define(F)] _dtype: ElemType,
+    #[define(F, Acc)] _dtypes: [ElemType; 2],
 ) {
     if ABSOLUTE_POS >= input_grad.len() {
         terminate!();
@@ -85,16 +92,17 @@ fn execute_interpolate_bilinear_backward<F: Float, N: Size>(
     let (x_start, x_end) = contributing_range(x, width, grad_width, align_corners);
     let base = batch * grad.stride(0) + channel * grad.stride(3);
 
-    let mut sum = Vector::<F, N>::zero();
+    let mut sum = Vector::<Acc, N>::zero();
     for grad_y in y_start..y_end {
-        let wy = sample_weight::<F>(y, grad_y, height, grad_height, align_corners);
+        let wy = sample_weight::<Acc>(y, grad_y, height, grad_height, align_corners);
         for grad_x in x_start..x_end {
-            let wx = sample_weight::<F>(x, grad_x, width, grad_width, align_corners);
+            let wx = sample_weight::<Acc>(x, grad_x, width, grad_width, align_corners);
             let index = base + grad_y * grad.stride(1) + grad_x * grad.stride(2);
-            sum += grad[index / vector_size] * Vector::cast_from(wy * wx);
+            let grad_val = Vector::<Acc, N>::cast_from(grad[index / vector_size]);
+            sum += grad_val * Vector::cast_from(wy * wx);
         }
     }
-    input_grad[input_idx] = sum;
+    input_grad[input_idx] = Vector::cast_from(sum);
 }
 
 /// Invert the support interval (input - 1, input + 1) using integer arithmetic.
