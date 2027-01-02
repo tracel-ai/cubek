@@ -68,22 +68,41 @@ impl CubeRowReduceMicrokernel {
 
 #[cube]
 impl CubeRowReduceMicrokernel {
-    /// Evaluates `self.program()` over `cube`'s row of `input` (and optional `aux`), writing `out`
-    /// through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
+    /// Evaluates `self.program()` over `cube`'s row of `input` (with optional `input1` and `aux`),
+    /// writing `out` through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`,
+    /// optional `side_out`, and optional global `amax`.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`run_element_count`](Self::run_element_count).
+    /// - Active tile operands (`input1`, `aux`, `side_out` when `Some`, and `out` under
+    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
+    ///   [`run_element_count`](Self::run_element_count).
+    /// - `input1` is `ComptimeOption::Some` if and only if `self.program().has_second_input`.
     /// - `aux` is `ComptimeOption::Some` if and only if `self.program().has_aux_input`.
+    /// - `side_out` is `ComptimeOption::Some` if and only if `self.program().has_side_output`.
+    /// - `amax` is `ComptimeOption::Some` if and only if `self.program().has_amax_output`; when
+    ///   `Some`, it holds at least one `Atomic<u32>` word initialized to the bit pattern of a
+    ///   non-negative `f32`, `stage` is [`CubeStage::Direct`], and the device supports global
+    ///   `Atomic<u32>` `load` and `fetch_max`.
     /// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
     /// - Every unit of the cube calls this once in uniform control flow.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every in-run element of the held prologue value verbatim to `side_out` when `Some`.
+    /// - When `amax` is `Some`, atomically raises `amax[0]` to at least the largest finite
+    ///   magnitude of the rounded output written on in-bounds rows, ignoring `±Inf`, `NaN`, and
+    ///   overhanging rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
+        input1: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
+        side_out: &ComptimeOption<Tile>,
+        amax: ComptimeOption<&[Atomic<u32>]>,
         scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
@@ -91,8 +110,11 @@ impl CubeRowReduceMicrokernel {
         cube_row_reduce_microkernel::<E, N>(
             cube,
             input,
+            input1,
             aux,
             out,
+            side_out,
+            amax,
             scalar0,
             self.plane,
             self.plane_count,

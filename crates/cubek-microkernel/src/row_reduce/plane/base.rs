@@ -63,32 +63,54 @@ impl PlaneRowReduceMicrokernel {
 
 #[cube]
 impl PlaneRowReduceMicrokernel {
-    /// Evaluates [`program`](Self::program) over the plane's run of `input` (and optional `aux`),
-    /// writing results into `out` with optional runtime scalar `scalar0` and row extent
-    /// `dim_count`.
+    /// Evaluates [`program`](Self::program) over the plane's run of `input` (with optional
+    /// `input1` and `aux`), writing results into `out` (and optional `side_out` and `amax`) with
+    /// optional runtime scalar `scalar0` and row extent `dim_count`.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out`) bind at `input`'s vector width, which
-    ///   divides [`run_element_count`](Self::run_element_count).
+    /// - Active tile operands (`input1`, `aux`, `side_out` when `Some`, and `out`) bind at
+    ///   `input`'s vector width, which divides [`run_element_count`](Self::run_element_count).
+    /// - `input1` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_second_input` is true.
     /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_aux_input` is true.
+    /// - `side_out` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_side_output` is true.
+    /// - `amax` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_amax_output` is true; when `Some`, it holds at least one `Atomic<u32>` word
+    ///   initialized to the bit pattern of a non-negative `f32`, and the device supports global
+    ///   `Atomic<u32>` `load` and `fetch_max`.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
     /// - Every lane of the plane calls this once in uniform control flow.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every in-run element of the held prologue value verbatim to `side_out` when `Some`.
+    /// - When `amax` is `Some`, atomically raises `amax[0]` to at least the largest finite
+    ///   magnitude of the rounded output written on in-bounds rows, ignoring `±Inf`, `NaN`, and
+    ///   overhanging rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn row_reduce<E: Float>(
         &self,
         input: &Tile,
+        input1: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &mut OwnerLines,
+        side_out: &ComptimeOption<Tile>,
+        amax: ComptimeOption<&[Atomic<u32>]>,
         scalar0: ComptimeOption<f32>,
         dim_count: usize,
     ) {
         let size!(N) = input.vector_size();
         plane_row_reduce_microkernel::<E, N>(
             input,
+            input1,
             aux,
             out,
+            side_out,
+            amax,
             scalar0,
             dim_count,
             comptime!(RunShare {
@@ -110,18 +132,22 @@ impl PlaneRowReduceMicrokernel {
         }))
     }
 
-    /// Loads each lane's lines of `input` into `row`, evaluates `program.prologue`, and reduces
-    /// across the plane under `program.monoid`.
+    /// Loads each lane's lines of `input` (and optional `input1`) into `row`, evaluates
+    /// `program.prologue`, writes optional `side_out`, and reduces across the plane under
+    /// `program.monoid`.
     pub(crate) fn reduce_run<E: Float, N: Size>(
         &self,
         row: &mut HeldRow<E, N>,
         input: &Tile,
+        input1: &ComptimeOption<Tile>,
+        side_out: &ComptimeOption<Tile>,
     ) -> f32 {
-        plane_row_reduce_partial::<E, N>(row, input, self.program)
+        plane_row_reduce_partial::<E, N>(row, input, input1, side_out, self.program)
     }
 
     /// Evaluates `program.scalar_post` on `(reduced, scalar0, dim_count)` and writes each lane's
-    /// lines of `row` through `program.epilogue` into `out`.
+    /// lines of `row` through `program.epilogue` into `out`, returning this lane's largest finite
+    /// output magnitude (`0.0` when `!program.has_amax_output`).
     pub(crate) fn write<E: Float, N: Size>(
         &self,
         row: &HeldRow<E, N>,
@@ -130,8 +156,8 @@ impl PlaneRowReduceMicrokernel {
         reduced: f32,
         scalar0: ComptimeOption<f32>,
         dim_count: usize,
-    ) {
-        plane_row_reduce_write::<E, N>(row, aux, out, reduced, scalar0, dim_count, self.program);
+    ) -> f32 {
+        plane_row_reduce_write::<E, N>(row, aux, out, reduced, scalar0, dim_count, self.program)
     }
 }
 
@@ -190,9 +216,7 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
-        for requirement in
-            RowReduceOperand::along_run(self.run_element_count, self.program.has_aux_input)
-        {
+        for requirement in RowReduceOperand::along_run(self.run_element_count, self.program) {
             vectorization.require(requirement);
         }
     }
@@ -258,5 +282,25 @@ mod tests {
         assert_eq!(plane.lane_count(), hw.plane_dim().unwrap() as usize);
         assert_eq!(plane.run_element_count(), 262_144);
         assert!(plane.share().per_unit_at_width(1) > RunShare::MAX_UNROLLED_LINES);
+    }
+
+    #[test]
+    fn a_plane_unrolls_5120_element_rows_at_width_eight() {
+        let hw = devices::m2_pro();
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram::max_center_fixture(),
+            element: ElemType::Float(FloatKind::F16),
+            dim_count: 5120,
+            store: RowStore::Plain,
+            lane_count: 8,
+        };
+        let plane = PlaneRowReduceMicrokernel::best(&hw, &item, &PlaneRowReduceMicrokernelSettings)
+            .unwrap();
+        assert_eq!(plane.lane_count(), 32);
+        assert_eq!(
+            plane.share().per_unit_at_width(8),
+            RunShare::MAX_UNROLLED_LINES
+        );
+        assert!(plane.share().unrolled_at_width(8));
     }
 }

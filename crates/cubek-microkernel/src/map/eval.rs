@@ -36,6 +36,71 @@ pub fn eval_program_f32<N: Size>(
 }
 
 /// Evaluates `program` over `loaded` `f32` vectors and optional `scalar0` using
+/// `Sequence<Vector<f32, N>>` SSA slots, optionally capturing one intermediate step rounded to
+/// `Vector<E, N>` and feeding its widened value to subsequent steps.
+///
+/// # Assumptions
+///
+/// - `loaded` holds at least `program.input_count` vectors matching `program`'s input slots.
+/// - `scalar0` is `ComptimeOption::Some` if and only if `program.has_scalar_input` is true.
+/// - When `held_step_index` is `Some(k)`, `usize::from(k) < program.step_count`.
+///
+/// # Guarantees
+///
+/// - Evaluates every active step in order in `f32`.
+/// - When `held_step_index` is `Some(k)`, rounds step `k` once into `Vector<E, N>`, returns it
+///   as the second tuple element, and stores its widened `Vector<f32, N>` into SSA slot `k` so
+///   downstream steps observe the exact held value.
+/// - When `held_step_index` is `None`, returns `initial_held` unchanged with no extra casts.
+#[cube]
+pub fn eval_program_f32_with_hold<E: Float, N: Size>(
+    loaded: &Sequence<Vector<f32, N>>,
+    initial_held: Vector<E, N>,
+    scalar0: ComptimeOption<f32>,
+    #[comptime] program: MapProgram,
+    #[comptime] held_step_index: Option<u8>,
+) -> (Vector<f32, N>, Vector<E, N>) {
+    let mut results = Sequence::<Vector<f32, N>>::new();
+    let mut held = initial_held;
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "CubeCL #[unroll] loops require an integer range"
+    )]
+    #[unroll]
+    for step_idx in 0..program.step_count {
+        let step = comptime!(program.steps[step_idx]);
+        let value = eval_step::<N>(loaded, &results, scalar0, step);
+        let is_held = comptime!(held_step_index == Some(step_idx as u8));
+        let (stored, next_held) = capture_held_step::<E, N>(value, held, is_held);
+        held = next_held;
+        results.push(stored);
+    }
+    (
+        *results.index(comptime!(program.output_step_index as usize)),
+        held,
+    )
+}
+
+#[cube]
+fn capture_held_step<E: Float, N: Size>(
+    value: Vector<f32, N>,
+    current_held: Vector<E, N>,
+    #[comptime] is_held: bool,
+) -> (Vector<f32, N>, Vector<E, N>) {
+    if is_held {
+        round_and_widen::<E, N>(value)
+    } else {
+        (value, current_held)
+    }
+}
+
+#[cube]
+fn round_and_widen<E: Float, N: Size>(value: Vector<f32, N>) -> (Vector<f32, N>, Vector<E, N>) {
+    let rounded = Vector::<E, N>::cast_from(value);
+    (Vector::<f32, N>::cast_from(rounded), rounded)
+}
+
+/// Evaluates `program` over `loaded` `f32` vectors and optional `scalar0` using
 /// `Sequence<Vector<f32, N>>` SSA slots and rounds the output step once into `Vector<E, N>`.
 ///
 /// # Assumptions
@@ -231,5 +296,126 @@ mod tests {
             (got - expected).abs() <= 1e-6,
             "got {got}, expected {expected}"
         );
+    }
+
+    #[cube(harness)]
+    fn eval_with_hold_mapped_harness<E: Float, N: Size>(
+        in0: Vector<E, N>,
+        in1: Vector<E, N>,
+        #[comptime] program: MapProgram,
+        #[comptime] held_step_index: Option<u8>,
+    ) -> Vector<f32, N> {
+        let mut loaded = Sequence::<Vector<f32, N>>::new();
+        loaded.push(cast_to_f32::<E, N>(in0));
+        loaded.push(cast_to_f32::<E, N>(in1));
+        let (mapped, _) = eval_program_f32_with_hold::<E, N>(
+            &loaded,
+            in0,
+            ComptimeOption::new_None(),
+            program,
+            held_step_index,
+        );
+        mapped
+    }
+
+    #[cube(harness)]
+    fn eval_with_hold_held_harness<E: Float, N: Size>(
+        in0: Vector<E, N>,
+        in1: Vector<E, N>,
+        #[comptime] program: MapProgram,
+        #[comptime] held_step_index: Option<u8>,
+    ) -> Vector<E, N> {
+        let mut loaded = Sequence::<Vector<f32, N>>::new();
+        loaded.push(cast_to_f32::<E, N>(in0));
+        loaded.push(cast_to_f32::<E, N>(in1));
+        let (_, held) = eval_program_f32_with_hold::<E, N>(
+            &loaded,
+            in0,
+            ComptimeOption::new_None(),
+            program,
+            held_step_index,
+        );
+        held
+    }
+
+    fn add_then_square_program() -> MapProgram {
+        let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+        steps[0] = MapStep {
+            op: MapStepOp::Add,
+            lhs: MapOperand::Input(0),
+            rhs: MapOperand::Input(1),
+        };
+        steps[1] = MapStep {
+            op: MapStepOp::Mul,
+            lhs: MapOperand::Step(0),
+            rhs: MapOperand::Step(0),
+        };
+        MapProgram {
+            input_count: 2,
+            inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+            step_count: 2,
+            steps,
+            output_step_index: 1,
+            has_scalar_input: false,
+        }
+    }
+
+    #[test]
+    fn eval_program_f32_with_hold_rounds_held_step_for_downstream_steps() {
+        let program = add_then_square_program();
+        let a = [
+            half::f16::from_f32(1.0),
+            half::f16::from_f32(2.0),
+            half::f16::from_f32(-3.0),
+            half::f16::from_f32(0.5),
+        ];
+        let b = [
+            half::f16::from_f32(0.0004),
+            half::f16::from_f32(0.25),
+            half::f16::from_f32(1.5),
+            half::f16::from_f32(0.75),
+        ];
+
+        let held = eval_with_hold_held_harness::harness::<TestRuntime, half::f16, Const<4>>(
+            &a,
+            &b,
+            program,
+            Some(0),
+        );
+        let mapped = eval_with_hold_mapped_harness::harness::<TestRuntime, half::f16, Const<4>>(
+            &a,
+            &b,
+            program,
+            Some(0),
+        );
+        for i in 0..4 {
+            let sum_f16 = half::f16::from_f32(a[i].to_f32() + b[i].to_f32());
+            assert_eq!(held[i].to_bits(), sum_f16.to_bits());
+            let expected_sq = sum_f16.to_f32() * sum_f16.to_f32();
+            assert_eq!(mapped[i], expected_sq);
+        }
+    }
+
+    #[test]
+    fn eval_program_f32_with_hold_preserves_initial_held_when_none() {
+        let program = add_then_square_program();
+        let a = [
+            half::f16::from_f32(1.0),
+            half::f16::from_f32(2.0),
+            half::f16::from_f32(-3.0),
+            half::f16::from_f32(0.5),
+        ];
+        let b = [
+            half::f16::from_f32(0.0004),
+            half::f16::from_f32(0.25),
+            half::f16::from_f32(1.5),
+            half::f16::from_f32(0.75),
+        ];
+        let untouched = eval_with_hold_held_harness::harness::<TestRuntime, half::f16, Const<4>>(
+            &a, &b, program, None,
+        );
+        for i in 0..4 {
+            assert_eq!(untouched[i].to_bits(), a[i].to_bits());
+        }
     }
 }

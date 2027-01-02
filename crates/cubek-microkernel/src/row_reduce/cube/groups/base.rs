@@ -126,27 +126,47 @@ impl CubeGroupsRowReduceMicrokernel {
 
 #[cube]
 impl CubeGroupsRowReduceMicrokernel {
-    /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (and
-    /// optional `aux`), writing `out` through [`CubeStore`](crate::row_store::CubeStore)
-    /// configured by `stage`.
+    /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (with
+    /// optional `input1` and `aux`), writing `out` through
+    /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, optional `side_out`, and
+    /// optional global `amax`.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`dim_count`](Self::dim_count).
+    /// - Active tile operands (`input1`, `aux`, `side_out` when `Some`, and `out` under
+    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
+    ///   [`dim_count`](Self::dim_count).
+    /// - `input1` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_second_input` is true.
     /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_aux_input` is true.
+    /// - `side_out` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_side_output` is true.
+    /// - `amax` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_amax_output` is true; when `Some`, it holds at least one `Atomic<u32>` word
+    ///   initialized to the bit pattern of a non-negative `f32`, `stage` is [`CubeStage::Direct`],
+    ///   and the device supports global `Atomic<u32>` `load` and `fetch_max`.
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
     /// - `cube` yields at most one group per unit per call, and every unit of the cube calls this
     ///   in uniform control flow.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every in-run element of the held prologue value verbatim to `side_out` when `Some`.
+    /// - When `amax` is `Some`, atomically raises `amax[0]` to at least the largest finite
+    ///   magnitude of the rounded output written on in-bounds rows, ignoring `±Inf`, `NaN`, and
+    ///   overhanging rows.
     #[allow(clippy::too_many_arguments)]
     pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
+        input1: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
+        side_out: &ComptimeOption<Tile>,
+        amax: ComptimeOption<&[Atomic<u32>]>,
         scalar0: ComptimeOption<f32>,
         #[comptime] group_count: usize,
         #[comptime] stage: CubeStage,
@@ -155,8 +175,11 @@ impl CubeGroupsRowReduceMicrokernel {
         cube_groups_row_reduce_microkernel::<E, N>(
             cube,
             input,
+            input1,
             aux,
             out,
+            side_out,
+            amax,
             scalar0,
             comptime!(RunShare {
                 elements: self.dim_count,
@@ -207,7 +230,7 @@ impl Microkernel for CubeGroupsRowReduceMicrokernel {
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
-        for requirement in RowReduceOperand::along_run(self.dim_count, self.program.has_aux_input) {
+        for requirement in RowReduceOperand::along_run(self.dim_count, self.program) {
             vectorization.require(requirement);
         }
     }
@@ -280,7 +303,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: RowReduceProgram::max_center_fixture(),
             element: ElemType::Float(FloatKind::F32),
-            dim_count: 16_384,
+            dim_count: 20_480,
             store: RowStore::Plain,
             lane_count: 4,
         };

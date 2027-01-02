@@ -19,6 +19,7 @@ use cubek_microkernel::row_store::OwnerLines;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
+use crate::launch::optional_atomic_u32;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     ContractMicrokernel, MapMicrokernel, MicrokernelNode, PlaneWindowContractNode,
@@ -26,7 +27,9 @@ use crate::planning::{
 };
 use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
 use crate::routines::dual_contract_grad::execute_plane_dual_grad;
-use crate::routines::reduce_input::{serve_bias_tile, serve_reduce_input};
+use crate::routines::reduce_input::{
+    optional_row_side_output, row_reduce_inputs, serve_bias_tile, serve_reduce_input,
+};
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -38,16 +41,18 @@ use crate::routines::reduce_input::{serve_bias_tile, serve_reduce_input};
 ///
 /// - `operands.in0`: left-hand or primary input tile tensor (float, scaled 8-bit, or packed
 ///   block-scaled) bound through `partitioning`.
-/// - `operands.in1`: right-hand or optional secondary input tile tensor (such as a row weight
-///   vector) bound through `partitioning`.
+/// - `operands.in1`: right-hand, secondary row-reduce prologue input, or optional auxiliary input
+///   tile tensor (such as a row weight vector) bound through `partitioning`.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
 ///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
-/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
-/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
+/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices or a live
+///   row-reduce side output).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle (such as fused
+///   row-reduce `amax`).
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -128,6 +133,8 @@ pub fn plane_composition_kernel<
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
+                    raw_outputs,
                     &partitioning,
                     *microkernel,
                 );
@@ -338,23 +345,32 @@ fn apply_plane_epilogue<EO: Float>(
 fn run_plane_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    side_out: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
-    let x = operands.input0_tile(partitioning);
-    let aux = operands.optional_input1_tile(partitioning);
+    let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
+    let side_out = optional_row_side_output(side_out, program.has_side_output);
+    let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
     let dim_count = comptime!(x.space().extent(D));
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
+        let x1_plane = window_optional(&x1, &plane);
         let aux_plane = window_optional(&aux, &plane);
+        let side_plane = window_optional(&side_out, &plane);
         microkernel.runtime().row_reduce::<EF>(
             &x.at(&plane),
+            &x1_plane,
             &aux_plane,
             &mut row_out,
+            &side_plane,
+            amax,
             scalar0,
             dim_count,
         );

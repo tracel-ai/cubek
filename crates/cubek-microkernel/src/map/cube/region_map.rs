@@ -1,14 +1,12 @@
 use super::region_bounds::{RegionBoxBounds, build_region_views};
-use crate::map::{MapProgram, cast_to_f32, eval_program};
+use crate::map::{
+    F32_INF_BITS, MapProgram, cast_to_f32, eval_program, finite_abs, raise_global_amax_bits,
+};
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::layout::Coords1d;
 use cubecl::tile::Tile;
 use cubecl::tile::kind::Masked;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
-
-/// IEEE 754 `f32` bit pattern of `+Inf`: every non-negative finite magnitude has strictly smaller
-/// `u32` bits.
-const F32_INF_BITS: u32 = 0x7F80_0000;
 
 /// A cube evaluating a compile-time [`MapProgram`] cell by cell over a drained Region of memory
 /// tiles into an output Region window, reading each input view and writing `out` at its own vector
@@ -374,19 +372,6 @@ fn vector_at_f32<V: Size>(cells: &Array<f32>, #[comptime] line: usize) -> Vector
     vector
 }
 
-#[cube(harness)]
-fn finite_abs<E: Float, V: Size>(value: Vector<E, V>) -> Vector<E, V> {
-    let abs = Vector::abs(value);
-    let mut out = Vector::<E, V>::empty();
-    #[unroll]
-    for i in 0..V::value() {
-        let elem = abs.extract(i);
-        let bits = u32::reinterpret(f32::cast_from(elem));
-        out.insert(i, select(bits < F32_INF_BITS, elem, E::new(0.0)));
-    }
-    out
-}
-
 #[cube]
 fn maybe_update_most<E: Float, V: Size>(
     most: Vector<E, V>,
@@ -474,14 +459,7 @@ fn raise_shared_amax(cube_max: &Shared<[Atomic<u32>]>, bits: u32) {
 #[cube]
 fn flush_cube_amax(cube_max: &Shared<[Atomic<u32>]>, amax: &[Atomic<u32>]) {
     if UNIT_POS == 0 {
-        raise_global_amax(amax, cube_max[0usize].load());
-    }
-}
-
-#[cube]
-fn raise_global_amax(amax: &[Atomic<u32>], bits: u32) {
-    if bits > 0u32 && bits < F32_INF_BITS {
-        amax[0usize].fetch_max(bits);
+        raise_global_amax_bits(amax, cube_max[0usize].load());
     }
 }
 
@@ -491,7 +469,6 @@ mod tests {
     use crate::map::{
         MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapStep, MapStepOp,
     };
-    use cubecl::TestRuntime;
     use cubecl::ir::FloatKind;
 
     fn identity_program() -> MapProgram {
@@ -524,15 +501,5 @@ mod tests {
         assert_eq!(mk.element(), elem);
         assert_eq!(mk.program(), program);
         assert_eq!(CubeRegionMapMicrokernel::AMAX_SHARED_BYTES, 16);
-    }
-
-    #[test]
-    fn finite_abs_zeroes_infinities_and_nan() {
-        let values = [-3.5f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-        let out = finite_abs::harness::<TestRuntime, f32, Const<4>>(&values);
-        assert_eq!(out[0], 3.5f32);
-        assert_eq!(out[1], 0.0f32);
-        assert_eq!(out[2], 0.0f32);
-        assert_eq!(out[3], 0.0f32);
     }
 }
