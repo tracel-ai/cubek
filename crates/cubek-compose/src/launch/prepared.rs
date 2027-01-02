@@ -55,6 +55,10 @@ const MISSING_AUX_OUTPUT: &str =
     "launch requires a bound auxiliary output tensor for its microkernel node";
 const UNEXPECTED_AUX_OUTPUT: &str =
     "launch received an unexpected auxiliary output tensor not expected by its microkernel node";
+const MISSING_INPUT_TILES: &str =
+    "launch requires bound tile-tensor inputs matching its microkernel program";
+const MISSING_F32_SCALARS: &str =
+    "launch requires bound runtime f32 scalars matching its microkernel program";
 const UNSUPPORTED_EXECUTE_SCOPE: &str =
     "prepared launch scope is not served by a composition kernel";
 
@@ -513,7 +517,12 @@ fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
         operands.output_width_count,
         inner.blueprint.step_count() == 0,
     )?;
-    check_raw_node_preconditions(inner, aux_out.is_some(), raw_outputs.as_ref())?;
+    check_raw_node_preconditions(
+        inner,
+        &operands.operands,
+        aux_out.is_some(),
+        raw_outputs.as_ref(),
+    )?;
     let max_elem_bytes = operands
         .elements
         .iter()
@@ -723,11 +732,13 @@ fn check_execute_preconditions(
 
 fn check_raw_node_preconditions(
     inner: &PreparedStage,
+    operands: &KernelOperandsLaunch,
     has_aux_out: bool,
     raw_outputs: Option<&RawOutputsLaunch>,
 ) -> Result<(), Decline> {
     use crate::planning::{
-        ContractMicrokernel, CubeDualContractGradKind, MicrokernelNode, ReduceMicrokernel,
+        ContractMicrokernel, CubeDualContractGradKind, MapMicrokernel, MicrokernelNode,
+        ReduceMicrokernel,
     };
 
     match inner.blueprint.node_at(0) {
@@ -736,13 +747,31 @@ fn check_raw_node_preconditions(
             MISSING_RAW_OUTPUT_SLOTS,
         ),
         Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel))) => {
-            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+            check_row_reduce_preconditions(
+                microkernel.program(),
+                operands,
+                has_aux_out,
+                raw_outputs,
+            )
         }
         Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. })) => {
-            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+            check_row_reduce_preconditions(
+                microkernel.program(),
+                operands,
+                has_aux_out,
+                raw_outputs,
+            )
         }
         Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. })) => {
-            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+            check_row_reduce_preconditions(
+                microkernel.program(),
+                operands,
+                has_aux_out,
+                raw_outputs,
+            )
+        }
+        Some(MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, .. })) => {
+            check_cube_map_preconditions(microkernel.program(), operands)
         }
         Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node))) => match node.kind
         {
@@ -764,11 +793,20 @@ fn check_raw_node_preconditions(
     }
 }
 
-fn check_row_reduce_output_preconditions(
+fn check_row_reduce_preconditions(
     program: cubek_microkernel::row_reduce::RowReduceProgram,
+    operands: &KernelOperandsLaunch,
     has_aux_out: bool,
     raw_outputs: Option<&RawOutputsLaunch>,
 ) -> Result<(), Decline> {
+    require(
+        operands.tile_input_count_from_zero() >= program.tile_input_count(),
+        MISSING_INPUT_TILES,
+    )?;
+    require(
+        operands.f32_scalar_count() >= program.scalar_count,
+        MISSING_F32_SCALARS,
+    )?;
     require(!program.has_side_output || has_aux_out, MISSING_AUX_OUTPUT)?;
     require(
         program.has_side_output || !has_aux_out,
@@ -777,6 +815,20 @@ fn check_row_reduce_output_preconditions(
     require(
         !program.has_amax_output || raw_outputs.is_some_and(RawOutputsLaunch::has_atomic_u32),
         MISSING_RAW_OUTPUT_SLOTS,
+    )
+}
+
+fn check_cube_map_preconditions(
+    program: cubek_microkernel::map::MapProgram,
+    operands: &KernelOperandsLaunch,
+) -> Result<(), Decline> {
+    require(
+        operands.tile_input_count_from_zero() >= program.distinct_operand_count(),
+        MISSING_INPUT_TILES,
+    )?;
+    require(
+        operands.f32_scalar_count() >= program.scalar_count,
+        MISSING_F32_SCALARS,
     )
 }
 
@@ -795,8 +847,9 @@ mod tests {
 
     use super::{
         HYPERCUBE_MISSING_ARRIVALS, HYPERCUBE_MISSING_RAW_OUTPUTS, HypercubeMergeArgs,
-        MISSING_AUX_OUTPUT, MISSING_RAW_OUTPUT_SLOTS, PreparedLaunch, UNEXPECTED_AUX_OUTPUT,
-        check_hypercube_preconditions, check_raw_node_preconditions,
+        MISSING_AUX_OUTPUT, MISSING_F32_SCALARS, MISSING_INPUT_TILES, MISSING_RAW_OUTPUT_SLOTS,
+        PreparedLaunch, UNEXPECTED_AUX_OUTPUT, check_hypercube_preconditions,
+        check_raw_node_preconditions,
     };
     use crate::launch::bind_meta::StageBindMeta;
     use crate::launch::operands::KernelOperandsLaunch;
@@ -1097,14 +1150,23 @@ mod tests {
             Some(dummy_raw()),
             None,
         );
+        let empty_ops = KernelOperandsLaunch::empty();
         assert!(matches!(
-            check_raw_node_preconditions(&merge_launch.inner, false, Some(&missing_raw3)),
+            check_raw_node_preconditions(
+                &merge_launch.inner,
+                &empty_ops,
+                false,
+                Some(&missing_raw3)
+            ),
             Err(cubecl::tile::launch::Decline::Broken {
                 condition: MISSING_RAW_OUTPUT_SLOTS,
                 ..
             })
         ));
-        assert!(check_raw_node_preconditions(&merge_launch.inner, false, Some(&with_raw3)).is_ok());
+        assert!(
+            check_raw_node_preconditions(&merge_launch.inner, &empty_ops, false, Some(&with_raw3))
+                .is_ok()
+        );
 
         // 2. CubeDualGrad ColGrad direct requires aux_out; atomic_sum requires raw_outputs.atomic0.
         let build_grad_stage = |joint: bool| {
@@ -1178,13 +1240,13 @@ mod tests {
                 .expect("cube direct col grad prepares"),
         );
         assert!(matches!(
-            check_raw_node_preconditions(&cube_direct.inner, false, None),
+            check_raw_node_preconditions(&cube_direct.inner, &empty_ops, false, None),
             Err(cubecl::tile::launch::Decline::Broken {
                 condition: MISSING_AUX_OUTPUT,
                 ..
             })
         ));
-        assert!(check_raw_node_preconditions(&cube_direct.inner, true, None).is_ok());
+        assert!(check_raw_node_preconditions(&cube_direct.inner, &empty_ops, true, None).is_ok());
 
         let cube_atomic = PreparedLaunch::from_stage(
             StagePreparer::new()
@@ -1208,6 +1270,7 @@ mod tests {
         assert!(matches!(
             check_raw_node_preconditions(
                 &cube_atomic.inner,
+                &empty_ops,
                 false,
                 Some(&RawOutputsLaunch::empty())
             ),
@@ -1332,12 +1395,32 @@ mod tests {
         })
     }
 
+    fn dummy_tile_tensor_launch() -> cubecl::tile::TileTensorLaunch {
+        use cubecl::tile::{Dimension, TileSpec, TileTensorLaunch};
+        let tensor = cubecl::prelude::TensorArg::Alias {
+            input_pos: 0,
+            strides: cubecl::zspace::Strides::from([1]),
+            shape: cubecl::zspace::Shape::from([1]),
+        };
+        TileTensorLaunch::new(tensor, F16, 1, TileSpec::direct(&[Dimension(0)]))
+    }
+
+    fn dummy_row_reduce_operands(tile_count: usize, scalar_count: usize) -> KernelOperandsLaunch {
+        let mut inputs = [const { None }; 6];
+        for slot in inputs.iter_mut().take(tile_count) {
+            *slot = Some(dummy_tile_tensor_launch());
+        }
+        let scalars = vec![1e-5f32; scalar_count];
+        KernelOperandsLaunch::with_inputs_and_f32_scalars(inputs, &scalars)
+    }
+
     #[test]
     fn row_reduce_preconditions_decline_broken_when_side_out_is_missing() {
         let atomic_out = dummy_atomic_u32_raw();
+        let operands = dummy_row_reduce_operands(2, 1);
         for prepared in prepare_row_reduce_stages(true, true) {
             assert!(matches!(
-                check_raw_node_preconditions(&prepared, false, Some(&atomic_out)),
+                check_raw_node_preconditions(&prepared, &operands, false, Some(&atomic_out)),
                 Err(cubecl::tile::launch::Decline::Broken {
                     condition: MISSING_AUX_OUTPUT,
                     ..
@@ -1348,9 +1431,10 @@ mod tests {
 
     #[test]
     fn row_reduce_preconditions_decline_broken_when_side_out_is_unexpected() {
+        let operands = dummy_row_reduce_operands(2, 1);
         for prepared in prepare_row_reduce_stages(false, false) {
             assert!(matches!(
-                check_raw_node_preconditions(&prepared, true, None),
+                check_raw_node_preconditions(&prepared, &operands, true, None),
                 Err(cubecl::tile::launch::Decline::Broken {
                     condition: UNEXPECTED_AUX_OUTPUT,
                     ..
@@ -1361,16 +1445,22 @@ mod tests {
 
     #[test]
     fn row_reduce_preconditions_decline_broken_when_amax_raw_outputs_is_missing() {
+        let operands = dummy_row_reduce_operands(2, 1);
         for prepared in prepare_row_reduce_stages(true, true) {
             assert!(matches!(
-                check_raw_node_preconditions(&prepared, true, None),
+                check_raw_node_preconditions(&prepared, &operands, true, None),
                 Err(cubecl::tile::launch::Decline::Broken {
                     condition: MISSING_RAW_OUTPUT_SLOTS,
                     ..
                 })
             ));
             assert!(matches!(
-                check_raw_node_preconditions(&prepared, true, Some(&RawOutputsLaunch::empty())),
+                check_raw_node_preconditions(
+                    &prepared,
+                    &operands,
+                    true,
+                    Some(&RawOutputsLaunch::empty())
+                ),
                 Err(cubecl::tile::launch::Decline::Broken {
                     condition: MISSING_RAW_OUTPUT_SLOTS,
                     ..
@@ -1380,10 +1470,88 @@ mod tests {
     }
 
     #[test]
+    fn row_reduce_preconditions_decline_broken_when_tiles_or_scalars_are_missing() {
+        let atomic_out = dummy_atomic_u32_raw();
+        let few_tiles = dummy_row_reduce_operands(1, 1);
+        let no_scalars = dummy_row_reduce_operands(2, 0);
+        for prepared in prepare_row_reduce_stages(true, true) {
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, &few_tiles, true, Some(&atomic_out)),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: MISSING_INPUT_TILES,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, &no_scalars, true, Some(&atomic_out)),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: MISSING_F32_SCALARS,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn row_reduce_preconditions_accept_bound_side_out_and_amax() {
         let atomic_out = dummy_atomic_u32_raw();
+        let operands = dummy_row_reduce_operands(2, 1);
         for prepared in prepare_row_reduce_stages(true, true) {
-            assert!(check_raw_node_preconditions(&prepared, true, Some(&atomic_out)).is_ok());
+            assert!(
+                check_raw_node_preconditions(&prepared, &operands, true, Some(&atomic_out)).is_ok()
+            );
         }
+    }
+
+    #[test]
+    fn cube_map_preconditions_decline_broken_when_tiles_or_scalars_are_missing() {
+        use cubek_std::matmul_dimensions::{K, M};
+
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let a = pc.input(&[M, K]);
+        let b = pc.input(&[M, K]);
+        let s0 = pc.scalar();
+        let s1 = pc.scalar();
+        let sum = pc.map(MapOp::Add, &[a, b]);
+        let scaled = pc.map(MapOp::Mul, &[sum, s0]);
+        let out = pc.map(MapOp::Add, &[scaled, s1]);
+        pc.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(a, F16),
+            OperandBindingSpec::plain(b, F16),
+            OperandBindingSpec::plain(out, F16),
+        ];
+        let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("plans");
+        let prepared = StagePreparer::new()
+            .prepare(
+                &h100,
+                &plan.stages()[0],
+                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("prepares");
+
+        let ok = dummy_row_reduce_operands(2, 2);
+        let missing_tile = dummy_row_reduce_operands(1, 2);
+        let missing_scalar = dummy_row_reduce_operands(2, 1);
+
+        assert!(check_raw_node_preconditions(&prepared, &ok, false, None).is_ok());
+        assert!(matches!(
+            check_raw_node_preconditions(&prepared, &missing_tile, false, None),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: MISSING_INPUT_TILES,
+                ..
+            })
+        ));
+        assert!(matches!(
+            check_raw_node_preconditions(&prepared, &missing_scalar, false, None),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: MISSING_F32_SCALARS,
+                ..
+            })
+        ));
     }
 }

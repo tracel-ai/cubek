@@ -26,6 +26,7 @@ fn a_cube_map_evaluates_restricted_swiglu_and_binary_scaled_programs() {
                         RowBatch::SHAPES.map(move |batch| MapCase {
                             kind,
                             element,
+                            out_element: element,
                             batch,
                             settings,
                             planned,
@@ -36,5 +37,34 @@ fn a_cube_map_evaluates_restricted_swiglu_and_binary_scaled_programs() {
             })
     })
     .collect();
+    MapChecker { hw }.check(cases);
+}
+
+#[test]
+fn a_cube_map_evaluates_multi_scalar_const_f32_and_mixed_f16_to_f32() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = CubeMapMicrokernel::settings(&hw);
+    let shapes = [
+        RowBatch { rows: 5, dim: 111 },
+        RowBatch { rows: 3, dim: 320 },
+    ];
+    let cases: Vec<_> = settings
+        .into_iter()
+        .flat_map(|settings| {
+            [(F32, F32), (F16, F32)]
+                .into_iter()
+                .flat_map(move |(element, out_element)| {
+                    shapes.into_iter().map(move |batch| MapCase {
+                        kind: MapProgramKind::MultiScalarConstTanh,
+                        element,
+                        out_element,
+                        batch,
+                        settings,
+                        planned: Lines::Widest,
+                        bound: Lines::Widest,
+                    })
+                })
+        })
+        .collect();
     MapChecker { hw }.check(cases);
 }

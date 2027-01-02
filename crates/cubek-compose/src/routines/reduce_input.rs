@@ -6,35 +6,52 @@ use cubecl::tile::{Dimension, Partitioning, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue};
 use cubek_microkernel::reduce::{BATCH, REDUCED, ReduceWorkItem};
-use cubek_microkernel::row_reduce::RowReduceProgram;
+use cubek_microkernel::row_reduce::{RowReduceAuxTiles, RowReduceProgram};
 
 use crate::launch::operands::KernelOperands;
 
 /// Serves `(primary, input1, aux)` tiles for a fused row-reduction program from positional
-/// `(in0, in1?, in2?)` operand slots, keeping 1-input + aux launches inline with zero extra
+/// `(in0, in1?, ..., in5?)` operand slots, keeping 1-input + 1-aux launches inline with zero extra
 /// operand allocation.
 ///
 /// # Assumptions
 ///
-/// - `operands.in0` is `ComptimeOption::Some`.
-/// - `operands.in1` is `ComptimeOption::Some` whenever
-///   `program.has_second_input || program.has_aux_input`.
-/// - `operands.extra` and `operands.extra.in2` are `ComptimeOption::Some` whenever
-///   `program.has_second_input && program.has_aux_input`.
+/// - Contiguous tile-tensor slots `0..program.tile_input_count()` are `ComptimeOption::Some`.
 #[cube]
 pub fn row_reduce_inputs(
     operands: &KernelOperands,
     partitioning: &Partitioning,
     #[comptime] program: RowReduceProgram,
-) -> (Tile, ComptimeOption<Tile>, ComptimeOption<Tile>) {
+) -> (Tile, ComptimeOption<Tile>, RowReduceAuxTiles) {
     let primary = operands.input0_tile(partitioning);
     let input1 = optional_second_input(operands, partitioning, program.has_second_input);
-    let aux = optional_aux_input(
-        operands,
-        partitioning,
-        program.has_second_input,
-        program.has_aux_input,
-    );
+    let aux_base = comptime!(1usize + usize::from(program.has_second_input));
+    let aux = RowReduceAuxTiles {
+        aux0: optional_slot_tile(
+            operands,
+            partitioning,
+            aux_base,
+            0 < program.aux_input_count,
+        ),
+        aux1: optional_slot_tile(
+            operands,
+            partitioning,
+            aux_base + 1,
+            1 < program.aux_input_count,
+        ),
+        aux2: optional_slot_tile(
+            operands,
+            partitioning,
+            aux_base + 2,
+            2 < program.aux_input_count,
+        ),
+        aux3: optional_slot_tile(
+            operands,
+            partitioning,
+            aux_base + 3,
+            3 < program.aux_input_count,
+        ),
+    };
     (primary, input1, aux)
 }
 
@@ -52,16 +69,32 @@ fn optional_second_input(
 }
 
 #[cube]
-fn optional_aux_input(
+fn optional_slot_tile(
     operands: &KernelOperands,
     partitioning: &Partitioning,
-    #[comptime] has_second_input: bool,
-    #[comptime] has_aux_input: bool,
+    #[comptime] slot: usize,
+    #[comptime] present: bool,
 ) -> ComptimeOption<Tile> {
-    match (has_second_input, has_aux_input) {
-        (true, true) => ComptimeOption::new_Some(operands.input2_tile(partitioning)),
-        (false, true) => ComptimeOption::new_Some(operands.input1_tile(partitioning)),
-        (_, false) => ComptimeOption::new_None(),
+    if present {
+        ComptimeOption::new_Some(tile_at_slot(operands, partitioning, slot))
+    } else {
+        ComptimeOption::new_None()
+    }
+}
+
+#[cube]
+fn tile_at_slot(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    #[comptime] slot: usize,
+) -> Tile {
+    match slot {
+        0usize => operands.input0_tile(partitioning),
+        1usize => operands.input1_tile(partitioning),
+        2usize => operands.input2_tile(partitioning),
+        3usize => operands.input3_tile(partitioning),
+        4usize => operands.input4_tile(partitioning),
+        _ => operands.input5_tile(partitioning),
     }
 }
 

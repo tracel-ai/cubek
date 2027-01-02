@@ -410,6 +410,67 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands carrying up to six optional input tensors (`in0..in5`) and any
+    /// number of runtime `f32` scalars, staying inline with zero heap allocation (`extra: None`)
+    /// when `in2..in5` are all absent and `f32_values.len() <= 1`.
+    pub fn with_inputs_and_f32_scalars(
+        inputs: [Option<TileTensorLaunch>; 6],
+        f32_values: &[f32],
+    ) -> Self {
+        let [in0, in1, in2, in3, in4, in5] = inputs;
+        let needs_extra = in2.is_some()
+            || in3.is_some()
+            || in4.is_some()
+            || in5.is_some()
+            || f32_values.len() > 1;
+        if !needs_extra {
+            return Self {
+                in0: ComptimeOptionArgs::from(in0),
+                in1: ComptimeOptionArgs::from(in1),
+                f32_scalar: ComptimeOptionArgs::from(f32_values.first().copied()),
+                ..Self::empty()
+            };
+        }
+        Self {
+            in0: ComptimeOptionArgs::from(in0),
+            in1: ComptimeOptionArgs::from(in1),
+            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
+                in2: ComptimeOptionArgs::from(in2),
+                in3: ComptimeOptionArgs::from(in3),
+                in4: ComptimeOptionArgs::from(in4),
+                in5: ComptimeOptionArgs::from(in5),
+                f32_scalars: sequence_arg(f32_values),
+                ..ExtraOperandsInnerLaunch::empty()
+            })),
+            ..Self::empty()
+        }
+    }
+
+    /// Number of contiguous present tile-tensor inputs starting from `in0` (`0..=6`).
+    pub fn tile_input_count_from_zero(&self) -> usize {
+        let extra = Self::option_ref(&self.extra);
+        let present = [
+            Self::option_ref(&self.in0).is_some(),
+            Self::option_ref(&self.in1).is_some(),
+            extra.is_some_and(|e| Self::option_ref(&e.in2).is_some()),
+            extra.is_some_and(|e| Self::option_ref(&e.in3).is_some()),
+            extra.is_some_and(|e| Self::option_ref(&e.in4).is_some()),
+            extra.is_some_and(|e| Self::option_ref(&e.in5).is_some()),
+        ];
+        present.iter().take_while(|&&ok| ok).count()
+    }
+
+    /// Number of runtime `f32` scalar leaves bound across inline `f32_scalar` and
+    /// `extra.f32_scalars`.
+    pub fn f32_scalar_count(&self) -> usize {
+        let extra_count =
+            Self::option_ref(&self.extra).map_or(0, |extra| extra.f32_scalars.values.len());
+        match Self::option_ref(&self.f32_scalar) {
+            Some(_) => extra_count.max(1),
+            None => extra_count,
+        }
+    }
+
     /// Returns the widest [`AddressType`] required by any raw input tensor in this bundle.
     pub fn required_address_type(&self) -> AddressType {
         Self::option_ref(&self.extra)
@@ -749,6 +810,25 @@ impl KernelOperands {
         }
     }
 
+    /// Builds a `Sequence<f32>` holding the first `count` runtime `f32` scalar leaves via
+    /// [`f32_scalar_at`](Self::f32_scalar_at).
+    ///
+    /// # Assumptions
+    ///
+    /// - At least `count` runtime `f32` scalars were bound on the launch operands.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated.
+    pub fn f32_scalar_sequence(&self, #[comptime] count: usize) -> Sequence<f32> {
+        let mut seq = Sequence::<f32>::new();
+        #[unroll]
+        for idx in 0..count {
+            seq.push(self.f32_scalar_at(idx));
+        }
+        seq
+    }
+
     /// Reads inline runtime `u32` scalar leaf 0.
     ///
     /// # Assumptions
@@ -932,5 +1012,63 @@ mod tests {
             size_of::<KernelOperandsCompilationArg>(),
             two_comp_tensors
         );
+    }
+
+    #[test]
+    fn with_inputs_and_f32_scalars_stays_inline_and_reports_exact_counts() {
+        use cubecl::ir::{ElemType, FloatKind};
+        use cubecl::prelude::TensorArg;
+        use cubecl::tile::{Dimension, TileSpec, TileTensorLaunch};
+        use cubecl::zspace::{Shape, Strides};
+
+        let tile = || {
+            TileTensorLaunch::new(
+                TensorArg::Alias {
+                    input_pos: 0,
+                    strides: Strides::from([1]),
+                    shape: Shape::from([1]),
+                },
+                ElemType::Float(FloatKind::F32),
+                1,
+                TileSpec::direct(&[Dimension(0)]),
+            )
+        };
+
+        let inline = KernelOperandsLaunch::with_inputs_and_f32_scalars(
+            [Some(tile()), Some(tile()), None, None, None, None],
+            &[1e-5],
+        );
+        assert!(matches!(inline.extra, ComptimeOptionArgs::None));
+        assert_eq!(inline.tile_input_count_from_zero(), 2);
+        assert_eq!(inline.f32_scalar_count(), 1);
+
+        let multi_scalar = KernelOperandsLaunch::with_inputs_and_f32_scalars(
+            [Some(tile()), None, None, None, None, None],
+            &[1.0, 2.0, 3.0],
+        );
+        assert!(matches!(multi_scalar.extra, ComptimeOptionArgs::Some(_)));
+        assert_eq!(multi_scalar.tile_input_count_from_zero(), 1);
+        assert_eq!(multi_scalar.f32_scalar_count(), 3);
+
+        let six_tiles = KernelOperandsLaunch::with_inputs_and_f32_scalars(
+            [
+                Some(tile()),
+                Some(tile()),
+                Some(tile()),
+                Some(tile()),
+                Some(tile()),
+                Some(tile()),
+            ],
+            &[],
+        );
+        assert!(matches!(six_tiles.extra, ComptimeOptionArgs::Some(_)));
+        assert_eq!(six_tiles.tile_input_count_from_zero(), 6);
+        assert_eq!(six_tiles.f32_scalar_count(), 0);
+
+        let gapped = KernelOperandsLaunch::with_inputs_and_f32_scalars(
+            [Some(tile()), None, Some(tile()), None, None, None],
+            &[],
+        );
+        assert_eq!(gapped.tile_input_count_from_zero(), 1);
     }
 }

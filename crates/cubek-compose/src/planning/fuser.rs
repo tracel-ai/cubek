@@ -4,7 +4,7 @@
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Monoid, Space};
 use cubek_std::algebra::Algebra;
-use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, TensorId};
+use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::ScratchSpec;
 
 use crate::problem::{ElementaryProblem, MapOp, ProblemComposition};
@@ -18,6 +18,7 @@ use super::{ProblemNode, ReduceProblemRef, StagePlan, StageProblem};
 enum StageShape {
     Pointwise,
     Reduction,
+    DualReduction,
     ClosedReduction,
     Contraction,
     BridgedContraction,
@@ -159,9 +160,16 @@ fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<
     let node_count = nodes.len();
     let mut groups: Vec<Vec<ProblemNode>> = Vec::with_capacity(1);
     let mut current_shape: Option<StageShape> = None;
-    for node in nodes {
-        current_shape =
-            append_node_to_groups(&mut groups, current_shape, node, operands, node_count);
+    let mut remaining = nodes.into_iter();
+    while let Some(node) = remaining.next() {
+        current_shape = append_node_to_groups(
+            &mut groups,
+            current_shape,
+            node,
+            remaining.as_slice(),
+            operands,
+            node_count,
+        );
     }
     groups
 }
@@ -170,6 +178,7 @@ fn append_node_to_groups(
     groups: &mut Vec<Vec<ProblemNode>>,
     current_shape: Option<StageShape>,
     node: ProblemNode,
+    remaining: &[ProblemNode],
     operands: &[OperandSpec],
     node_count: usize,
 ) -> Option<StageShape> {
@@ -182,6 +191,12 @@ fn append_node_to_groups(
                 .first()
                 .is_some_and(|&input| has_row_epilogue_output(group, input, operands))
         });
+    let dual_reduction = current_shape == Some(StageShape::Reduction)
+        && node_shape == StageShape::Reduction
+        && !full_max_abs
+        && groups
+            .last()
+            .is_some_and(|group| can_fuse_dual_reduction(group, &node, remaining, operands));
     let quantize_to = node
         .problem
         .as_map()
@@ -194,6 +209,7 @@ fn append_node_to_groups(
             bridge,
             full_max_abs,
             current_has_row_epilogue,
+            dual_reduction,
             quantize_to,
         )
     }) && let Some(current) = groups.last_mut()
@@ -211,6 +227,89 @@ fn append_node_to_groups(
     Some(node_shape)
 }
 
+fn can_fuse_dual_reduction(
+    group: &[ProblemNode],
+    incoming: &ProblemNode,
+    remaining: &[ProblemNode],
+    operands: &[OperandSpec],
+) -> bool {
+    let Some((r2, r2_out)) = sole_static_reduce(incoming) else {
+        return false;
+    };
+    let (Algebra::Monoid(_), [d2]) = (r2.algebra, r2.dims) else {
+        return false;
+    };
+    let Some(r1_idx) = group
+        .iter()
+        .position(|node| node.problem.is_non_selection_reduce())
+    else {
+        return false;
+    };
+    let Some((r1, r1_out)) = sole_static_reduce(&group[r1_idx]) else {
+        return false;
+    };
+    let (Algebra::Monoid(_), [d1]) = (r1.algebra, r1.dims) else {
+        return false;
+    };
+    if d1 != d2 {
+        return false;
+    }
+    let (Some(&r1_in), Some(&r2_in)) = (group[r1_idx].inputs.first(), incoming.inputs.first())
+    else {
+        return false;
+    };
+    let (Some(r1_in_spec), Some(r2_in_spec), Some(r1_out_spec), Some(r2_out_spec)) = (
+        find_spec(operands, r1_in, |spec| spec.id),
+        find_spec(operands, r2_in, |spec| spec.id),
+        find_spec(operands, r1_out, |spec| spec.id),
+        find_spec(operands, r2_out, |spec| spec.id),
+    ) else {
+        return false;
+    };
+    let Some((&last_dim, reduced_dims)) = r1_in_spec.dims.split_last() else {
+        return false;
+    };
+    let direct_matching_rows = r1_in_spec.projection == ProjectionKind::Direct
+        && r2_in_spec.projection == ProjectionKind::Direct
+        && last_dim == *d1
+        && r2_in_spec.dims == r1_in_spec.dims
+        && r1_out_spec.dims.as_slice() == reduced_dims
+        && r2_out_spec.dims.as_slice() == reduced_dims;
+    let has_mid_map = group[r1_idx + 1..]
+        .iter()
+        .any(|node| node.problem.as_map().is_some() && node.outputs.contains(&r2_in));
+    direct_matching_rows
+        && has_mid_map
+        && has_downstream_row_epilogue(r2_out, &r1_in_spec.dims, remaining, operands)
+}
+
+fn has_downstream_row_epilogue(
+    r2_out: TensorId,
+    row_dims: &[Dimension],
+    remaining: &[ProblemNode],
+    operands: &[OperandSpec],
+) -> bool {
+    let mut tainted = IdSet::new();
+    tainted.insert(r2_out.index());
+    for later in remaining {
+        if later.problem.as_map().is_none() {
+            break;
+        }
+        if !later.inputs.iter().any(|id| tainted.contains(id.index())) {
+            continue;
+        }
+        for &out_id in &later.outputs {
+            if find_spec(operands, out_id, |spec| spec.id)
+                .is_some_and(|spec| spec.dims.as_slice() == row_dims)
+            {
+                return true;
+            }
+            tainted.insert(out_id.index());
+        }
+    }
+    false
+}
+
 fn has_row_epilogue_output(
     group: &[ProblemNode],
     max_abs_input: TensorId,
@@ -218,7 +317,7 @@ fn has_row_epilogue_output(
 ) -> bool {
     let Some(reduce_idx) = group
         .iter()
-        .position(|node| node.problem.is_non_selection_reduce())
+        .rposition(|node| node.problem.is_non_selection_reduce())
     else {
         return false;
     };
@@ -249,6 +348,7 @@ fn try_merge(
     incoming_streaming_bridge: bool,
     incoming_full_space_max_abs: bool,
     current_has_row_epilogue: bool,
+    incoming_dual_reduction: bool,
     incoming_quantize_to: bool,
 ) -> Option<StageShape> {
     match (current, incoming) {
@@ -256,6 +356,15 @@ fn try_merge(
         (StageShape::Pointwise, StageShape::Reduction) => Some(StageShape::Reduction),
         (StageShape::Reduction, StageShape::Pointwise) => Some(StageShape::Reduction),
         (StageShape::Reduction, StageShape::Reduction)
+            if incoming_full_space_max_abs && current_has_row_epilogue =>
+        {
+            Some(StageShape::ClosedReduction)
+        }
+        (StageShape::Reduction, StageShape::Reduction) if incoming_dual_reduction => {
+            Some(StageShape::DualReduction)
+        }
+        (StageShape::DualReduction, StageShape::Pointwise) => Some(StageShape::DualReduction),
+        (StageShape::DualReduction, StageShape::Reduction)
             if incoming_full_space_max_abs && current_has_row_epilogue =>
         {
             Some(StageShape::ClosedReduction)
@@ -1144,5 +1253,83 @@ mod tests {
         assert_eq!(stages.len(), 2);
         assert!(stages[0].problem.has_reduction());
         assert!(stages[1].problem.has_reduction());
+    }
+
+    #[test]
+    fn fuses_two_pass_softmax_log_softmax_and_layer_norm_into_single_stage() {
+        // Softmax: max -> sub -> exp -> sum -> div
+        let mut sm = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = sm.input(&[M, K]);
+        let row_max = sm.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let shifted = sm.map(MapOp::Sub, &[x, row_max]);
+        let exp = sm.map(MapOp::Exp, &[shifted]);
+        let denom = sm.reduce(exp, Algebra::Monoid(Monoid::Sum), &[K]);
+        let probs = sm.map(MapOp::Div, &[exp, denom]);
+        sm.output(probs);
+        let sm_stages = CompositionFuser::new().fuse(sm, &[]);
+        assert_eq!(sm_stages.len(), 1);
+        assert!(sm_stages[0].problem.has_reduction());
+
+        // Softmax + full-space MaxAbs -> single ClosedReduction stage
+        let mut sm_amax = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = sm_amax.input(&[M, K]);
+        let row_max = sm_amax.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let shifted = sm_amax.map(MapOp::Sub, &[x, row_max]);
+        let exp = sm_amax.map(MapOp::Exp, &[shifted]);
+        let denom = sm_amax.reduce(exp, Algebra::Monoid(Monoid::Sum), &[K]);
+        let probs = sm_amax.map(MapOp::Div, &[exp, denom]);
+        let amax = sm_amax.reduce(probs, Algebra::MaxAbs, &[M, K]);
+        sm_amax.output(probs).output(amax);
+        let sm_amax_stages = CompositionFuser::new().fuse(sm_amax, &[]);
+        assert_eq!(sm_amax_stages.len(), 1);
+        assert_eq!(sm_amax_stages[0].problem.outputs(), &[probs, amax]);
+
+        // LogSoftmax: max -> sub -> exp -> sum -> log -> sub
+        let mut lsm = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = lsm.input(&[M, K]);
+        let row_max = lsm.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let shifted = lsm.map(MapOp::Sub, &[x, row_max]);
+        let exp = lsm.map(MapOp::Exp, &[shifted]);
+        let denom = lsm.reduce(exp, Algebra::Monoid(Monoid::Sum), &[K]);
+        let log_denom = lsm.map(MapOp::Log, &[denom]);
+        let out = lsm.map(MapOp::Sub, &[shifted, log_denom]);
+        lsm.output(out);
+        let lsm_stages = CompositionFuser::new().fuse(lsm, &[]);
+        assert_eq!(lsm_stages.len(), 1);
+
+        // LayerNorm: sum -> mean -> sub -> sq -> sum -> mean -> rsqrt_eps -> mul -> mul -> add
+        let mut ln = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = ln.input(&[M, K]);
+        let weight = ln.input(&[K]);
+        let bias = ln.input(&[K]);
+        let eps = ln.scalar();
+        let sum = ln.reduce(x, Algebra::Monoid(Monoid::Sum), &[K]);
+        let mean = ln.map(MapOp::DivExtent { dim: K }, &[sum]);
+        let centered = ln.map(MapOp::Sub, &[x, mean]);
+        let sq = ln.map(MapOp::Mul, &[centered, centered]);
+        let var_sum = ln.reduce(sq, Algebra::Monoid(Monoid::Sum), &[K]);
+        let var = ln.map(MapOp::DivExtent { dim: K }, &[var_sum]);
+        let inv_std = ln.map(MapOp::RsqrtEps, &[var, eps]);
+        let norm = ln.map(MapOp::Mul, &[centered, inv_std]);
+        let scaled = ln.map(MapOp::Mul, &[norm, weight]);
+        let out = ln.map(MapOp::Add, &[scaled, bias]);
+        ln.output(out);
+        let ln_stages = CompositionFuser::new().fuse(ln, &[]);
+        assert_eq!(ln_stages.len(), 1);
+    }
+
+    #[test]
+    fn splits_log_sum_exp_without_downstream_row_epilogue() {
+        let mut lse = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = lse.input(&[M, K]);
+        let row_max = lse.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let shifted = lse.map(MapOp::Sub, &[x, row_max]);
+        let exp = lse.map(MapOp::Exp, &[shifted]);
+        let denom = lse.reduce(exp, Algebra::Monoid(Monoid::Sum), &[K]);
+        let log_denom = lse.map(MapOp::Log, &[denom]);
+        let out = lse.map(MapOp::Add, &[row_max, log_denom]);
+        lse.output(out);
+        let stages = CompositionFuser::new().fuse(lse, &[]);
+        assert_eq!(stages.len(), 2);
     }
 }

@@ -13,7 +13,7 @@ use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapStepOp,
 };
-use cubek_microkernel::row_reduce::RowReduceProgram;
+use cubek_microkernel::row_reduce::{RowReduceProgram, RowReduceSecondPass};
 use cubek_std::Hardware;
 use cubek_test_utils::{
     HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, TestOutcome, ValidationResult,
@@ -39,6 +39,12 @@ pub enum RowReduceProgramKind {
     AddRmsNormScaledAmax,
     /// As `AddRmsNormUnscaled`, also publishing finite `amax` of `out`.
     AddRmsNormUnscaledAmax,
+    /// 2-pass `softmax(x)` (`max -> exp -> sum -> div`, 0 scalars, 0 aux).
+    Softmax,
+    /// 2-pass `log_softmax(x)` (`max -> sub -> exp -> sum -> log -> sub`, 0 scalars, 0 aux).
+    LogSoftmax,
+    /// 2-pass `layer_norm(x, weight, bias, eps)` (2 aux tiles + 1 scalar).
+    LayerNorm,
 }
 
 impl RowReduceProgramKind {
@@ -50,6 +56,9 @@ impl RowReduceProgramKind {
             Self::AddRmsNormScaledAmax => rms_norm_program(true, true, true, true),
             Self::AddRmsNormUnscaledAmax => rms_norm_program(true, false, true, true),
             Self::MaxCenter => max_center_program(),
+            Self::Softmax => softmax_program(),
+            Self::LogSoftmax => log_softmax_program(),
+            Self::LayerNorm => layer_norm_program(),
         }
     }
 }
@@ -59,7 +68,7 @@ fn rms_prologue_program(has_second_input: bool) -> (MapProgram, Option<u8>) {
         true => (
             two_step_program(
                 2,
-                false,
+                0,
                 MapStep {
                     op: MapStepOp::Add,
                     lhs: MapOperand::Input(0),
@@ -76,7 +85,7 @@ fn rms_prologue_program(has_second_input: bool) -> (MapProgram, Option<u8>) {
         false => (
             one_step_program(
                 1,
-                false,
+                0,
                 MapStep {
                     op: MapStepOp::Mul,
                     lhs: MapOperand::Input(0),
@@ -97,7 +106,7 @@ fn rms_epilogue_program(has_aux_input: bool) -> MapProgram {
     match has_aux_input {
         true => two_step_program(
             3,
-            false,
+            0,
             first,
             MapStep {
                 op: MapStepOp::Mul,
@@ -105,11 +114,11 @@ fn rms_epilogue_program(has_aux_input: bool) -> MapProgram {
                 rhs: MapOperand::Input(2),
             },
         ),
-        false => one_step_program(2, false, first),
+        false => one_step_program(2, 0, first),
     }
 }
 
-fn one_step_program(input_count: usize, has_scalar_input: bool, step0: MapStep) -> MapProgram {
+fn one_step_program(input_count: usize, scalar_count: usize, step0: MapStep) -> MapProgram {
     let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
     steps[0] = step0;
     MapProgram {
@@ -118,13 +127,13 @@ fn one_step_program(input_count: usize, has_scalar_input: bool, step0: MapStep) 
         step_count: 1,
         steps,
         output_step_index: 0,
-        has_scalar_input,
+        scalar_count,
     }
 }
 
 fn two_step_program(
     input_count: usize,
-    has_scalar_input: bool,
+    scalar_count: usize,
     step0: MapStep,
     step1: MapStep,
 ) -> MapProgram {
@@ -137,23 +146,23 @@ fn two_step_program(
         step_count: 2,
         steps,
         output_step_index: 1,
-        has_scalar_input,
+        scalar_count,
     }
 }
 
 fn rms_scalar_post_program() -> MapProgram {
     two_step_program(
-        3,
-        true,
+        2,
+        1,
         MapStep {
             op: MapStepOp::Div,
             lhs: MapOperand::Input(0),
-            rhs: MapOperand::Input(2),
+            rhs: MapOperand::Input(1),
         },
         MapStep {
             op: MapStepOp::RsqrtEps,
             lhs: MapOperand::Step(0),
-            rhs: MapOperand::Input(1),
+            rhs: MapOperand::Scalar(0),
         },
     )
 }
@@ -169,11 +178,12 @@ fn rms_norm_program(
         monoid: Monoid::Sum,
         prologue,
         scalar_post: rms_scalar_post_program(),
+        second_pass: None,
         epilogue: rms_epilogue_program(has_aux_input),
         held_step_index,
         has_second_input,
-        has_aux_input,
-        has_scalar_input: true,
+        aux_input_count: usize::from(has_aux_input),
+        scalar_count: 1,
         has_side_output,
         has_amax_output,
     }
@@ -182,7 +192,7 @@ fn rms_norm_program(
 fn max_center_program() -> RowReduceProgram {
     let identity = one_step_program(
         1,
-        false,
+        0,
         MapStep {
             op: MapStepOp::Identity,
             lhs: MapOperand::Input(0),
@@ -193,12 +203,13 @@ fn max_center_program() -> RowReduceProgram {
         monoid: Monoid::Max,
         prologue: identity,
         scalar_post: MapProgram {
-            input_count: 3,
+            input_count: 2,
             ..identity
         },
+        second_pass: None,
         epilogue: one_step_program(
             2,
-            false,
+            0,
             MapStep {
                 op: MapStepOp::Sub,
                 lhs: MapOperand::Input(0),
@@ -207,11 +218,202 @@ fn max_center_program() -> RowReduceProgram {
         ),
         held_step_index: None,
         has_second_input: false,
-        has_aux_input: false,
-        has_scalar_input: false,
+        aux_input_count: 0,
+        scalar_count: 0,
         has_side_output: false,
         has_amax_output: false,
     }
+}
+
+fn three_step_program(
+    input_count: usize,
+    scalar_count: usize,
+    step0: MapStep,
+    step1: MapStep,
+    step2: MapStep,
+) -> MapProgram {
+    let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+    steps[0] = step0;
+    steps[1] = step1;
+    steps[2] = step2;
+    MapProgram {
+        input_count,
+        inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        step_count: 3,
+        steps,
+        output_step_index: 2,
+        scalar_count,
+    }
+}
+
+fn identity_program(input_count: usize) -> MapProgram {
+    one_step_program(
+        input_count,
+        0,
+        MapStep {
+            op: MapStepOp::Identity,
+            lhs: MapOperand::Input(0),
+            rhs: MapOperand::Unused,
+        },
+    )
+}
+
+fn softmax_program() -> RowReduceProgram {
+    RowReduceProgram {
+        monoid: Monoid::Max,
+        prologue: identity_program(1),
+        scalar_post: identity_program(2),
+        second_pass: Some(RowReduceSecondPass {
+            monoid: Monoid::Sum,
+            mid_map: two_step_program(
+                2,
+                0,
+                MapStep {
+                    op: MapStepOp::Sub,
+                    lhs: MapOperand::Input(0),
+                    rhs: MapOperand::Input(1),
+                },
+                MapStep {
+                    op: MapStepOp::Exp,
+                    lhs: MapOperand::Step(0),
+                    rhs: MapOperand::Unused,
+                },
+            ),
+            held_step_index: Some(1),
+            scalar_post: identity_program(2),
+        }),
+        epilogue: one_step_program(
+            2,
+            0,
+            MapStep {
+                op: MapStepOp::Div,
+                lhs: MapOperand::Input(0),
+                rhs: MapOperand::Input(1),
+            },
+        ),
+        held_step_index: None,
+        has_second_input: false,
+        aux_input_count: 0,
+        scalar_count: 0,
+        has_side_output: false,
+        has_amax_output: false,
+    }
+}
+
+fn log_softmax_program() -> RowReduceProgram {
+    RowReduceProgram {
+        monoid: Monoid::Max,
+        prologue: identity_program(1),
+        scalar_post: identity_program(2),
+        second_pass: Some(RowReduceSecondPass {
+            monoid: Monoid::Sum,
+            mid_map: two_step_program(
+                2,
+                0,
+                MapStep {
+                    op: MapStepOp::Sub,
+                    lhs: MapOperand::Input(0),
+                    rhs: MapOperand::Input(1),
+                },
+                MapStep {
+                    op: MapStepOp::Exp,
+                    lhs: MapOperand::Step(0),
+                    rhs: MapOperand::Unused,
+                },
+            ),
+            held_step_index: Some(0),
+            scalar_post: one_step_program(
+                2,
+                0,
+                MapStep {
+                    op: MapStepOp::Log,
+                    lhs: MapOperand::Input(0),
+                    rhs: MapOperand::Unused,
+                },
+            ),
+        }),
+        epilogue: one_step_program(
+            2,
+            0,
+            MapStep {
+                op: MapStepOp::Sub,
+                lhs: MapOperand::Input(0),
+                rhs: MapOperand::Input(1),
+            },
+        ),
+        held_step_index: None,
+        has_second_input: false,
+        aux_input_count: 0,
+        scalar_count: 0,
+        has_side_output: false,
+        has_amax_output: false,
+    }
+}
+
+fn layer_norm_program() -> RowReduceProgram {
+    RowReduceProgram {
+        monoid: Monoid::Sum,
+        prologue: identity_program(1),
+        scalar_post: one_step_program(
+            2,
+            0,
+            MapStep {
+                op: MapStepOp::Div,
+                lhs: MapOperand::Input(0),
+                rhs: MapOperand::Input(1),
+            },
+        ),
+        second_pass: Some(RowReduceSecondPass {
+            monoid: Monoid::Sum,
+            mid_map: two_step_program(
+                2,
+                0,
+                MapStep {
+                    op: MapStepOp::Sub,
+                    lhs: MapOperand::Input(0),
+                    rhs: MapOperand::Input(1),
+                },
+                MapStep {
+                    op: MapStepOp::Mul,
+                    lhs: MapOperand::Step(0),
+                    rhs: MapOperand::Step(0),
+                },
+            ),
+            held_step_index: Some(0),
+            scalar_post: rms_scalar_post_program(),
+        }),
+        epilogue: three_step_program(
+            4,
+            0,
+            MapStep {
+                op: MapStepOp::Mul,
+                lhs: MapOperand::Input(0),
+                rhs: MapOperand::Input(1),
+            },
+            MapStep {
+                op: MapStepOp::Mul,
+                lhs: MapOperand::Step(0),
+                rhs: MapOperand::Input(2),
+            },
+            MapStep {
+                op: MapStepOp::Add,
+                lhs: MapOperand::Step(1),
+                rhs: MapOperand::Input(3),
+            },
+        ),
+        held_step_index: None,
+        has_second_input: false,
+        aux_input_count: 2,
+        scalar_count: 1,
+        has_side_output: false,
+        has_amax_output: false,
+    }
+}
+
+fn bias_values(dim: usize) -> Vec<f32> {
+    (0..dim)
+        .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) / 8.0)
+        .collect()
 }
 
 fn residual_values(count: usize) -> Vec<f32> {
@@ -235,6 +437,7 @@ pub struct RowReduceChecker {
 pub struct RowReduceCase {
     pub kind: RowReduceProgramKind,
     pub element: ElemType,
+    pub out_element: ElemType,
     pub batch: RowBatch,
     pub settings: RowReduceSettings,
     pub planned: Lines,
@@ -258,6 +461,7 @@ impl RowReduceCase {
                         RowBatch::SHAPES.map(move |batch| Self {
                             kind,
                             element,
+                            out_element: element,
                             batch,
                             settings,
                             planned,
@@ -289,12 +493,47 @@ impl RowReduceCase {
                     shapes.into_iter().map(move |batch| Self {
                         kind,
                         element,
+                        out_element: element,
                         batch,
                         settings,
                         planned: Lines::Widest,
                         bound: Lines::Widest,
                     })
                 })
+            })
+        })
+        .collect()
+    }
+
+    pub fn two_pass_and_mixed_cases(
+        settings: impl IntoIterator<Item = RowReduceSettings>,
+    ) -> Vec<Self> {
+        let settings: Vec<_> = settings.into_iter().collect();
+        let shapes = [
+            RowBatch { rows: 5, dim: 111 },
+            RowBatch { rows: 3, dim: 320 },
+        ];
+        [
+            RowReduceProgramKind::Softmax,
+            RowReduceProgramKind::LogSoftmax,
+            RowReduceProgramKind::LayerNorm,
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            settings.iter().copied().flat_map(move |settings| {
+                [(F32, F32), (F16, F16), (F16, F32)].into_iter().flat_map(
+                    move |(element, out_element)| {
+                        shapes.into_iter().map(move |batch| Self {
+                            kind,
+                            element,
+                            out_element,
+                            batch,
+                            settings,
+                            planned: Lines::Widest,
+                            bound: Lines::Widest,
+                        })
+                    },
+                )
             })
         })
         .collect()
@@ -306,10 +545,11 @@ impl ScopeChecker for RowReduceChecker {
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let program = case.kind.program();
-        let launch = RowReduceLaunch::new(
+        let launch = RowReduceLaunch::new_mixed(
             &self.hw,
             program,
             case.element,
+            case.out_element,
             case.batch,
             &case.settings,
             case.planned,
@@ -326,11 +566,15 @@ impl ScopeChecker for RowReduceChecker {
         let input1 = program
             .has_second_input
             .then(|| tensor(residual_values(rows * dim), shape![1, rows, dim]));
-        let aux = program.has_aux_input.then(|| {
+        let aux0 = (program.aux_input_count > 0).then(|| {
             let weight: Vec<f32> = (0..dim).map(|i| ((i * 11) % 17) as f32 / 8.0).collect();
             tensor(weight, shape![dim])
         });
-        let out = tensor(vec![-7.0; rows * dim], shape![1, rows, dim]);
+        let aux1 = (program.aux_input_count > 1).then(|| tensor(bias_values(dim), shape![dim]));
+        let out = TestInput::builder(client.clone(), shape![1, rows, dim])
+            .dtype(case.out_element)
+            .custom(vec![-7.0; rows * dim])
+            .generate_without_host_data();
         let side_out = program
             .has_side_output
             .then(|| tensor(vec![-9.0; rows * dim], shape![1, rows, dim]));
@@ -344,20 +588,28 @@ impl ScopeChecker for RowReduceChecker {
         let amax_arg = amax
             .as_ref()
             .map(|t| unsafe { BufferArg::from_raw_parts(t.handle.clone(), 1) });
-        let scalar0 = program.has_scalar_input.then_some(EPSILON);
+        let scalars: &[f32] = match program.scalar_count {
+            0 => &[],
+            _ => &[EPSILON],
+        };
         launch.launch(
             client,
             input.binding().into_tensor_arg(),
             input1
                 .as_ref()
                 .map(|t| t.clone().binding().into_tensor_arg()),
-            aux.as_ref().map(|t| t.clone().binding().into_tensor_arg()),
+            [
+                aux0.as_ref().map(|t| t.clone().binding().into_tensor_arg()),
+                aux1.as_ref().map(|t| t.clone().binding().into_tensor_arg()),
+                None,
+                None,
+            ],
             out.clone().binding().into_tensor_arg(),
             side_out
                 .as_ref()
                 .map(|t| t.clone().binding().into_tensor_arg()),
             amax_arg,
-            scalar0,
+            scalars,
         )?;
         let written: Vec<Written> = core::iter::once(Written {
             name: "out",
@@ -382,7 +634,7 @@ impl ScopeChecker for RowReduceChecker {
         let RowBatch { rows, dim } = case.batch;
         let program = case.kind.program();
         let held = reference_held(case.element, rows * dim, program.has_second_input);
-        let out = reference_output(case.kind, case.element, dim, &held);
+        let out = reference_output(case.kind, case.element, case.out_element, dim, &held);
         let amax_host = program.has_amax_output.then(|| {
             let max_abs = out
                 .iter()
@@ -404,8 +656,9 @@ impl ScopeChecker for RowReduceChecker {
     }
 
     fn tolerance(&self, case: &Self::Case) -> f32 {
-        match case.element {
-            F32 => 1e-4,
+        match (case.element, case.out_element) {
+            (F32, F32) => 1e-4,
+            (_, F32) => 2e-4,
             _ => 4e-3,
         }
     }
@@ -427,6 +680,7 @@ fn reference_held(element: ElemType, count: usize, has_second_input: bool) -> Ve
 fn reference_output(
     kind: RowReduceProgramKind,
     element: ElemType,
+    out_element: ElemType,
     dim: usize,
     held: &[f32],
 ) -> Vec<f32> {
@@ -435,14 +689,61 @@ fn reference_output(
             .chunks(dim)
             .flat_map(|row| {
                 let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                row.iter().map(move |&x| round_elem(x - max, element))
+                row.iter().map(move |&x| round_elem(x - max, out_element))
             })
             .collect(),
         RowReduceProgramKind::RmsNorm
         | RowReduceProgramKind::AddRmsNormScaled
-        | RowReduceProgramKind::AddRmsNormScaledAmax => reference_rms(element, dim, held, true),
+        | RowReduceProgramKind::AddRmsNormScaledAmax => reference_rms(out_element, dim, held, true),
         RowReduceProgramKind::AddRmsNormUnscaled | RowReduceProgramKind::AddRmsNormUnscaledAmax => {
-            reference_rms(element, dim, held, false)
+            reference_rms(out_element, dim, held, false)
+        }
+        RowReduceProgramKind::Softmax => held
+            .chunks(dim)
+            .flat_map(|row| {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row.iter().map(|&x| (x - max).exp()).collect();
+                let sum: f64 = exps.iter().map(|&e| f64::from(e)).sum();
+                exps.into_iter()
+                    .map(move |e| round_elem(e / sum as f32, out_element))
+            })
+            .collect(),
+        RowReduceProgramKind::LogSoftmax => held
+            .chunks(dim)
+            .flat_map(|row| {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f64 = row.iter().map(|&x| f64::from((x - max).exp())).sum();
+                let log_sum = (sum as f32).ln();
+                row.iter()
+                    .map(move |&x| round_elem((x - max) - log_sum, out_element))
+            })
+            .collect(),
+        RowReduceProgramKind::LayerNorm => {
+            let weight: Vec<f32> = (0..dim)
+                .map(|i| round_elem(((i * 11) % 17) as f32 / 8.0, element))
+                .collect();
+            let bias: Vec<f32> = bias_values(dim)
+                .into_iter()
+                .map(|v| round_elem(v, element))
+                .collect();
+            let (weight, bias) = (weight.as_slice(), bias.as_slice());
+            held.chunks(dim)
+                .flat_map(|row| {
+                    let mean = (row.iter().map(|&x| f64::from(x)).sum::<f64>() / dim as f64) as f32;
+                    let var = row
+                        .iter()
+                        .map(|&x| {
+                            let d = x - mean;
+                            f64::from(d * d)
+                        })
+                        .sum::<f64>()
+                        / dim as f64;
+                    let inv_std = (1.0 / (var + f64::from(EPSILON)).sqrt()) as f32;
+                    row.iter().enumerate().map(move |(col, &x)| {
+                        round_elem((x - mean) * inv_std * weight[col] + bias[col], out_element)
+                    })
+                })
+                .collect()
         }
     }
 }
@@ -549,11 +850,11 @@ pub fn assert_amax_ignores_non_finite_and_overhang(settings: RowReduceSettings) 
             &client,
             input.binding().into_tensor_arg(),
             Some(input1.binding().into_tensor_arg()),
-            None,
+            [None, None, None, None],
             out.clone().binding().into_tensor_arg(),
             Some(side_out.binding().into_tensor_arg()),
             Some(amax_arg),
-            Some(EPSILON),
+            &[EPSILON],
         )
         .expect("launch succeeds");
 
@@ -574,7 +875,7 @@ pub fn assert_amax_overhang_masks_nonzero_on_zero_epilogue(settings: RowReduceSe
         monoid: Monoid::Sum,
         prologue: one_step_program(
             1,
-            false,
+            0,
             MapStep {
                 op: MapStepOp::Mul,
                 lhs: MapOperand::Input(0),
@@ -582,9 +883,10 @@ pub fn assert_amax_overhang_masks_nonzero_on_zero_epilogue(settings: RowReduceSe
             },
         ),
         scalar_post: rms_scalar_post_program(),
+        second_pass: None,
         epilogue: one_step_program(
             2,
-            false,
+            0,
             MapStep {
                 op: MapStepOp::Identity,
                 lhs: MapOperand::Input(1),
@@ -593,8 +895,8 @@ pub fn assert_amax_overhang_masks_nonzero_on_zero_epilogue(settings: RowReduceSe
         ),
         held_step_index: None,
         has_second_input: false,
-        has_aux_input: false,
-        has_scalar_input: true,
+        aux_input_count: 0,
+        scalar_count: 1,
         has_side_output: false,
         has_amax_output: true,
     };
@@ -624,11 +926,11 @@ pub fn assert_amax_overhang_masks_nonzero_on_zero_epilogue(settings: RowReduceSe
             &client,
             input.binding().into_tensor_arg(),
             None,
-            None,
+            [None, None, None, None],
             out.clone().binding().into_tensor_arg(),
             None,
             Some(amax_arg),
-            Some(eps),
+            &[eps],
         )
         .expect("launch succeeds");
 

@@ -1,21 +1,24 @@
 //! Structural extraction, operand validation, width settlement, and staging traffic for fused
-//! row-reduction stages ([`RowReduceSpecs`]).
+//! single- and two-pass row-reduction stages ([`RowReduceSpecs`]).
 
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{QuantScheme, QuantStore};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Dimension, Monoid, Partitioning, Space};
-use cubek_microkernel::row_reduce::{B, RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
+use cubek_microkernel::map::MAX_MAP_SCALAR_COUNT;
+use cubek_microkernel::row_reduce::{
+    B, MAX_ROW_REDUCE_AUX_COUNT, RowReduceOperand, RowReduceProgram, RowReduceWorkItem,
+};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
-use cubek_std::operand::{OperandBindingSpec, OperandSpec, TensorId};
+use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
 use crate::planning::{ProblemNode, StagePlan};
 use crate::prepare::extract::{ExtractedOperand, StageExtractor};
 use crate::prepare::row_reduce::compiler::{
-    AmaxNodeInfo, ExternalInputs, ReduceNodeInfo, RowReduceCompiler, StageOutputs,
+    AmaxNodeInfo, ExternalInputs, PhaseNodeIndices, ReduceNodeInfo, RowReduceCompiler, StageOutputs,
 };
 use crate::prepare::row_store::RowStorePreparer;
 
@@ -24,15 +27,16 @@ const UNSUPPORTED_ROW_REDUCE: &str =
 const NON_FLOAT_ELEMENT: &str = "row-reduce microkernels require floating-point input elements";
 const AUX_ELEMENT_MISMATCH: &str =
     "row-reduce auxiliary input element must match the primary input element";
-const OUTPUT_ELEMENT_MISMATCH: &str =
-    "plain row-reduce output element must match the input floating-point element";
+const SIDE_OUTPUT_ELEMENT_MISMATCH: &str =
+    "row-reduce side output element must match the input floating-point element";
+const NON_FLOAT_OUTPUT: &str = "plain row-reduce output must be a native floating-point element";
 const EMPTY_ROW_DIM: &str = "row-reduce requires a non-empty reduced dimension";
 
-/// Extracted geometry, compiled `Map -> Reduce -> Map` program, element type, and output storage
-/// layout of a fused row-reduction stage.
+/// Extracted geometry, compiled single- or two-pass row-reduction program, element types, and
+/// output storage layout of a fused row-reduction stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowReduceSpecs {
-    /// Compiled `Map -> Reduce -> Map` bytecode executed on each row.
+    /// Compiled single- or two-pass row-reduction bytecode executed on each row.
     pub program: RowReduceProgram,
     /// Number of independent batch entries.
     pub batch_count: usize,
@@ -40,29 +44,33 @@ pub struct RowReduceSpecs {
     pub row_count: usize,
     /// Number of elements along the reduced row dimension.
     pub dim_count: usize,
-    /// Floating-point element type shared by primary and optional auxiliary inputs.
+    /// Floating-point element type shared by primary, secondary, and auxiliary inputs.
     pub element: ElemType,
+    /// Output storage element type (`ElemType` of the primary output binding).
+    pub out_element: ElemType,
     /// Size in bytes of one output storage element.
     pub out_elem_size_bytes: usize,
+    /// Per-aux flag indicating whether aux slot `i` broadcasts across rows (omits the row axis).
+    pub aux_is_row_broadcast: [bool; MAX_ROW_REDUCE_AUX_COUNT],
     /// Output row storage layout.
     pub store: RowStore,
 }
 
 impl RowReduceSpecs {
-    /// Structurally extracts and compiles a fused
-    /// `Map*(1..=2 in) -> Reduce(Monoid) -> Map* [+ Reduce(MaxAbs)]` `stage` into a
-    /// [`RowReduceProgram`].
+    /// Structurally extracts and compiles a fused single- or two-pass float row-reduction `stage`
+    /// into a [`RowReduceProgram`].
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Unserved`] if `stage` does not match a single trailing-dimension monoid
-    /// reduction with plain unquantized native float inputs/side output, optional second prologue
-    /// input, optional live side output, optional auxiliary and scalar inputs, optional plain
-    /// native 4-byte full-space `MaxAbs` output, and a supported [`RowStore`] output scheme.
+    /// Returns [`Decline::Unserved`] if `stage` does not match a 1- or 2-pass trailing-dimension
+    /// monoid reduction with plain unquantized native float inputs/side output, optional second
+    /// prologue input, optional live side output, up to [`MAX_ROW_REDUCE_AUX_COUNT`] auxiliary
+    /// inputs, up to [`MAX_MAP_SCALAR_COUNT`] runtime scalars, optional plain native 4-byte
+    /// full-space `MaxAbs` output, and a supported [`RowStore`] output scheme.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
-        let (reduce, amax) = find_reduce_nodes(stage)?;
-        let outputs = classify_stage_outputs(stage, &extractor, &reduce, amax)?;
+        let (first, second, amax) = find_reduce_nodes(stage)?;
+        let outputs = classify_stage_outputs(stage, &extractor, &first, second.as_ref(), amax)?;
         let out_operand = extractor.extract_operand(outputs.out_id, UNSUPPORTED_ROW_REDUCE)?;
         let row_dims = out_operand.non_scalar_dims(UNSUPPORTED_ROW_REDUCE)?;
         let Some((&last_dim, reduced_dims)) = row_dims.split_last() else {
@@ -70,37 +78,71 @@ impl RowReduceSpecs {
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         };
-        if last_dim != reduce.dim {
+        if last_dim != first.dim {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         }
-        extractor.operand_with_dims(reduce.out_id, reduced_dims, UNSUPPORTED_ROW_REDUCE)?;
+        extractor.operand_with_dims(first.out_id, reduced_dims, UNSUPPORTED_ROW_REDUCE)?;
+        if let Some(ref second_info) = second {
+            if second_info.dim != first.dim {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_ROW_REDUCE,
+                });
+            }
+            extractor.operand_with_dims(second_info.in_id, row_dims, UNSUPPORTED_ROW_REDUCE)?;
+            extractor.operand_with_dims(
+                second_info.out_id,
+                reduced_dims,
+                UNSUPPORTED_ROW_REDUCE,
+            )?;
+        }
 
-        let inputs = classify_external_inputs(stage, &extractor, &reduce, amax, row_dims)?;
+        let phases = PhaseNodeIndices::partition(
+            stage.problem.nodes(),
+            &first,
+            second.as_ref(),
+            amax,
+            outputs.side_out_id,
+        );
+        let inputs = classify_external_inputs(
+            stage,
+            &extractor,
+            &first,
+            second.as_ref(),
+            &phases,
+            row_dims,
+        )?;
         let element = validate_elements(&extractor, &inputs, outputs.side_out_id, row_dims)?;
         let out_binding = out_operand.binding_or(UNSUPPORTED_ROW_REDUCE)?;
         let space = stage.problem.space();
-        let dim_count = space.extent(reduce.dim);
+        let dim_count = space.extent(first.dim);
         if dim_count == 0 {
             return Err(Decline::Unserved { why: EMPTY_ROW_DIM });
         }
         let store = RowStorePreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
         if store == RowStore::Plain {
-            out_operand.native_elem_matching(element, OUTPUT_ELEMENT_MISMATCH)?;
+            require_plain_native(out_operand, UNSUPPORTED_ROW_REDUCE)?;
+            RowStorePreparer::require_float(out_binding.storage_elem, NON_FLOAT_OUTPUT)?;
         }
 
         let program = RowReduceCompiler::compile(
             stage,
             &extractor,
-            &reduce,
-            amax,
+            &first,
+            second.as_ref(),
+            &phases,
             &inputs,
             &outputs,
             row_dims,
             reduced_dims,
         )?;
         let (batch_count, row_count) = split_batch_and_rows(space, reduced_dims);
+        let row_dim = reduced_dims.last().copied();
+        let mut aux_is_row_broadcast = [false; MAX_ROW_REDUCE_AUX_COUNT];
+        for (idx, aux_spec) in inputs.aux.iter().enumerate() {
+            aux_is_row_broadcast[idx] = row_dim.is_none_or(|r| !aux_spec.dims.contains(&r));
+        }
 
         Ok(Self {
             program,
@@ -108,9 +150,20 @@ impl RowReduceSpecs {
             row_count,
             dim_count,
             element,
+            out_element: out_binding.storage_elem,
             out_elem_size_bytes: out_binding.storage_elem.size().max(1),
+            aux_is_row_broadcast,
             store,
         })
+    }
+
+    /// Floating-point element written by the epilogue: `self.out_element` under plain stores, or
+    /// `self.element` when staging into shared memory for an encoded store.
+    pub const fn write_element(&self) -> ElemType {
+        match self.store {
+            RowStore::Plain => self.out_element,
+            RowStore::Scaled | RowStore::Packed { .. } => self.element,
+        }
     }
 
     /// Builds the canonical row-reduce space for these specs.
@@ -126,16 +179,19 @@ impl RowReduceSpecs {
 
     /// Computes the widest vector width admitted by `hw` for this row reduction.
     pub fn widest_width(&self, hw: &Hardware, stage: &StagePlan) -> RowReduceWorkItem {
+        let write_element = self.write_element();
         let lane_count = RowStorePreparer::widest_row_lane_count(
             hw,
             stage,
             self.element,
+            write_element,
             RowReduceOperand::Input,
             RowReduceOperand::along_run(self.dim_count, self.program),
         );
         RowReduceWorkItem {
             program: self.program,
             element: self.element,
+            out_element: write_element,
             dim_count: self.dim_count,
             store: self.store,
             lane_count,
@@ -154,8 +210,10 @@ impl RowReduceSpecs {
             hw,
             stage,
             self.element,
+            self.write_element(),
             self.store,
             partitioning,
+            RowReduceOperand::Input,
             RowReduceOperand::active_for(self.program),
             vectorize,
         )
@@ -177,16 +235,26 @@ impl RowReduceSpecs {
     /// Computes single-stage global memory traffic for one cube covering `rows` rows with
     /// contiguous per-owner run length `run`.
     pub fn cube_staging(&self, rows: usize, run: usize) -> CubeStaging {
-        let size = self.element.size();
+        let in_size = self.element.size();
+        let out_size = self.out_elem_size_bytes;
         let ops = self.program.per_element_operation_count();
-        let row_stream = GlobalStream::new((rows * self.dim_count * size) as u64, run * size);
-        let aux_stream = GlobalStream::new((self.dim_count * size) as u64, run * size);
-        let reads: Vec<GlobalStream> = core::iter::once(row_stream)
-            .chain(self.program.has_second_input.then_some(row_stream))
-            .chain(self.program.has_aux_input.then_some(aux_stream))
+        let in_row_stream =
+            GlobalStream::new((rows * self.dim_count * in_size) as u64, run * in_size);
+        let broadcast_aux_stream =
+            GlobalStream::new((self.dim_count * in_size) as u64, run * in_size);
+        let out_row_stream =
+            GlobalStream::new((rows * self.dim_count * out_size) as u64, run * out_size);
+        let aux_streams =
+            (0..self.program.aux_input_count).map(|idx| match self.aux_is_row_broadcast[idx] {
+                true => broadcast_aux_stream,
+                false => in_row_stream,
+            });
+        let reads: Vec<GlobalStream> = core::iter::once(in_row_stream)
+            .chain(self.program.has_second_input.then_some(in_row_stream))
+            .chain(aux_streams)
             .collect();
-        let writes: Vec<GlobalStream> = core::iter::once(row_stream)
-            .chain(self.program.has_side_output.then_some(row_stream))
+        let writes: Vec<GlobalStream> = core::iter::once(out_row_stream)
+            .chain(self.program.has_side_output.then_some(in_row_stream))
             .collect();
         let drain_atomics = u64::from(self.program.has_amax_output) * rows as u64;
         RowStorePreparer::cube_staging(
@@ -213,22 +281,26 @@ fn require_plain_native<'a>(
         .ok_or(Decline::Unserved { why })
 }
 
-fn find_reduce_nodes(stage: &StagePlan) -> Result<(ReduceNodeInfo, Option<AmaxNodeInfo>), Decline> {
-    let mut found: Option<ReduceNodeInfo> = None;
+fn find_reduce_nodes(
+    stage: &StagePlan,
+) -> Result<(ReduceNodeInfo, Option<ReduceNodeInfo>, Option<AmaxNodeInfo>), Decline> {
+    let mut first: Option<ReduceNodeInfo> = None;
+    let mut second: Option<ReduceNodeInfo> = None;
     let mut amax: Option<AmaxNodeInfo> = None;
     for (index, node) in stage.problem.nodes().iter().enumerate() {
-        record_stage_node(index, node, &mut found, &mut amax)?;
+        record_stage_node(index, node, &mut first, &mut second, &mut amax)?;
     }
-    let reduce = found.ok_or(Decline::Unserved {
+    let first = first.ok_or(Decline::Unserved {
         why: UNSUPPORTED_ROW_REDUCE,
     })?;
-    Ok((reduce, amax))
+    Ok((first, second, amax))
 }
 
 fn record_stage_node(
     index: usize,
     node: &ProblemNode,
-    found: &mut Option<ReduceNodeInfo>,
+    first: &mut Option<ReduceNodeInfo>,
+    second: &mut Option<ReduceNodeInfo>,
     amax: &mut Option<AmaxNodeInfo>,
 ) -> Result<(), Decline> {
     let Some(reduce) = node.problem.as_reduce() else {
@@ -250,10 +322,15 @@ fn record_stage_node(
         why: UNSUPPORTED_ROW_REDUCE,
     })?;
     match (reduce.algebra, reduce.dims) {
-        (Algebra::Monoid(monoid), [dim]) if found.is_none() && amax.is_none() => {
-            set_reduce_node(found, index, monoid, *dim, in_id, out_id)
+        (Algebra::Monoid(monoid), [dim]) if first.is_none() && amax.is_none() => {
+            set_reduce_node(first, index, monoid, *dim, in_id, out_id)
         }
-        (Algebra::MaxAbs, dims) if !dims.is_empty() && found.is_some() && amax.is_none() => {
+        (Algebra::Monoid(monoid), [dim])
+            if first.is_some() && second.is_none() && amax.is_none() =>
+        {
+            set_reduce_node(second, index, monoid, *dim, in_id, out_id)
+        }
+        (Algebra::MaxAbs, dims) if !dims.is_empty() && first.is_some() && amax.is_none() => {
             set_amax_node(amax, index, in_id, out_id)
         }
         _ => Err(Decline::Unserved {
@@ -263,14 +340,14 @@ fn record_stage_node(
 }
 
 fn set_reduce_node(
-    found: &mut Option<ReduceNodeInfo>,
+    slot: &mut Option<ReduceNodeInfo>,
     index: usize,
     monoid: Monoid,
     dim: Dimension,
     in_id: TensorId,
     out_id: TensorId,
 ) -> Result<(), Decline> {
-    *found = Some(ReduceNodeInfo {
+    *slot = Some(ReduceNodeInfo {
         index,
         monoid,
         dim,
@@ -297,10 +374,12 @@ fn set_amax_node(
 fn classify_stage_outputs(
     stage: &StagePlan,
     extractor: &StageExtractor<'_>,
-    reduce: &ReduceNodeInfo,
+    first: &ReduceNodeInfo,
+    second: Option<&ReduceNodeInfo>,
     amax: Option<AmaxNodeInfo>,
 ) -> Result<StageOutputs, Decline> {
     let nodes = stage.problem.nodes();
+    let last_reduce_index = second.map_or(first.index, |info| info.index);
     let mut out_id: Option<TensorId> = None;
     let mut side_out_id: Option<TensorId> = None;
     let mut amax_out_id: Option<TensorId> = None;
@@ -315,7 +394,8 @@ fn classify_stage_outputs(
         record_stage_output(
             id,
             producer,
-            reduce.index,
+            first.index,
+            last_reduce_index,
             amax,
             &mut out_id,
             &mut side_out_id,
@@ -361,10 +441,12 @@ fn validate_amax_output(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal output classifier")]
 fn record_stage_output(
     id: TensorId,
     producer: usize,
-    reduce_index: usize,
+    first_reduce_index: usize,
+    last_reduce_index: usize,
     amax: Option<AmaxNodeInfo>,
     out_id: &mut Option<TensorId>,
     side_out_id: &mut Option<TensorId>,
@@ -373,13 +455,15 @@ fn record_stage_output(
     if amax.is_some_and(|info| info.out_id == id) {
         return set_unique_slot(amax_out_id, id);
     }
-    match producer.cmp(&reduce_index) {
-        core::cmp::Ordering::Less => set_unique_slot(side_out_id, id),
-        core::cmp::Ordering::Greater => set_unique_slot(out_id, id),
-        core::cmp::Ordering::Equal => Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        }),
+    if producer < first_reduce_index {
+        return set_unique_slot(side_out_id, id);
     }
+    if producer > last_reduce_index {
+        return set_unique_slot(out_id, id);
+    }
+    Err(Decline::Unserved {
+        why: UNSUPPORTED_ROW_REDUCE,
+    })
 }
 
 fn set_unique_slot(slot: &mut Option<TensorId>, id: TensorId) -> Result<(), Decline> {
@@ -394,99 +478,119 @@ fn set_unique_slot(slot: &mut Option<TensorId>, id: TensorId) -> Result<(), Decl
 fn classify_external_inputs<'a>(
     stage: &'a StagePlan,
     extractor: &StageExtractor<'a>,
-    reduce: &ReduceNodeInfo,
-    amax: Option<AmaxNodeInfo>,
+    first: &ReduceNodeInfo,
+    second: Option<&ReduceNodeInfo>,
+    phases: &PhaseNodeIndices,
     row_dims: &[Dimension],
 ) -> Result<ExternalInputs<'a>, Decline> {
     let nodes = stage.problem.nodes();
-    let prologue_reads = collect_phase_reads(&nodes[..reduce.index], Some(reduce.in_id), None);
-    let epilogue_reads = collect_phase_reads(
-        &nodes[reduce.index + 1..],
-        None,
-        amax.map(|info| info.index - (reduce.index + 1)),
-    );
+    let prologue_reads = collect_indexed_reads(nodes, &phases.prologue, Some(first.in_id));
+    let mid_reads = collect_indexed_reads(nodes, &phases.mid, second.map(|info| info.in_id));
+    let epilogue_reads = collect_indexed_reads(nodes, &phases.epilogue, None);
+
+    let mut stage_inputs: Vec<TensorId> = stage.problem.inputs().to_vec();
+    stage_inputs.sort_by_key(|id| id.index());
 
     let mut prologue_tensors: Vec<ExtractedOperand<'a>> = Vec::new();
     let mut epilogue_tensors: Vec<ExtractedOperand<'a>> = Vec::new();
-    let mut scalar: Option<TensorId> = None;
+    let mut scalars: Vec<TensorId> = Vec::new();
 
-    for &id in stage.problem.inputs() {
+    for id in stage_inputs {
         let operand = extractor.extract_operand(id, UNSUPPORTED_ROW_REDUCE)?;
         push_external_input(
             operand,
             &prologue_reads,
+            &mid_reads,
             &epilogue_reads,
             &mut prologue_tensors,
             &mut epilogue_tensors,
-            &mut scalar,
+            &mut scalars,
         )?;
     }
 
-    let (primary, second) = match prologue_tensors.as_slice() {
+    let (primary, second_input) = match prologue_tensors.as_slice() {
         [primary] => (*primary, None),
-        [primary, second] => (*primary, Some(*second)),
+        [primary, second_input] => (*primary, Some(*second_input)),
         _ => {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         }
     };
-    let aux = match epilogue_tensors.as_slice() {
-        [] => None,
-        [aux] => Some(*aux),
-        _ => {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        }
-    };
-
-    primary.require_dims(row_dims, UNSUPPORTED_ROW_REDUCE)?;
-    second.map_or(Ok(()), |op| {
-        op.require_dims(row_dims, UNSUPPORTED_ROW_REDUCE)
-    })?;
-    if let Some(aux_op) = aux
-        && (aux_op.spec.dims.last().copied() != Some(reduce.dim)
-            || !aux_op.spec.dims.iter().all(|dim| row_dims.contains(dim)))
-    {
+    if epilogue_tensors.len() > MAX_ROW_REDUCE_AUX_COUNT || scalars.len() > MAX_MAP_SCALAR_COUNT {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
     }
 
+    validate_row_input(primary, row_dims)?;
+    if let Some(op) = second_input {
+        validate_row_input(op, row_dims)?;
+    }
+    for &aux_op in &epilogue_tensors {
+        if aux_op.spec.projection != ProjectionKind::Direct
+            || aux_op.spec.dims.last().copied() != Some(first.dim)
+            || !is_ordered_subsequence(&aux_op.spec.dims, row_dims)
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_REDUCE,
+            });
+        }
+    }
+
     Ok(ExternalInputs {
         primary: primary.spec,
-        second: second.map(|op| op.spec),
-        aux: aux.map(|op| op.spec),
-        scalar,
+        second: second_input.map(|op| op.spec),
+        aux: epilogue_tensors.into_iter().map(|op| op.spec).collect(),
+        scalars,
     })
 }
 
-fn collect_phase_reads(
+fn validate_row_input(op: ExtractedOperand<'_>, row_dims: &[Dimension]) -> Result<(), Decline> {
+    if op.spec.projection != ProjectionKind::Direct {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        });
+    }
+    op.require_dims(row_dims, UNSUPPORTED_ROW_REDUCE)
+}
+
+fn is_ordered_subsequence(needle: &[Dimension], haystack: &[Dimension]) -> bool {
+    let mut rest = haystack;
+    for &dim in needle {
+        let Some(pos) = rest.iter().position(|&candidate| candidate == dim) else {
+            return false;
+        };
+        rest = &rest[pos + 1..];
+    }
+    true
+}
+
+fn collect_indexed_reads(
     nodes: &[ProblemNode],
+    indices: &[usize],
     extra: Option<TensorId>,
-    skip_index: Option<usize>,
 ) -> Vec<TensorId> {
     let mut reads: Vec<TensorId> = extra.into_iter().collect();
-    for (idx, node) in nodes.iter().enumerate() {
-        if skip_index == Some(idx) {
-            continue;
-        }
-        reads.extend(node.inputs.iter().copied());
+    for &idx in indices {
+        reads.extend(nodes[idx].inputs.iter().copied());
     }
     reads
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal input classifier")]
 fn push_external_input<'a>(
     operand: ExtractedOperand<'a>,
     prologue_reads: &[TensorId],
+    mid_reads: &[TensorId],
     epilogue_reads: &[TensorId],
     prologue_tensors: &mut Vec<ExtractedOperand<'a>>,
     epilogue_tensors: &mut Vec<ExtractedOperand<'a>>,
-    scalar: &mut Option<TensorId>,
+    scalars: &mut Vec<TensorId>,
 ) -> Result<(), Decline> {
     if operand.non_scalar_dims(UNSUPPORTED_ROW_REDUCE).is_err() {
-        return set_unique_slot(scalar, operand.spec.id);
+        scalars.push(operand.spec.id);
+        return Ok(());
     }
     let id = operand.spec.id;
     if prologue_reads.contains(&id) {
@@ -497,6 +601,11 @@ fn push_external_input<'a>(
         }
         prologue_tensors.push(operand);
         return Ok(());
+    }
+    if mid_reads.contains(&id) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        });
     }
     if epilogue_reads.contains(&id) {
         epilogue_tensors.push(operand);
@@ -517,7 +626,9 @@ fn validate_elements(
     let primary_binding = require_plain_native(primary_op, UNSUPPORTED_ROW_REDUCE)?;
     let elem = RowStorePreparer::require_float(primary_binding.storage_elem, NON_FLOAT_ELEMENT)?;
     validate_optional_input_elem(extractor, inputs.second, elem)?;
-    validate_optional_input_elem(extractor, inputs.aux, elem)?;
+    for &aux in &inputs.aux {
+        validate_optional_input_elem(extractor, Some(aux), elem)?;
+    }
     validate_optional_side_out(extractor, side_out_id, elem, row_dims)?;
     Ok(elem)
 }
@@ -548,7 +659,7 @@ fn validate_optional_side_out(
     let side_op = extractor.extract_operand(side_id, UNSUPPORTED_ROW_REDUCE)?;
     side_op.require_dims(row_dims, UNSUPPORTED_ROW_REDUCE)?;
     require_plain_native(side_op, UNSUPPORTED_ROW_REDUCE)?;
-    side_op.elem_matching(elem, OUTPUT_ELEMENT_MISMATCH)?;
+    side_op.elem_matching(elem, SIDE_OUTPUT_ELEMENT_MISMATCH)?;
     Ok(())
 }
 
@@ -662,8 +773,8 @@ mod tests {
     fn extracts_add_rms_norm_with_side_out_and_amax() {
         let stage = add_rms_norm_plain_stage(true, true, Some(U32), true);
         let specs = RowReduceSpecs::extract(&stage).expect("extracts");
-        assert!(specs.program.has_second_input && specs.program.has_aux_input);
-        assert!(specs.program.has_scalar_input && specs.program.has_side_output);
+        assert!(specs.program.has_second_input && specs.program.aux_input_count == 1);
+        assert!(specs.program.scalar_count == 1 && specs.program.has_side_output);
         assert!(specs.program.has_amax_output);
         assert_eq!(specs.program.held_step_index, Some(0));
     }
@@ -696,21 +807,32 @@ mod tests {
         let stage = add_rms_norm_plain_stage(false, true, None, false);
         let specs = RowReduceSpecs::extract(&stage).expect("extracts");
         assert!(specs.program.has_second_input && specs.program.has_side_output);
-        assert!(!specs.program.has_aux_input && !specs.program.has_amax_output);
+        assert!(specs.program.aux_input_count == 0 && !specs.program.has_amax_output);
     }
 
     #[test]
-    fn declines_plain_output_element_mismatch() {
+    fn accepts_mixed_float_plain_output_and_declines_non_float() {
         let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
         let x = pc.input(&[M, K]);
         let m = pc.reduce(x, Monoid::Max, &[K]);
         let out = pc.map(MapOp::Sub, &[x, m]);
         pc.output(out);
+        let stage = plan_stage(
+            pc.clone(),
+            &[
+                OperandBindingSpec::plain(x, F16),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        );
+        let specs = RowReduceSpecs::extract(&stage).expect("mixed F16 -> F32 extracts");
+        assert_eq!(specs.element, F16);
+        assert_eq!(specs.out_element, F32);
+
         assert_unserved(
             pc,
             &[
                 OperandBindingSpec::plain(x, F16),
-                OperandBindingSpec::plain(out, F32),
+                OperandBindingSpec::plain(out, U32),
             ],
         );
     }
@@ -814,13 +936,23 @@ mod tests {
     }
 
     #[test]
-    fn declines_more_than_one_epilogue_input() {
+    fn declines_more_than_four_epilogue_inputs() {
         let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 64)]));
-        let (x, w0, w1) = (pc.input(&[M, K]), pc.input(&[K]), pc.input(&[K]));
+        let (x, w0, w1, w2, w3, w4) = (
+            pc.input(&[M, K]),
+            pc.input(&[K]),
+            pc.input(&[K]),
+            pc.input(&[K]),
+            pc.input(&[K]),
+            pc.input(&[K]),
+        );
         let m = pc.reduce(x, Monoid::Max, &[K]);
         let c = pc.map(MapOp::Sub, &[x, m]);
-        let s = pc.map(MapOp::Mul, &[c, w0]);
-        let out = pc.map(MapOp::Add, &[s, w1]);
+        let s0 = pc.map(MapOp::Mul, &[c, w0]);
+        let s1 = pc.map(MapOp::Add, &[s0, w1]);
+        let s2 = pc.map(MapOp::Add, &[s1, w2]);
+        let s3 = pc.map(MapOp::Add, &[s2, w3]);
+        let out = pc.map(MapOp::Add, &[s3, w4]);
         pc.output(out);
         assert_unserved(
             pc,
@@ -828,6 +960,9 @@ mod tests {
                 OperandBindingSpec::plain(x, F32),
                 OperandBindingSpec::plain(w0, F32),
                 OperandBindingSpec::plain(w1, F32),
+                OperandBindingSpec::plain(w2, F32),
+                OperandBindingSpec::plain(w3, F32),
+                OperandBindingSpec::plain(w4, F32),
                 OperandBindingSpec::plain(out, F32),
             ],
         );
@@ -932,6 +1067,216 @@ mod tests {
                 OperandBindingSpec::plain(r, F16),
                 OperandBindingSpec::stored(added, F16, scaled_f16()),
                 OperandBindingSpec::plain(out, F16),
+            ],
+        );
+    }
+
+    #[test]
+    fn extracts_two_pass_softmax_div_and_recip_mul_with_zero_scalars() {
+        for use_recip in [false, true] {
+            let mut pc = ProblemComposition::new(Space::new(&[(M, 5), (K, 111)]));
+            let x = pc.input(&[M, K]);
+            let row_max = pc.reduce(x, Monoid::Max, &[K]);
+            let shifted = pc.map(MapOp::Sub, &[x, row_max]);
+            let exp = pc.map(MapOp::Exp, &[shifted]);
+            let denom = pc.reduce(exp, Monoid::Sum, &[K]);
+            let out = if use_recip {
+                let inv = pc.map(MapOp::Recip, &[denom]);
+                pc.map(MapOp::Mul, &[exp, inv])
+            } else {
+                pc.map(MapOp::Div, &[exp, denom])
+            };
+            pc.output(out);
+            let stage = plan_stage(
+                pc,
+                &[
+                    OperandBindingSpec::plain(x, F32),
+                    OperandBindingSpec::plain(out, F32),
+                ],
+            );
+            let specs = RowReduceSpecs::extract(&stage).expect("softmax extracts");
+            assert_eq!(specs.program.monoid, Monoid::Max);
+            assert_eq!(specs.program.scalar_count, 0);
+            assert_eq!(specs.program.aux_input_count, 0);
+            let second = specs.program.second_pass.expect("second pass present");
+            assert_eq!(second.monoid, Monoid::Sum);
+            assert!(second.held_step_index.is_some());
+            assert!(specs.program.has_valid_bounds());
+        }
+    }
+
+    #[test]
+    fn extracts_two_pass_log_softmax_both_forms_and_layer_norm() {
+        // Form A: shifted - log(sum(exp(shifted)))
+        let mut lsm_a = ProblemComposition::new(Space::new(&[(M, 4), (K, 64)]));
+        let x = lsm_a.input(&[M, K]);
+        let m = lsm_a.reduce(x, Monoid::Max, &[K]);
+        let d = lsm_a.map(MapOp::Sub, &[x, m]);
+        let e = lsm_a.map(MapOp::Exp, &[d]);
+        let s = lsm_a.reduce(e, Monoid::Sum, &[K]);
+        let ls = lsm_a.map(MapOp::Log, &[s]);
+        let out = lsm_a.map(MapOp::Sub, &[d, ls]);
+        lsm_a.output(out);
+        let specs_a = RowReduceSpecs::extract(&plan_stage(
+            lsm_a,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        ))
+        .expect("log_softmax form A extracts");
+        assert!(specs_a.program.second_pass.is_some());
+        assert_eq!(specs_a.program.scalar_count, 0);
+
+        // Form B: x - (m + log(sum(exp(x - m)))) using prev_scalar
+        let mut lsm_b = ProblemComposition::new(Space::new(&[(M, 4), (K, 64)]));
+        let x = lsm_b.input(&[M, K]);
+        let m = lsm_b.reduce(x, Monoid::Max, &[K]);
+        let d = lsm_b.map(MapOp::Sub, &[x, m]);
+        let e = lsm_b.map(MapOp::Exp, &[d]);
+        let s = lsm_b.reduce(e, Monoid::Sum, &[K]);
+        let ls = lsm_b.map(MapOp::Log, &[s]);
+        let lse = lsm_b.map(MapOp::Add, &[m, ls]);
+        let out = lsm_b.map(MapOp::Sub, &[x, lse]);
+        lsm_b.output(out);
+        let specs_b = RowReduceSpecs::extract(&plan_stage(
+            lsm_b,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        ))
+        .expect("log_softmax form B extracts");
+        let second_b = specs_b.program.second_pass.expect("second pass present");
+        assert_eq!(second_b.held_step_index, None);
+        assert_eq!(second_b.scalar_post.input_count, 3);
+
+        // LayerNorm: 2 aux tiles (weight, bias) + 1 scalar (eps)
+        let mut ln = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = ln.input(&[M, K]);
+        let w = ln.input(&[K]);
+        let b = ln.input(&[K]);
+        let eps = ln.scalar();
+        let sum = ln.reduce(x, Monoid::Sum, &[K]);
+        let mean = ln.map(MapOp::DivExtent { dim: K }, &[sum]);
+        let centered = ln.map(MapOp::Sub, &[x, mean]);
+        let sq = ln.map(MapOp::Mul, &[centered, centered]);
+        let var_sum = ln.reduce(sq, Monoid::Sum, &[K]);
+        let var = ln.map(MapOp::DivExtent { dim: K }, &[var_sum]);
+        let inv_std = ln.map(MapOp::RsqrtEps, &[var, eps]);
+        let norm = ln.map(MapOp::Mul, &[centered, inv_std]);
+        let scaled = ln.map(MapOp::Mul, &[norm, w]);
+        let out = ln.map(MapOp::Add, &[scaled, b]);
+        ln.output(out);
+        let ln_specs = RowReduceSpecs::extract(&plan_stage(
+            ln,
+            &[
+                OperandBindingSpec::plain(x, F16),
+                OperandBindingSpec::plain(w, F16),
+                OperandBindingSpec::plain(b, F16),
+                OperandBindingSpec::plain(out, F16),
+            ],
+        ))
+        .expect("layer norm extracts");
+        assert_eq!(ln_specs.program.aux_input_count, 2);
+        assert_eq!(ln_specs.program.scalar_count, 1);
+        assert!(ln_specs.program.second_pass.is_some());
+    }
+
+    #[test]
+    fn extracts_hoisted_const_f32_multi_aux_broadcast_and_eight_scalars() {
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 8), (K, 64)]));
+        let x = pc.input(&[M, K]);
+        let w = pc.input(&[K]);
+        let gate = pc.input(&[M, K]);
+        let residual = pc.input(&[M, K]);
+        let bias = pc.input(&[K]);
+        let c_half = pc.map(MapOp::ConstF32(0.5f32.to_bits()), &[]);
+        let scalars: [TensorId; 8] = core::array::from_fn(|_| pc.scalar());
+
+        // Use scalar[0] in prologue, scalar[1] in scalar_post, and scalars[2..8] in epilogue.
+        let xp = pc.map(MapOp::Add, &[x, scalars[0]]);
+        let m = pc.reduce(xp, Monoid::Max, &[K]);
+        let m_scaled = pc.map(MapOp::Add, &[m, scalars[1]]);
+        let c = pc.map(MapOp::Sub, &[xp, m_scaled]);
+        let t0 = pc.map(MapOp::Mul, &[c, c_half]);
+        let t1 = pc.map(MapOp::Mul, &[t0, w]);
+        let g = pc.map(MapOp::Silu, &[gate]);
+        let t2 = pc.map(MapOp::Mul, &[t1, g]);
+        let t3 = pc.map(MapOp::Add, &[t2, residual]);
+        let t4 = pc.map(MapOp::Add, &[t3, bias]);
+        let mut acc = t4;
+        for s in &scalars[2..] {
+            acc = pc.map(MapOp::Add, &[acc, *s]);
+        }
+        let out = pc.map(MapOp::Tanh, &[acc]);
+        pc.output(out);
+
+        let stage = plan_stage(
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F16),
+                OperandBindingSpec::plain(w, F16),
+                OperandBindingSpec::plain(gate, F16),
+                OperandBindingSpec::plain(residual, F16),
+                OperandBindingSpec::plain(bias, F16),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        );
+        let specs = RowReduceSpecs::extract(&stage).expect("multi-aux + 8 scalars extracts");
+        assert_eq!(specs.program.aux_input_count, 4);
+        assert_eq!(specs.program.scalar_count, 8);
+        assert_eq!(specs.element, F16);
+        assert_eq!(specs.out_element, F32);
+
+        // Width ceiling respects min(ceiling(F16), ceiling(F32)) = ceiling(F32).
+        let h100 = devices::h100();
+        assert_eq!(
+            specs.widest_width(&h100, &stage).lane_count,
+            h100.vector_ceiling(F32)
+        );
+
+        // Staging counts 1 primary read + 4 aux reads (2 broadcast + 2 full-row).
+        let staging = specs.cube_staging(8, 64);
+        assert_eq!(staging.reads.len(), 5);
+        assert_eq!(staging.writes.len(), 1);
+    }
+
+    #[test]
+    fn declines_more_than_eight_scalars_and_unused_aux_or_scalar() {
+        // 9 scalars -> decline
+        let mut too_many_scalars = ProblemComposition::new(Space::new(&[(M, 4), (K, 64)]));
+        let x = too_many_scalars.input(&[M, K]);
+        let m = too_many_scalars.reduce(x, Monoid::Max, &[K]);
+        let mut acc = too_many_scalars.map(MapOp::Sub, &[x, m]);
+        for _ in 0..9 {
+            let s = too_many_scalars.scalar();
+            acc = too_many_scalars.map(MapOp::Add, &[acc, s]);
+        }
+        too_many_scalars.output(acc);
+        assert_unserved(
+            too_many_scalars,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(acc, F32),
+            ],
+        );
+
+        // Two distinct pre-pass-2 values read in epilogue -> decline
+        let mut two_reads = ProblemComposition::new(Space::new(&[(M, 4), (K, 64)]));
+        let x = two_reads.input(&[M, K]);
+        let m = two_reads.reduce(x, Monoid::Max, &[K]);
+        let d = two_reads.map(MapOp::Sub, &[x, m]);
+        let e = two_reads.map(MapOp::Exp, &[d]);
+        let s = two_reads.reduce(e, Monoid::Sum, &[K]);
+        let q = two_reads.map(MapOp::Div, &[e, s]);
+        let out = two_reads.map(MapOp::Add, &[q, d]);
+        two_reads.output(out);
+        assert_unserved(
+            two_reads,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
             ],
         );
     }

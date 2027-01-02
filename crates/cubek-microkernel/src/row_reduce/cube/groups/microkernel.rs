@@ -1,40 +1,42 @@
 use super::GroupReduce;
-use crate::map::{eval_scalar_map, raise_global_amax_prechecked};
-use crate::row_reduce::RowReduceProgram;
+use crate::map::{eval_scalar_map, eval_scalar_map_with_prev, raise_global_amax_prechecked};
 use crate::row_reduce::held_row::{HeldRow, window_optional};
+use crate::row_reduce::{RowReduceAuxTiles, RowReduceProgram, RowReduceSecondPass};
 use crate::row_store::{CubeStage, CubeStore, RunShare};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One cube's rows, `group_count` of them, each owned by a group of units laid out as `share`
-/// says: each unit reads its lines of the group's row (and optional `input1`), evaluates
+/// says: each unit reads its lines of the group's row (and optional `input1`) in `EI`, evaluates
 /// `program.prologue`, writes optional `side_out`, reduces partials across its group under
-/// `program.monoid` via `reduce`, evaluates `program.scalar_post`, writes `program.epilogue`
-/// through [`CubeStore`], and optionally reuses the group's shared slots to reduce and publish
-/// the row's finite `amax`.
+/// `program.monoid` via `reduce`, evaluates `program.scalar_post`, optionally executes
+/// `program.second_pass` over the held `EH` lines, writes `program.epilogue` in `EO` through
+/// [`CubeStore`], and optionally reuses the group's shared slots to reduce and publish the row's
+/// finite `amax`.
 #[cube]
-pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
+pub fn cube_groups_row_reduce_microkernel<EI: Float, EH: Float, EO: Float, N: Size>(
     cube: &Region,
     input: &Tile,
     input1: &ComptimeOption<Tile>,
-    aux: &ComptimeOption<Tile>,
+    aux: &RowReduceAuxTiles,
     out: &Tile,
     side_out: &ComptimeOption<Tile>,
     amax: ComptimeOption<&[Atomic<u32>]>,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     #[comptime] share: RunShare,
     #[comptime] reduce: GroupReduce,
     #[comptime] group_count: usize,
     #[comptime] program: RowReduceProgram,
     #[comptime] stage: CubeStage,
 ) {
-    let mut store = CubeStore::new::<E, N>(out.clone(), stage);
+    let mut store = CubeStore::new::<EO, N>(out.clone(), stage);
     let width = N::value();
     let row_lines = comptime!(share.lines_at_width(width));
-    let monoid = program.monoid;
+    let dim_f32 = f32::cast_from(share.elements);
     let mut slots = alloc_group_slots(share.units, group_count, reduce);
-    let sync_after_prologue = program.has_amax_output;
+    let sync_after_first = program.second_pass.is_some() || program.has_amax_output;
+    let sync_after_second = program.has_amax_output;
     let sync_after_amax = false;
 
     for group in cube {
@@ -42,8 +44,15 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
         let input_group = input.at(&group);
         let input1_group = window_optional(input1, &group);
         let side_group = window_optional(side_out, &group);
-        let mut row = HeldRow::<E, N>::new(share);
-        let partial = row.load(&input_group, &input1_group, &side_group, unit, program);
+        let mut row = HeldRow::<EH, N>::new(share);
+        let partial = row.load::<EI>(
+            &input_group,
+            &input1_group,
+            &side_group,
+            unit,
+            scalars,
+            program,
+        );
         let reduced = group_reduce(
             partial,
             &mut slots,
@@ -51,20 +60,32 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
             unit,
             share.units,
             reduce,
-            monoid,
-            sync_after_prologue,
+            program.monoid,
+            sync_after_first,
         );
-        let post_scalar = eval_scalar_map(
-            reduced,
-            scalar0,
-            f32::cast_from(share.elements),
-            program.scalar_post,
-        );
+        let first_post = eval_scalar_map(reduced, dim_f32, scalars, program.scalar_post);
+        let final_post = match program.second_pass {
+            Some(second) => group_second_pass::<EH, N>(
+                &mut row,
+                &mut slots,
+                slot,
+                unit,
+                first_post,
+                dim_f32,
+                scalars,
+                share.units,
+                reduce,
+                second,
+                sync_after_second,
+            ),
+            None => first_post,
+        };
 
         let mut row_out = store.owner(&group, slot * row_lines);
-        let aux_group = window_optional(aux, &group);
-        let local_amax = row.write(&aux_group, &mut row_out, unit, post_scalar, program);
-        let row_in_bounds = input_group.flat::<E, N>().is_in_bounds(0usize);
+        let aux_group = aux.window(&group);
+        let local_amax =
+            row.write::<EI, EO>(&aux_group, &mut row_out, unit, final_post, scalars, program);
+        let row_in_bounds = input_group.flat::<EI, N>().is_in_bounds(0usize);
         publish_group_amax(
             local_amax,
             &mut slots,
@@ -79,6 +100,34 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     }
 
     store.finish();
+}
+
+#[cube]
+fn group_second_pass<EH: Float, N: Size>(
+    row: &mut HeldRow<EH, N>,
+    slots: &mut ComptimeOption<Shared<[f32]>>,
+    slot: usize,
+    unit: usize,
+    first_post: f32,
+    dim_f32: f32,
+    scalars: &Sequence<f32>,
+    #[comptime] unit_count: usize,
+    #[comptime] reduce: GroupReduce,
+    #[comptime] second: RowReduceSecondPass,
+    #[comptime] sync_after: bool,
+) -> f32 {
+    let partial2 = row.transform(unit, first_post, scalars, second);
+    let reduced2 = group_reduce(
+        partial2,
+        slots,
+        slot,
+        unit,
+        unit_count,
+        reduce,
+        second.monoid,
+        sync_after,
+    );
+    eval_scalar_map_with_prev(reduced2, dim_f32, first_post, scalars, second.scalar_post)
 }
 
 #[cube]

@@ -4,19 +4,21 @@ use cubecl::ir::ElemType;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
-/// Row-wise `Map -> Reduce -> Map` work item described to row-reduce microkernels: the compile-
-/// time program, storage element, reduced row extent, output storage layout, and widest vector
-/// lane count admitted by operand bindings.
+/// Row-wise single- or two-pass row-reduction work item described to row-reduce microkernels: the
+/// compile-time program, input and output storage elements, reduced row extent, output storage
+/// layout, and widest vector lane count admitted by operand bindings.
 ///
 /// # Assumptions
 ///
 /// - `lane_count` is at least one and divides `dim_count`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowReduceWorkItem {
-    /// Compile-time `Map -> Reduce -> Map` program executed on each row.
+    /// Compile-time single- or two-pass row-reduction program executed on each row.
     pub program: RowReduceProgram,
-    /// Floating-point element type shared by the input and optional auxiliary tile.
+    /// Floating-point element type shared by the input and optional auxiliary tiles.
     pub element: ElemType,
+    /// Floating-point element type written to the output (or staging buffer under encoded stores).
+    pub out_element: ElemType,
     /// Number of elements along the reduced row dimension.
     pub dim_count: usize,
     /// Output row storage layout governing cube run granularity.
@@ -40,24 +42,26 @@ impl RowReduceWorkItem {
     }
 
     /// Lower-bound register footprint of one unit holding its share of `share` in registers beside
-    /// its reduction partial (and optional `amax` accumulator when `program.has_amax_output`).
+    /// its reduction partial(s) (and optional `amax` accumulator when `program.has_amax_output`).
     ///
     /// # Guarantees
     ///
-    /// - Counts the live held-row lines, one `f32` partial register, and one extra `f32` register
-    ///   when `program.has_amax_output` is true, running on vector arithmetic.
+    /// - Counts the live held-row lines at [`RowReduceProgram::held_element`], one `f32` partial
+    ///   register, one extra `f32` register when `program.has_second_pass()` is true, and one
+    ///   extra `f32` register when `program.has_amax_output` is true, running on vector arithmetic.
     ///
     /// # Panics
     ///
     /// Panics if `self.lane_count == 0` or `share.units == 0`, violating [`RowReduceWorkItem`]'s
     /// or [`RunShare`]'s Assumption.
     pub fn held_work(&self, share: RunShare) -> UnitWork {
-        let bytes =
-            share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
+        let held_elem = self.program.held_element(self.element);
+        let bytes = share.per_unit_at_width(self.lane_count) * self.lane_count * held_elem.size();
         UnitWork {
             instruction: ArithmeticInstruction::Vector,
             registers: bytes.div_ceil(size_of::<u32>()) as u32
                 + 1
+                + u32::from(self.program.has_second_pass())
                 + u32::from(self.program.has_amax_output),
         }
     }

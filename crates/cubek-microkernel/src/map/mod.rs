@@ -26,12 +26,13 @@ pub use codec::{
 };
 pub use eval::{
     cast_to_f32, eval_program, eval_program_f32, eval_program_f32_with_hold, eval_scalar_map,
+    eval_scalar_map_with_prev,
 };
-pub use operand::MapTileOperand;
+pub use operand::{MapInputTiles, MapTileOperand};
 pub use prng::{GeneratorParams, MapGenerator, PrngState};
 pub use program::{
-    MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-    MapStepOp,
+    MAX_MAP_INPUT_COUNT, MAX_MAP_SCALAR_COUNT, MAX_MAP_STEP_COUNT, MAX_MAP_TILE_OPERAND_COUNT,
+    MapInputView, MapOperand, MapProgram, MapStep, MapStepOp,
 };
 pub use transcendental::TranscendentalForm;
 pub use work_item::MapWorkItem;

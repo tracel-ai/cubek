@@ -236,7 +236,7 @@ fn finalize_cube_row_reduce(
         lane_count: width,
         ..item
     };
-    let stage_bytes = store.stage_bytes(specs.dim_count, specs.element);
+    let stage_bytes = store.stage_bytes(specs.dim_count, specs.write_element());
     RowStorePreparer::prepare_stage(
         hw,
         stage,
@@ -290,7 +290,7 @@ fn finalize_cube_groups_row_reduce(
         hw,
         OwnerMemory {
             staged_elements: specs.dim_count,
-            element: specs.element,
+            element: specs.write_element(),
             scratch_bytes: microkernel.shared_memory_bytes(),
         },
     );
@@ -310,7 +310,10 @@ fn finalize_cube_groups_row_reduce(
         ..item
     };
     let rows = partitioning.box_of(ComputeScope::Cube).extent(R);
-    let stage_bytes = store.stage_bytes(groups.saturating_mul(specs.dim_count), specs.element);
+    let stage_bytes = store.stage_bytes(
+        groups.saturating_mul(specs.dim_count),
+        specs.write_element(),
+    );
     RowStorePreparer::prepare_stage(
         hw,
         stage,
@@ -503,7 +506,7 @@ mod tests {
         assert!(matches!(
             p_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)))
-                if mk.program().has_aux_input && mk.program().has_scalar_input
+                if mk.program().aux_input_count == 1 && mk.program().scalar_count == 1
         ));
         assert!(p_a.estimate.as_ref().is_some_and(|e| e.staging.is_some()));
         assert_eq!(p_a.blueprint, p_b.blueprint);
@@ -619,8 +622,8 @@ mod tests {
         };
         let prog = plane_mk.program();
         assert_eq!(prog.monoid, Monoid::Max);
-        assert!(!prog.has_aux_input);
-        assert!(!prog.has_scalar_input);
+        assert_eq!(prog.aux_input_count, 0);
+        assert_eq!(prog.scalar_count, 0);
         assert_eq!(prog.prologue.steps[0].op, MapStepOp::Identity);
         assert_eq!(prog.scalar_post.steps[0].op, MapStepOp::Identity);
         assert_eq!(prog.epilogue.steps[0].op, MapStepOp::Sub);
@@ -644,8 +647,8 @@ mod tests {
             groups.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }))
                 if microkernel.program().monoid == Monoid::Max
-                    && !microkernel.program().has_aux_input
-                    && !microkernel.program().has_scalar_input
+                    && microkernel.program().aux_input_count == 0
+                    && microkernel.program().scalar_count == 0
         ));
     }
 

@@ -86,11 +86,13 @@ impl RowStorePreparer {
         })
     }
 
-    /// Computes the widest vector lane count admitted for a row operand on `hw`.
+    /// Computes the widest vector lane count admitted for a row operand on `hw` across both
+    /// `input_element` and `out_element`.
     pub fn widest_row_lane_count<O: Copy + Eq>(
         hw: &Hardware,
         stage: &StagePlan,
-        element: ElemType,
+        input_element: ElemType,
+        out_element: ElemType,
         operand: O,
         requirements: impl IntoIterator<Item = VectorRequirement<O>>,
     ) -> usize {
@@ -98,34 +100,50 @@ impl RowStorePreparer {
         for requirement in requirements {
             vectorization.require(requirement);
         }
-        StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, operand, element);
-        vectorization.width(operand, |_| hw.vector_ceiling(element))
+        StageExtractor::new(stage).apply_binding_alignment(
+            &mut vectorization,
+            operand,
+            input_element,
+        );
+        let ceiling = hw
+            .vector_ceiling(input_element)
+            .min(hw.vector_ceiling(out_element));
+        vectorization.width(operand, |_| ceiling)
     }
 
-    /// Settles the shared row vector width against `vectorize`, stage bindings, and overhang masks.
-    ///
-    /// # Assumptions
-    ///
-    /// - `operands` is non-empty.
+    /// Settles the shared row vector width against `vectorize`, stage bindings, and overhang masks
+    /// across both `input_element` and `out_element`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal width-settlement helper"
+    )]
     pub fn settle_row_width<O: Copy + Eq>(
         hw: &Hardware,
         stage: &StagePlan,
-        element: ElemType,
+        input_element: ElemType,
+        out_element: ElemType,
         store: RowStore,
         partitioning: &Partitioning,
-        operands: &[O],
+        primary: O,
+        operands: impl IntoIterator<Item = O>,
         vectorize: impl FnOnce(&mut Vectorization<O>),
     ) -> usize {
-        let primary = operands[0];
         let mut vectorization = Vectorization::new();
         vectorize(&mut vectorization);
-        StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, primary, element);
-        for &operand in operands {
+        StageExtractor::new(stage).apply_binding_alignment(
+            &mut vectorization,
+            primary,
+            input_element,
+        );
+        for operand in operands {
             if let Some(mask) = store.mask(operand, partitioning) {
                 vectorization.require(mask);
             }
         }
-        vectorization.width(primary, |_| hw.vector_ceiling(element))
+        let ceiling = hw
+            .vector_ceiling(input_element)
+            .min(hw.vector_ceiling(out_element));
+        vectorization.width(primary, |_| ceiling)
     }
 
     /// Builds a single-stage [`CubeStaging`] estimate with zero shared-memory traffic and zero
@@ -198,17 +216,34 @@ impl RowStorePreparer {
     ) -> Result<MapStep, Decline> {
         let step_op = map_step_op(op, unsupported_why)?;
         let (lhs, rhs) = match (step_op, inputs) {
-            (MapStepOp::Zero, []) => (MapOperand::Unused, MapOperand::Unused),
-            (MapStepOp::Identity | MapStepOp::Silu | MapStepOp::Exp2, [a]) => {
-                (resolve(*a)?, MapOperand::Unused)
+            (MapStepOp::Zero | MapStepOp::ConstF32(_), []) => {
+                (MapOperand::Unused, MapOperand::Unused)
             }
+            (
+                MapStepOp::Identity
+                | MapStepOp::Silu
+                | MapStepOp::Exp2
+                | MapStepOp::Neg
+                | MapStepOp::Abs
+                | MapStepOp::Exp
+                | MapStepOp::Log
+                | MapStepOp::Log2
+                | MapStepOp::Sqrt
+                | MapStepOp::Rsqrt
+                | MapStepOp::Recip
+                | MapStepOp::Tanh
+                | MapStepOp::Sigmoid,
+                [a],
+            ) => (resolve(*a)?, MapOperand::Unused),
             (
                 MapStepOp::Add
                 | MapStepOp::Sub
                 | MapStepOp::Mul
                 | MapStepOp::Div
                 | MapStepOp::RsqrtEps
-                | MapStepOp::ReluMul,
+                | MapStepOp::ReluMul
+                | MapStepOp::Min
+                | MapStepOp::Max,
                 [a, b],
             ) => (resolve(*a)?, resolve(*b)?),
             _ => {
@@ -257,13 +292,13 @@ impl RowStorePreparer {
         mut steps: [MapStep; MAX_MAP_STEP_COUNT],
         mut step_count: usize,
         target: MapOperand,
-        has_scalar_input: bool,
+        scalar_count: usize,
         capacity_why: &'static str,
         unsupported_why: &'static str,
     ) -> Result<MapProgram, Decline> {
         let output_step_index = match target {
             MapOperand::Step(idx) => idx,
-            MapOperand::Input(_) | MapOperand::Scalar0 => Self::push_map_step(
+            MapOperand::Input(_) | MapOperand::Scalar(_) => Self::push_map_step(
                 &mut steps,
                 &mut step_count,
                 MapStep {
@@ -285,7 +320,7 @@ impl RowStorePreparer {
             step_count,
             steps,
             output_step_index,
-            has_scalar_input,
+            scalar_count,
         })
     }
 }
@@ -309,7 +344,7 @@ fn unblocked_row_store(scheme: &QuantScheme) -> Option<RowStore> {
 
 fn map_step_op(op: MapOp, unsupported_why: &'static str) -> Result<MapStepOp, Decline> {
     match op {
-        MapOp::Identity => Ok(MapStepOp::Identity),
+        MapOp::Identity | MapOp::Cast => Ok(MapStepOp::Identity),
         MapOp::Add => Ok(MapStepOp::Add),
         MapOp::Sub => Ok(MapStepOp::Sub),
         MapOp::Mul => Ok(MapStepOp::Mul),
@@ -319,6 +354,19 @@ fn map_step_op(op: MapOp, unsupported_why: &'static str) -> Result<MapStepOp, De
         MapOp::Exp2 => Ok(MapStepOp::Exp2),
         MapOp::ReluMul => Ok(MapStepOp::ReluMul),
         MapOp::Zero => Ok(MapStepOp::Zero),
+        MapOp::Neg => Ok(MapStepOp::Neg),
+        MapOp::Abs => Ok(MapStepOp::Abs),
+        MapOp::Exp => Ok(MapStepOp::Exp),
+        MapOp::Log => Ok(MapStepOp::Log),
+        MapOp::Log2 => Ok(MapStepOp::Log2),
+        MapOp::Sqrt => Ok(MapStepOp::Sqrt),
+        MapOp::Rsqrt => Ok(MapStepOp::Rsqrt),
+        MapOp::Recip => Ok(MapStepOp::Recip),
+        MapOp::Tanh => Ok(MapStepOp::Tanh),
+        MapOp::Sigmoid => Ok(MapStepOp::Sigmoid),
+        MapOp::Min => Ok(MapStepOp::Min),
+        MapOp::Max => Ok(MapStepOp::Max),
+        MapOp::ConstF32(bits) => Ok(MapStepOp::ConstF32(bits)),
         _ => Err(Decline::Unserved {
             why: unsupported_why,
         }),

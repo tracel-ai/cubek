@@ -302,7 +302,7 @@ impl<'a> RegionEpilogueExtractor<'a> {
             compiler.steps,
             compiler.step_count,
             target,
-            false,
+            0,
             TOO_MANY_EPILOGUE_STEPS,
             UNSUPPORTED_EPILOGUE_OP,
         )?;

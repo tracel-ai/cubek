@@ -128,7 +128,7 @@ pub fn plane_composition_kernel<
                 run_plane_row_dot::<EA, O::Served<E>>(operands, &served, &partitioning);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
-                run_plane_row_reduce::<O::Served<E>>(
+                run_plane_row_reduce::<E, O::Served<E>>(
                     operands,
                     &served,
                     &aux0,
@@ -340,7 +340,7 @@ fn apply_plane_epilogue<EO: Float>(
 }
 
 #[cube]
-fn run_plane_row_reduce<S: ServedDestination>(
+fn run_plane_row_reduce<E: Numeric, S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     side_out: &ComptimeOption<Tile>,
@@ -349,26 +349,27 @@ fn run_plane_row_reduce<S: ServedDestination>(
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
     let program = microkernel.program();
-    let define!(EF) = operands.input0_element();
+    let define!(EI) = operands.input0_element();
+    let define!(EO) = elem_type_of::<E>();
     let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
     let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
-    let scalar0 = operands.optional_f32_scalar();
+    let scalars = operands.f32_scalar_sequence(program.scalar_count);
     let dim_count = comptime!(x.space().extent(D));
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         let x1_plane = window_optional(&x1, &plane);
-        let aux_plane = window_optional(&aux, &plane);
+        let aux_plane = aux.window(&plane);
         let side_plane = window_optional(side_out, &plane);
-        microkernel.runtime().row_reduce::<EF>(
+        microkernel.runtime().row_reduce::<EI, EO>(
             &x.at(&plane),
             &x1_plane,
             &aux_plane,
             &mut row_out,
             &side_plane,
             amax,
-            scalar0,
+            &scalars,
             dim_count,
         );
     }

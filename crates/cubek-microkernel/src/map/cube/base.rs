@@ -1,6 +1,6 @@
 use super::CubeMapMicrokernelSettings;
 use super::microkernel::cube_map_microkernel;
-use crate::map::{MapProgram, MapTileOperand, MapWorkItem};
+use crate::map::{MapInputTiles, MapProgram, MapTileOperand, MapWorkItem};
 use crate::row_store::{CubeStage, RunShare};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Vectorization;
@@ -20,9 +20,9 @@ use cubek_std::microkernel::{
 ///
 /// - The launch cube arranges groups of [`unit_count`](Self::unit_count) units along `x` and
 ///   groups along `y`.
-/// - Input slots `in0..in3` passed to [`map`](Self::map) are `ComptimeOption::Some` if and only if
-///   their index lies in `0..self.program().distinct_operand_count()`.
-/// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
+/// - Input slots in [`MapInputTiles`] passed to [`map`](Self::map) are `ComptimeOption::Some` for
+///   every index in `0..self.program().distinct_operand_count()`.
+/// - `scalars` holds at least `self.program().scalar_count` runtime `f32` values.
 ///
 /// # Guarantees
 ///
@@ -66,44 +66,40 @@ impl CubeMapMicrokernel {
 
 #[cube]
 impl CubeMapMicrokernel {
-    /// Evaluates [`program`](Self::program) over `cube`'s runs, reading active tiles from
-    /// `(in0, in1, in2, in3)` and optional `scalar0`, and writing `out` through one
-    /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
+    /// Evaluates [`program`](Self::program) over `cube`'s runs, reading active `EI` tiles from
+    /// `inputs` and runtime `scalars`, evaluating in `f32`, and writing `EO` into `out` through
+    /// one [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
     ///
     /// # Assumptions
     ///
     /// - Every present input tile (and `out` under [`CubeStage::Direct`]) binds at one shared
     ///   vector width dividing [`run_element_count`](Self::run_element_count).
     /// - Every unit of the cube calls this once in uniform control flow.
-    #[allow(clippy::too_many_arguments)]
-    pub fn map<E: Float>(
+    pub fn map<EI: Float, EO: Float>(
         &self,
         cube: &Region,
-        in0: &ComptimeOption<Tile>,
-        in1: &ComptimeOption<Tile>,
-        in2: &ComptimeOption<Tile>,
-        in3: &ComptimeOption<Tile>,
+        inputs: &MapInputTiles,
         out: &Tile,
-        scalar0: ComptimeOption<f32>,
+        scalars: &Sequence<f32>,
         #[comptime] stage: CubeStage,
     ) {
         let share = comptime!(RunShare {
             elements: self.run_element_count,
             units: self.unit_count,
         });
-        let program = comptime!(self.program);
+        let program = self.program;
         #[comptime]
-        match in0 {
+        match &inputs.in0 {
             ComptimeOption::Some(first) => {
                 let size!(N) = first.vector_size();
-                cube_map_microkernel::<E, N>(
-                    cube, in0, in1, in2, in3, out, scalar0, share, program, stage,
+                cube_map_microkernel::<EI, EO, N>(
+                    cube, inputs, out, scalars, share, program, stage,
                 );
             }
             ComptimeOption::None => {
                 let size!(N) = out.vector_size();
-                cube_map_microkernel::<E, N>(
-                    cube, in0, in1, in2, in3, out, scalar0, share, program, stage,
+                cube_map_microkernel::<EI, EO, N>(
+                    cube, inputs, out, scalars, share, program, stage,
                 );
             }
         }
@@ -126,8 +122,7 @@ impl Microkernel for CubeMapMicrokernel {
     type Operand = MapTileOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str =
-        "none: the cube's runs ask nothing of the device, so every device runs one";
+    const DECLINE: &'static str = "the cube map microkernel requires a MapProgram with valid operand, step, and scalar bounds";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::TARGETS.into()
@@ -138,7 +133,7 @@ impl Microkernel for CubeMapMicrokernel {
         item: &MapWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        core::iter::once(pick_candidate(hw, item, settings))
+        pick_candidate(hw, item, settings).into_iter()
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MapTileOperand>) {
@@ -161,7 +156,10 @@ fn pick_candidate(
     hw: &Hardware,
     item: &MapWorkItem,
     settings: &CubeMapMicrokernelSettings,
-) -> CubeMapMicrokernel {
+) -> Option<CubeMapMicrokernel> {
+    if !item.program.has_valid_bounds() {
+        return None;
+    }
     let (width, row_lines) = (item.lane_count, item.lines());
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let units = RunShare::units_within(settings.unit_count.get().min(max_units));
@@ -175,11 +173,11 @@ fn pick_candidate(
         true => row_lines,
         false => divisor,
     };
-    CubeMapMicrokernel {
+    Some(CubeMapMicrokernel {
         run_element_count: run_lines * width,
         unit_count: units.min(RunShare::units_within(run_lines)),
         program: item.program,
-    }
+    })
 }
 
 fn require_vectorization(
@@ -212,6 +210,7 @@ mod tests {
     use core::num::NonZeroUsize;
     use cubecl::ir::FloatKind;
     use cubecl::tile::Dimension;
+    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -245,7 +244,7 @@ mod tests {
             step_count: 2,
             steps,
             output_step_index: 1,
-            has_scalar_input: false,
+            scalar_count: 0,
         }
     }
 
@@ -308,6 +307,31 @@ mod tests {
         assert!(
             cube.run_element_count()
                 .is_multiple_of(store.cube_run_step_of_row(item.dim_count))
+        );
+    }
+
+    #[test]
+    fn declines_program_with_invalid_bounds() {
+        let invalid = MapProgram {
+            step_count: 0,
+            ..gated_program()
+        };
+        let item = MapWorkItem {
+            program: invalid,
+            element: F32,
+            dim_count: 128,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        assert_eq!(
+            CubeMapMicrokernel::best(
+                &devices::strix_halo(),
+                &item,
+                &CubeMapMicrokernelSettings::DEFAULT,
+            ),
+            Err(Decline::Unserved {
+                why: CubeMapMicrokernel::DECLINE,
+            })
         );
     }
 }
