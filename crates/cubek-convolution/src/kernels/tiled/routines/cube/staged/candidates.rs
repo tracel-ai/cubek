@@ -57,6 +57,20 @@ const fn tall_fragments(columns: usize) -> PlaneFragmentMatmulMicrokernelSetting
     PlaneFragmentMatmulMicrokernelSettings::grid(WIDE_FRAGMENT_COUNT, columns, 1)
 }
 
+/// One fragment down the rows by the base's along the columns, and one alone.
+const SHORTEST_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
+    PlaneFragmentMatmulMicrokernelSettings::grid(
+        FEWEST_ROW_FRAGMENT_COUNT,
+        BASE_FRAGMENTS.along_n.get(),
+        1,
+    );
+/// The smallest box a plane holds, of a gradient too small for several.
+const ONE_FRAGMENT: PlaneFragmentMatmulMicrokernelSettings =
+    PlaneFragmentMatmulMicrokernelSettings::grid(1, 1, 1);
+
+/// Planes across the taps of a weight gradient whose channels are too few to fill a cube.
+const PLANES_ACROSS_TAPS: usize = 2;
+
 /// Instruction steps of a middling stage: a longer stage of wide boxes can take so much shared
 /// memory that a processor holds only one cube.
 const MIDDLING_STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
@@ -127,6 +141,28 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
             }
         }
         list
+    }
+
+    /// The settings measured fastest for some weight gradient cut into parts, those the device
+    /// holds of its largest instruction: the flattened base, its shortest boxes, [`WIDE_FRAGMENTS`]
+    /// with middling stages, and two planes across the taps for the smallest gradients.
+    pub fn list_of_parts(&self) -> Vec<CubeStagedConvSettings> {
+        let Some(largest) = self.instruction_shapes().next() else {
+            return Vec::new();
+        };
+        let boxed = |fragments| {
+            CubeStagedConvSettings::new(largest.row_cells, fragments, BASE_PLANES).flattened()
+        };
+        let across = CubeStagedConvSettings::new(largest.row_cells, ONE_FRAGMENT, ONE_PLANE);
+        [
+            boxed(BASE_FRAGMENTS),
+            boxed(SHORTEST_FRAGMENTS),
+            Self::narrow(&largest, WIDE_FRAGMENTS, BASE_PLANES),
+            across.across(PLANES_ACROSS_TAPS),
+        ]
+        .into_iter()
+        .filter(|settings| self.fits(&largest, settings))
+        .collect()
     }
 }
 

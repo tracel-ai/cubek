@@ -6,11 +6,51 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
 use cubek_microkernel::matmul::MatmulOperand;
 
-/// Refuses a tiled `tensor`: a rewrite of its axes by shape and strides alone reads a plain layout.
-fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
-    match tensor.tiling.is_tiled() {
-        true => Err(ConvDecline::PermutedTiled.into()),
-        false => Ok(()),
+/// One axis of a plain tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Axis {
+    pub extent: usize,
+    pub stride: usize,
+}
+
+impl Axis {
+    /// `tensor` with its axes rewritten by `rewrite`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvDecline::PermutedTiled`], where `tensor` is tiled: its shape and strides alone do not
+    /// state its axes.
+    pub fn rewrite(
+        mut tensor: TensorBinding,
+        rewrite: impl FnOnce(&mut Vec<Axis>),
+    ) -> Result<TensorBinding, Decline> {
+        if tensor.tiling.is_tiled() {
+            return Err(ConvDecline::PermutedTiled.into());
+        }
+        let mut axes: Vec<_> = (tensor.shape.iter())
+            .zip(tensor.strides.iter())
+            .map(|(&extent, &stride)| Self { extent, stride })
+            .collect();
+        rewrite(&mut axes);
+        let (shape, strides): (Vec<_>, Vec<_>) =
+            axes.iter().map(|axis| (axis.extent, axis.stride)).unzip();
+        tensor.shape = Shape::from(shape);
+        tensor.strides = Strides::new(&strides);
+        Ok(tensor)
+    }
+
+    /// This axis cut into `count` groups: the groups' axis, then one group's.
+    ///
+    /// # Assumptions
+    ///
+    /// `count` divides the extent.
+    pub fn cut(self, count: usize) -> [Self; 2] {
+        let extent = self.extent / count;
+        let groups = Self {
+            extent: count,
+            stride: self.stride * extent,
+        };
+        [groups, Self { extent, ..self }]
     }
 }
 
@@ -26,25 +66,19 @@ fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
 /// [`ConvDecline::PermutedTiled`], where `grouping` is grouped and `tensor` is tiled.
 pub fn split_channels(
     axis: ChannelAxis,
-    mut tensor: TensorBinding,
+    tensor: TensorBinding,
     grouping: ConvGrouping,
 ) -> Result<TensorBinding, Decline> {
     let ConvGrouping::Grouped(groups) = grouping else {
         return Ok(tensor);
     };
-    refuse_tiled(&tensor)?;
     let axis = match axis {
         ChannelAxis::First => 0,
         ChannelAxis::Last => tensor.shape.len() - 1,
     };
-    let (extent, stride) = (tensor.shape[axis], tensor.strides[axis]);
-    let per_group = extent / groups;
-    let (mut shape, mut strides) = (tensor.shape.to_vec(), tensor.strides.to_vec());
-    shape.splice(axis..=axis, [groups, per_group]);
-    strides.splice(axis..=axis, [stride * per_group, stride]);
-    tensor.shape = Shape::from(shape);
-    tensor.strides = Strides::new(&strides);
-    Ok(tensor)
+    Axis::rewrite(tensor, |axes| {
+        axes.splice(axis..=axis, axes[axis].cut(groups));
+    })
 }
 
 /// `tensor` with its dims listed in the order of `order`.
@@ -54,7 +88,7 @@ pub fn split_channels(
 /// [`ConvDecline::PermutedTiled`], where the dims move and `tensor` is tiled.
 fn permute(
     order: ViewOrder,
-    mut tensor: TensorBinding,
+    tensor: TensorBinding,
     spatial_dims: SpatialDimCount,
     grouping: ConvGrouping,
 ) -> Result<TensorBinding, Decline> {
@@ -62,10 +96,9 @@ fn permute(
     if buffer_dims.iter().copied().eq(0..tensor.shape.len()) {
         return Ok(tensor);
     }
-    refuse_tiled(&tensor)?;
-    tensor.shape = Shape::from(order.view(spatial_dims, grouping, &tensor.shape));
-    tensor.strides = Strides::new(&order.view(spatial_dims, grouping, &tensor.strides));
-    Ok(tensor)
+    Axis::rewrite(tensor, |axes| {
+        *axes = order.view(spatial_dims, grouping, axes);
+    })
 }
 
 /// `tensor`, the `operand` of the operation in its own layout, with its channels split by group
@@ -92,7 +125,7 @@ pub fn rhs_view(roles: &ConvRoles, rhs: TensorBinding) -> Result<TensorBinding, 
 }
 
 /// `out`, a tensor of the operation's output in its own layout, with its dims listed in the order
-/// of [`ConvRoles::free`].
+/// of [`ConvRoles::out`].
 ///
 /// # Errors
 ///

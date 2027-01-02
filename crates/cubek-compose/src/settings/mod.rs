@@ -1,7 +1,7 @@
 //! Scope-prefixed tunable settings: [`UnitCompositionSettings`], [`UnitContractSettings`],
 //! [`PlaneCompositionSettings`], [`PlaneContractSettings`], [`PlaneShuffleContractSettings`],
 //! [`PlaneTileCastSettings`], [`OnlineSoftmaxMergeSettings`], [`RowDotSettings`],
-//! [`PlaneCopyCastSettings`], [`CubeCompositionSettings`], [`CubeContractSettings`],
+//! [`PlaneCopyCastSettings`], [`CubeCompositionSettings`], [`CubeWindowedContractSettings`],
 //! [`CubeFillEngineKind`], [`CubeTiledStoreKind`], [`CubeShuffleStoreKind`],
 //! [`CubeTiledContractSettings`], [`CubeRowReduceMode`], [`CubeTopKMethod`],
 //! [`HypercubeCompositionSettings`], [`HypercubeReduceMode`], [`HypercubeTiledContractSettings`],
@@ -20,6 +20,7 @@ mod unit;
 pub use cube::{
     CubeCompositionSettings, CubeContractSettings, CubeFillEngineKind, CubeRowReduceMode,
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
+    CubeWindowedContractSettings,
 };
 pub use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,

@@ -1,4 +1,6 @@
-use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
+use crate::kernels::tiled::{
+    ConvLauncher, ConvTensors, CubeStagedConvSettings, CubeUnitsConvSettings,
+};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::CubeOrder;
@@ -9,14 +11,19 @@ use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_std::Hardware;
 
 /// The routines a caller names, each at a setting or at the first of its own that serves. None
-/// measures: a caller that does races every
-/// [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate) the device lists.
+/// measures: a caller that does races what the device lists, every
+/// [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate),
+/// [`CubeUnitsConvSettings`] and [`SplitWeightGrad`](crate::kernels::tiled::SplitWeightGrad).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConvRoutineKind {
     /// `CubeStagedConvRoutine` at the setting named, or at the first of its unflattened settings
     /// that serves the convolution where none is: a flattened setting declines
     /// `FlattenElsewhere` there, so it is never chosen.
     CubeStaged(Option<CubeStagedConvSettings>),
+    /// The units' registers out of shared memory, at the setting named or at the first of its own
+    /// that serves the convolution, the batch and the output positions flattened where they can
+    /// be.
+    CubeUnits(Option<CubeUnitsConvSettings>),
     /// `PlaneWindowConvRoutine` at the first of its settings that serves the convolution.
     PlaneWindow,
 }
@@ -26,6 +33,8 @@ impl core::fmt::Display for ConvRoutineKind {
         match self {
             Self::CubeStaged(None) => write!(f, "cube_staged"),
             Self::CubeStaged(Some(settings)) => write!(f, "cube_staged_{settings}"),
+            Self::CubeUnits(None) => write!(f, "cube_units"),
+            Self::CubeUnits(Some(settings)) => write!(f, "cube_units_{settings}"),
             Self::PlaneWindow => write!(f, "plane_window"),
         }
     }

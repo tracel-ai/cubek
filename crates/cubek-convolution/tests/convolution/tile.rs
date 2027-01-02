@@ -11,7 +11,7 @@ use cubek_convolution::components::ConvSetupError;
 use cubek_convolution::eval::benchmarks::settings;
 use cubek_convolution::kernels::tiled::{
     ConvDecline, ConvRoutineKind, CubeStagedConvCandidate, CubeStagedConvSettings,
-    CubeStagedConvTuneKey,
+    CubeStagedConvTuneKey, CubeUnitsConvSettings, SplitWeightGrad,
 };
 use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
@@ -719,6 +719,176 @@ mod plane_window {
         conv_3d_stride_2: conv32(2, (16, 12), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
         conv_3d_asymmetric: conv32(2, (16, 12), [7, 9, 7], [3, 3, 3], ASYMMETRIC_STRIDE_1_3D);
     }
+}
+
+/// The units' registers out of shared memory, in `f32`.
+mod cube_units {
+    use super::*;
+
+    /// The first setting that serves.
+    fn first_served() -> Strategy {
+        Strategy::Tile(ConvRoutineKind::CubeUnits(None))
+    }
+
+    /// A row of a table: the first setting that serves, which every device has.
+    macro_rules! units {
+        ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
+            mod $table {
+                use super::*;
+
+                $(#[test]
+                fn $name() {
+                    let scope = Convolves::new(ByStrategy(first_served()), Declines::Never);
+                    scope.check([ConvCase { conv: $conv, pass: Pass::$pass }]);
+                })*
+            }
+        };
+    }
+
+    units! {
+        forward, Forward;
+        same_3x3: conv32(2, (64, 32), [9, 9], [3, 3], SAME);
+        stride_2: conv32(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        overhanging_channels_and_filters: conv32(2, (13, 10), [9, 9], [3, 3], SAME);
+        channels_3: conv32(2, (3, 16), [12, 12], [7, 7], window([2, 2], [3, 3], [1, 1]));
+        groups_4: conv32(2, (64, 64), [9, 9], [3, 3], SAME).groups(4);
+        conv_1d_overhanging: conv32(2, (64, 32), [57], [3], SAME_1D);
+        conv_3d_asymmetric: conv32(2, (16, 12), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    units! {
+        forward_bias, Forward;
+        same_3x3: conv32(2, (64, 32), [9, 9], [3, 3], SAME).with_bias();
+        overhanging_filters: conv32(2, (64, 10), [9, 9], [3, 3], SAME).with_bias();
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst).with_bias();
+        groups_4: conv32(2, (64, 64), [9, 9], [3, 3], SAME).groups(4).with_bias();
+    }
+
+    units! {
+        weight_grad, BackwardWeight;
+        same_3x3: conv32(2, (64, 32), [6, 12], [3, 3], SAME);
+        stride_2: conv32(2, (32, 32), [7, 21], [3, 3], STRIDE_2);
+        overhanging_channels_and_filters: conv32(2, (40, 12), [9, 11], [5, 3], window([1, 1], [2, 1], [1, 1]));
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        conv_1d_overhanging: conv32(2, (64, 32), [57], [3], SAME_1D);
+        conv_3d_asymmetric: conv32(2, (16, 12), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    units! {
+        data_grad, BackwardData;
+        same_3x3: conv32(2, (64, 32), [6, 12], [3, 3], SAME);
+        stride_2_3x3_odd: conv32(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        overhanging_channels_and_filters: conv32(2, (40, 12), [9, 11], [3, 3], SAME);
+        conv_1d_overhanging: conv32(2, (64, 32), [57], [3], SAME_1D);
+        conv_3d_stride_2: conv32(2, (16, 12), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
+    }
+
+    /// Every setting the device lists, over boxes the output does not fill.
+    fn every_listed_setting(pass: Pass) {
+        let settings = CubeUnitsConvSettings::list(&Hardware::from_client(&client()));
+        let strategies = (settings.into_iter())
+            .map(|settings| Strategy::Tile(ConvRoutineKind::CubeUnits(Some(settings))));
+        let conv = conv32(2, (20, 24), [9, 11], [3, 3], SAME);
+        check_every(strategies, ConvCase { conv, pass });
+    }
+
+    #[test]
+    fn every_listed_setting_matches_the_forward() {
+        every_listed_setting(Forward);
+    }
+
+    #[test]
+    fn every_listed_setting_matches_the_weight_grad() {
+        every_listed_setting(BackwardWeight);
+    }
+
+    #[test]
+    fn every_listed_setting_matches_the_data_grad() {
+        every_listed_setting(BackwardData);
+    }
+}
+
+/// Weight gradients cut along the batch, each part contracted on its own and all of them summed.
+mod split_weight_grad {
+    use super::*;
+    use core::num::NonZeroUsize;
+
+    /// Holds the gradient of `conv` in parts of 16 positions or more, contracted by `routine`, to
+    /// the reference.
+    fn check<const N: usize>(routine: ConvRoutineKind, declines: Declines, conv: Conv<N>) {
+        let split = SplitWeightGrad {
+            routine,
+            part_position_count: NonZeroUsize::new(16).unwrap(),
+        };
+        let scope = Convolves::new(ByStrategy(Strategy::SplitTile(split)), declines);
+        scope.check([ConvCase {
+            conv,
+            pass: BackwardWeight,
+        }]);
+    }
+
+    macro_rules! split {
+        ($($name:ident: $conv:expr;)*) => {
+            $(#[test]
+            fn $name() {
+                check(ConvRoutineKind::CubeUnits(None), Declines::Never, $conv);
+            })*
+        };
+    }
+
+    split! {
+        a_batch_of_8: conv32(8, (64, 32), [6, 12], [3, 3], SAME);
+        a_batch_the_parts_divide_in_two: conv32(6, (32, 32), [7, 21], [3, 3], STRIDE_2);
+        few_channels_of_a_wide_filter: conv32(4, (3, 32), [12, 14], [7, 7], window([2, 2], [3, 3], [1, 1]));
+        few_channels_of_a_small_filter: conv32(4, (16, 32), [12, 14], [3, 3], SAME);
+        a_batch_of_1_whole: conv32(1, (32, 16), [9, 9], [3, 3], SAME);
+        overhanging_channels_and_filters: conv32(4, (13, 10), [9, 11], [5, 3], window([1, 1], [2, 1], [1, 1]));
+        channels_first: conv32(4, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped_rows: conv32(4, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        groups_whole: conv32(4, (64, 64), [9, 9], [3, 3], SAME).groups(4);
+        conv_1d: conv32(4, (64, 32), [57], [3], SAME_1D);
+        conv_3d_asymmetric: conv32(4, (16, 12), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    /// Half precision inputs, whose parts are summed in `f32`, of enough positions to be cut and
+    /// of channels that fill the widest lines.
+    #[test]
+    fn every_listed_split_matches_in_half_precision() {
+        let splits = SplitWeightGrad::list(&Hardware::from_client(&client()));
+        let conv = conv(8, (64, 32), [16, 18], [3, 3], SAME).values(Values::SixtyFourths);
+        let case = ConvCase {
+            conv,
+            pass: BackwardWeight,
+        };
+        check_every(splits.into_iter().map(Strategy::SplitTile), case);
+    }
+
+    #[test]
+    fn half_precision_on_a_matrix_instruction() {
+        let conv = conv(8, (64, 32), [6, 12], [3, 3], SAME);
+        check(
+            ConvRoutineKind::CubeStaged(None),
+            Declines::AsItStates,
+            conv,
+        );
+    }
+}
+
+/// Holds `case` to the reference through each of `strategies` that serves it, one at least.
+fn check_every<const N: usize>(strategies: impl Iterator<Item = Strategy>, case: ConvCase<N>) {
+    let client = client();
+    let served = strategies
+        .filter(|strategy| {
+            let scope = Convolves::new(ByStrategy(strategy.clone()), Declines::AsItStates);
+            let attempt = scope.attempt(&client, &case);
+            attempt.map(|outcome| outcome.enforce()).is_ok()
+        })
+        .count();
+    assert!(served > 0, "no listed strategy serves the convolution");
 }
 
 fn client() -> Client {

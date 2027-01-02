@@ -1,10 +1,11 @@
 //! The tensors that name no convolution the tiled kernels compute, refused before any kernel
 //! runs: each case states the operation, its shapes and window, and the [`ConvDecline`] it earns.
 
-use super::ConvTensors;
+use super::{BatchParts, ConvTensors};
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{ChannelAxis, ConvDecline, ConvGrouping, SpatialDim};
 use crate::launch::SpatialWindow;
+use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::std::tensor::TensorHandle;
@@ -327,4 +328,45 @@ fn the_channel_axis_splits_by_shape_and_strides() {
     let split = super::axes::split_channels(ChannelAxis::First, weight, grouping).expect("untiled");
     assert_eq!(split.shape.to_vec(), [4, 8, 3, 3, 16]);
     assert_eq!(split.strides.to_vec(), [f * 8, f, kh, kw, c]);
+}
+
+/// The parts the weight gradient of 8 maps of 16 by 16 is cut into, its operands of `element`, at
+/// `position_count` output positions a part.
+fn parts_of(element: ElemType, position_count: usize) -> Option<BatchParts> {
+    let client = cubecl::test_device().client();
+    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: element,
+        rhs: element,
+        out: element,
+    });
+    let dense = |shape: [usize; 4]| TensorHandle::empty(&client, shape, element).binding();
+    let tensors = ConvTensors::backward_weight(
+        &client,
+        InputBinding::new(dense([8, 16, 16, 4]), element),
+        InputBinding::new(dense([8, 16, 16, 6]), element),
+        dense([6, 3, 3, 4]),
+        &SAME,
+        dtypes,
+    )
+    .expect("a dense weight gradient is served");
+    BatchParts::of(
+        &tensors,
+        NonZeroUsize::new(position_count).expect("a part holds positions"),
+    )
+}
+
+/// 8 maps of 256 positions are 4 parts of 512, each a group writing an `f32` gradient.
+#[test]
+fn a_weight_gradient_is_cut_into_groups_writing_f32() {
+    let parts = parts_of(F16, 512).expect("the batch is cut");
+    let problem = parts.tensors().problem();
+    assert_eq!(problem.operation, ConvolutionOperation::BackwardWeight);
+    assert_eq!(problem.group_count, 4);
+    assert_eq!(problem.elements.out, F32);
+}
+
+#[test]
+fn a_weight_gradient_of_one_part_or_wider_than_f32_is_not_cut() {
+    assert!(parts_of(F16, 2048).is_none());
+    assert!(parts_of(ElemType::Float(FloatKind::F64), 512).is_none());
 }

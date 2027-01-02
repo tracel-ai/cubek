@@ -31,7 +31,7 @@ use cubek_microkernel::map::unit::{
 };
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
-    CubeStagedRegistersMatmulResolved,
+    CubeStagedRegistersMatmulResolved, CubeUnitsMatmulMicrokernel,
 };
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::{
@@ -69,6 +69,18 @@ pub struct CubeStagedContractNode {
     /// Resolved cube-staged matmul walk.
     pub walk: CubeStagedMatmulResolved,
     /// Post-contraction epilogue applied after draining the accumulator.
+    pub epilogue: ContractEpilogue,
+    /// Dimensions spanned by the procedural bias broadcast tile when bias is present.
+    /// Arrival Usage.
+    pub bias_dims: Vec<Dimension>,
+}
+
+/// Cube-scope contraction payload whose units contract in registers out of shared stages.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeUnitsContractNode {
+    /// The microkernel every unit of a cube runs.
+    pub microkernel: CubeUnitsMatmulMicrokernel,
+    /// Post-contraction epilogue applied after the units drain.
     pub epilogue: ContractEpilogue,
     /// Dimensions spanned by the procedural bias broadcast tile when bias is present.
     /// Arrival Usage.
@@ -390,6 +402,8 @@ pub enum ContractMicrokernel {
     CubeStagedInteger(CubeStagedIntegerMatmulResolved),
     /// Cube-scope staged contraction carrying a fused post-contraction epilogue.
     CubeStagedEpilogue(Box<CubeStagedContractNode>),
+    /// Cube-scope contraction in the units' registers out of shared stages.
+    CubeUnits(Box<CubeUnitsContractNode>),
     /// Cube-scope contraction draining a whole shared-memory region into a fused region epilogue.
     CubeRegionContract(Box<CubeRegionContractNode>),
     /// Plane-scope windowed contraction over gathered operands with optional bias epilogue.

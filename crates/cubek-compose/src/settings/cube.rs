@@ -1,6 +1,6 @@
 //! Cube-scope composition settings ([`CubeCompositionSettings`]), row-reduction mode
 //! ([`CubeRowReduceMode`]), top-`k` selection method ([`CubeTopKMethod`]), windowed contraction
-//! knobs ([`CubeContractSettings`]), and tiled contraction knobs ([`CubeTiledContractSettings`],
+//! knobs ([`CubeWindowedContractSettings`]), and tiled contraction knobs ([`CubeTiledContractSettings`],
 //! [`CubeFillEngineKind`], [`CubeTiledStoreKind`], [`CubeShuffleStoreKind`]).
 
 use core::num::NonZeroUsize;
@@ -9,6 +9,7 @@ use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernelSettings, CubeStagedIntegerMatmulMicrokernelSettings,
     CubeStagedMatmulMicrokernelSettings, CubeStagedRegistersMatmulMicrokernelSettings,
+    CubeUnitsMatmulMicrokernelSettings,
 };
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
@@ -91,6 +92,15 @@ pub struct CubeContractSettings {
     pub flatten_spatial: bool,
 }
 
+/// Tunable knobs for a cube-scope windowed contraction launch, by what contracts its stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeWindowedContractSettings {
+    /// The device's matrix instruction.
+    Staged(CubeContractSettings),
+    /// The units' registers, for elements the device has no matrix instruction for.
+    Units(CubeUnitsMatmulMicrokernelSettings),
+}
+
 /// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, staged for registers,
 /// or shuffle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,8 +178,9 @@ pub struct CubeCompositionSettings {
     pub top_k_order: TopKOrder,
     /// Total ordering convention applied to IEEE floating-point NaN inputs in radix top-`k`.
     pub top_k_nan_order: NanOrder,
-    /// Contraction layout settings for cube-staged windowed contractions, when applicable.
-    pub contract: Option<CubeContractSettings>,
+    /// Contraction layout settings for cube-scope windowed contractions; the device's default on
+    /// its matrix instruction when `None`.
+    pub contract: Option<CubeWindowedContractSettings>,
     /// Contraction layout settings for cube-scope tiled contractions (staged, WGMMA, or shuffle),
     /// when applicable.
     pub tiled_contract: Option<CubeTiledContractSettings>,

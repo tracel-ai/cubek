@@ -15,12 +15,12 @@ mod validator;
 pub use ir::{
     ContractMicrokernel, CubeDualContractGradKind, CubeDualContractGradNode, CubeDualContractKind,
     CubeDualContractNode, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
-    CubeWindowContractNode, DomainTransformMicrokernel, HypercubeDualContractGradNode,
-    HypercubeDualContractKind, HypercubeDualContractNode, HypercubeShuffleContractNode,
-    MapMicrokernel, MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind,
-    PlaneDualContractGradKind, PlaneDualContractGradNode, PlaneWindowContractNode,
-    ReduceMicrokernel, RegionEpilogue, UnitDualContractGradKind, UnitDualContractGradNode,
-    UnitDualContractNode,
+    CubeUnitsContractNode, CubeWindowContractNode, DomainTransformMicrokernel,
+    HypercubeDualContractGradNode, HypercubeDualContractKind, HypercubeDualContractNode,
+    HypercubeShuffleContractNode, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
+    Nvfp4OutputLayoutKind, PlaneDualContractGradKind, PlaneDualContractGradNode,
+    PlaneWindowContractNode, ReduceMicrokernel, RegionEpilogue, UnitDualContractGradKind,
+    UnitDualContractGradNode, UnitDualContractNode,
 };
 pub use node::{ContractProblemRef, ProblemCompositionParts, ProblemNode, ReduceProblemRef};
 pub use stage::StageProblem;

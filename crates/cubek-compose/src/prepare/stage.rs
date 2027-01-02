@@ -19,7 +19,8 @@ use crate::planning::StagePlan;
 use crate::prepare::contract::{
     ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
     CubeStagedIntegerContractPreparer, CubeStagedRegistersContractPreparer,
-    HypercubeContractPreparer, PlaneContractPreparer, TiledContractSpecs, UnitContractPreparer,
+    CubeUnitsContractPreparer, HypercubeContractPreparer, PlaneContractPreparer,
+    TiledContractSpecs, UnitContractPreparer,
 };
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
 use crate::prepare::dual_contract::{DualContractPreparer, DualContractSpecs};
@@ -37,8 +38,8 @@ use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
 use crate::settings::{
     CubeCompositionSettings, CubeTiledContractSettings, CubeTopKMethod,
-    HypercubeCompositionSettings, PlaneCompositionSettings, PlaneStageSettings, ScopeSettings,
-    UnitCompositionSettings,
+    CubeWindowedContractSettings, HypercubeCompositionSettings, PlaneCompositionSettings,
+    PlaneStageSettings, ScopeSettings, UnitCompositionSettings,
 };
 
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
@@ -460,11 +461,11 @@ impl StagePreparer {
                 )
             }
             (StageKind::Contract(specs), ScopeSettings::Cube(cube)) => {
-                ContractPreparer::prepare_cube(
+                prepare_cube_windowed_contract(
                     hw,
                     stage,
                     &specs,
-                    cube,
+                    cube.contract.as_ref(),
                     effective_contract,
                     include_estimate,
                 )
@@ -685,6 +686,33 @@ fn prepare_plane_selection(
         });
     }
     ReducePreparer::prepare_plane(hw, stage, plane, contract, include_estimate)
+}
+
+fn prepare_cube_windowed_contract(
+    hw: &Hardware,
+    stage: &StagePlan,
+    specs: &ContractSpecs,
+    settings: Option<&CubeWindowedContractSettings>,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    let staged = |settings| {
+        ContractPreparer::prepare_cube(hw, stage, specs, settings, contract, include_estimate)
+    };
+    match settings {
+        Some(CubeWindowedContractSettings::Units(microkernel)) => {
+            CubeUnitsContractPreparer::prepare(
+                hw,
+                stage,
+                specs,
+                microkernel,
+                contract,
+                include_estimate,
+            )
+        }
+        Some(CubeWindowedContractSettings::Staged(settings)) => staged(Some(settings)),
+        None => staged(None),
+    }
 }
 
 fn prepare_cube_tiled_contract(

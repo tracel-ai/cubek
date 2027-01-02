@@ -636,16 +636,17 @@ mod tests {
         use crate::settings::{
             CubeContractSettings, CubeFillEngineKind, CubeShuffleStoreKind,
             CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
-            HypercubeCompositionSettings, HypercubeTiledContractSettings, PlaneContractSettings,
-            PlaneShuffleContractSettings, PlaneStageSettings, PlaneTileCastSettings,
-            UnitCompositionSettings, UnitContractSettings,
+            CubeWindowedContractSettings, HypercubeCompositionSettings,
+            HypercubeTiledContractSettings, PlaneContractSettings, PlaneShuffleContractSettings,
+            PlaneStageSettings, PlaneTileCastSettings, UnitCompositionSettings,
+            UnitContractSettings,
         };
         use core::num::NonZeroUsize;
         use cubecl::tile::space::CubeOrder;
         use cubek_microkernel::map::TranscendentalForm;
         use cubek_microkernel::matmul::cube::{
             CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
-            MatmulPlaneLayout,
+            CubeUnitsMatmulMicrokernelSettings, MatmulPlaneLayout, MatmulUnitLayout,
         };
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
@@ -712,14 +713,14 @@ mod tests {
             ..CubeCompositionSettings::DEFAULT
         });
         let c3 = ScopeSettings::Cube(CubeCompositionSettings {
-            contract: Some(CubeContractSettings {
+            contract: Some(CubeWindowedContractSettings::Staged(CubeContractSettings {
                 microkernel: CubeStagedMatmulMicrokernelSettings::DEFAULT,
                 instruction_row_count: NonZeroUsize::new(16).unwrap(),
                 across_plane_count: NonZeroUsize::MIN,
                 stage_step_count: NonZeroUsize::new(4).unwrap(),
                 vector_width_one: false,
                 flatten_spatial: false,
-            }),
+            })),
             ..CubeCompositionSettings::DEFAULT
         });
         let c4 = ScopeSettings::Cube(CubeCompositionSettings {
@@ -734,6 +735,22 @@ mod tests {
             top_k_nan_order: cubek_std::algebra::NanOrder::Lowest,
             ..CubeCompositionSettings::DEFAULT
         });
+        let units_contract = |stage_step_count| {
+            ScopeSettings::Cube(CubeCompositionSettings {
+                contract: Some(CubeWindowedContractSettings::Units(
+                    CubeUnitsMatmulMicrokernelSettings {
+                        unit: UnitRegistersMatmulMicrokernelSettings::DOUBLE_ROWS,
+                        units: MatmulUnitLayout::new(8, 4),
+                        planes: MatmulPlaneLayout::new(1, 2),
+                        stage_step_count: NonZeroUsize::new(stage_step_count).unwrap(),
+                    },
+                )),
+                ..CubeCompositionSettings::DEFAULT
+            })
+        };
+        assert_ne!(digest_of(&c0), digest_of(&units_contract(4)));
+        assert_ne!(digest_of(&c3), digest_of(&units_contract(4)));
+        assert_ne!(digest_of(&units_contract(2)), digest_of(&units_contract(4)));
         assert_ne!(digest_of(&c0), digest_of(&c1));
         assert_ne!(digest_of(&c0), digest_of(&c2));
         assert_ne!(digest_of(&c0), digest_of(&c3));

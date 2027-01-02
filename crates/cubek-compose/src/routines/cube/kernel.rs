@@ -8,7 +8,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
-use cubek_microkernel::matmul::cube::CubeShuffleMatmulResolved;
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedDrain};
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
@@ -30,8 +30,8 @@ use crate::launch::optional_atomic_u32;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
-    CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
-    ReduceMicrokernel,
+    CubeUnitsContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
+    MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
@@ -108,6 +108,15 @@ pub fn cube_composition_kernel<
             ),
             MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node)) => {
                 run_cube_staged_epilogue::<EA, E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *node,
+                    storage.clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node)) => {
+                run_cube_units::<EA, E, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -318,12 +327,45 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
 }
 
 #[cube]
+fn run_cube_units<EA: Numeric, E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] node: CubeUnitsContractNode,
+    #[comptime] storage: StageStorage,
+) {
+    let define!(EO) = elem_type_of::<E>();
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    let bias = serve_bias_tile::<EO>(operands, partitioning, node.epilogue, node.bias_dims);
+
+    for cube in partitioning {
+        node.microkernel.runtime().matmul::<EA, D>(
+            cube.walk(),
+            &input.at(&cube),
+            &rhs.at(&cube),
+            served,
+            &cube,
+            storage.clone(),
+        );
+        apply_cube_epilogue::<EO>(
+            &bias,
+            &out,
+            &cube,
+            node.epilogue,
+            CubeStagedDrain::EachPlane,
+        );
+    }
+}
+
+#[cube]
 fn apply_cube_epilogue<EO: Float>(
     bias: &ComptimeOption<Tile>,
     out: &Tile,
     cube: &Region,
     #[comptime] epilogue: ContractEpilogue,
-    #[comptime] drain: cubek_microkernel::matmul::cube::CubeStagedDrain,
+    #[comptime] drain: CubeStagedDrain,
 ) {
     #[comptime]
     match epilogue {

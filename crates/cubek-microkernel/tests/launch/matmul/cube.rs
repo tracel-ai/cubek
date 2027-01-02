@@ -7,7 +7,7 @@ use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, Sca
 use cubecl::tile::launch::{Decline, Grid, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{
-    Dimension, Launcher, Partitioning, Space, StageStorage, Tile, TileSpec, TileTensor,
+    Dimension, Launcher, Levels, Partitioning, Space, StageStorage, Tile, TileSpec, TileTensor,
     TileTensorLaunch,
 };
 use cubecl::{self as cubecl, cube};
@@ -18,8 +18,10 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolved,
     CubeStagedNeighbours, CubeStagedRegistersMatmulMicrokernel,
     CubeStagedRegistersMatmulMicrokernelSettings, CubeStagedRegistersMatmulResolution,
-    CubeStagedRegistersMatmulResolved, MatmulCubeSpace,
+    CubeStagedRegistersMatmulResolved, CubeUnitsMatmulMicrokernel,
+    CubeUnitsMatmulMicrokernelSettings, MatmulCubeSpace,
 };
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDimensions, MatmulDimensionsKind, MatmulLayout, MatmulLines,
     MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRead, MatmulRows, MatmulStage,
@@ -707,6 +709,198 @@ fn cube_staged_integer_kernel<EA: Numeric>(
             &c,
             &cube,
             storage.clone(),
+        );
+    }
+}
+
+/// How the operands of a cube units product are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CubeUnitsStorage {
+    /// Every operand row-major.
+    Rows,
+    /// The rhs in columns, the others row-major.
+    RhsInColumns,
+    /// The lhs and the output in columns, which the cube contracts transposed.
+    Transposed,
+}
+
+impl CubeUnitsStorage {
+    fn layouts(self) -> MatmulOperands<MatmulLayout> {
+        let [lhs, rhs, out] = match self {
+            Self::Rows => [MatmulLayout::Row; 3],
+            Self::RhsInColumns => [MatmulLayout::Row, MatmulLayout::Col, MatmulLayout::Row],
+            Self::Transposed => [MatmulLayout::Col, MatmulLayout::Row, MatmulLayout::Col],
+        };
+        MatmulOperands { lhs, rhs, out }
+    }
+}
+
+/// One cube units microkernel ready to launch on one cube's box, `stages` stages of `K` deep, its
+/// operands `widths` values a line. A transposed one is launched on the host's product transposed,
+/// `outᵗ = rhsᵗ · lhsᵗ`, so the host's rows are its columns.
+#[derive(Debug, Clone)]
+pub struct CubeUnitsLaunch {
+    pub elements: MatmulElements,
+    microkernel: CubeUnitsMatmulMicrokernel,
+    widths: MatmulOperands<usize>,
+    storage: CubeUnitsStorage,
+    plane_width: u32,
+    one_cube: OneCube,
+}
+
+impl CubeUnitsLaunch {
+    /// # Errors
+    ///
+    /// Why the device runs none.
+    pub fn new(
+        hw: &Hardware,
+        elements: MatmulElements,
+        settings: &CubeUnitsMatmulMicrokernelSettings,
+        storage: CubeUnitsStorage,
+        lines: Lines,
+        stages: usize,
+    ) -> Result<Self, Decline> {
+        let plane_width = hw.plane_size()?;
+        if settings.units.count() != plane_width as usize
+            || settings.planes.count() > hw.full_cube_planes()
+        {
+            return Err(Decline::Unserved {
+                why: "the device has no cube of these units",
+            });
+        }
+        let item = MatmulWorkItem {
+            layouts: storage.layouts(),
+            ..elements.work_item()
+        };
+        let unit = UnitRegistersMatmulMicrokernel::best(hw, &item, &settings.unit)?;
+        let microkernel = CubeUnitsMatmulMicrokernel::new(unit, &item);
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&mut vectorization);
+        let block = unit.block();
+        let stage_step_count = settings.stage_step_count.get();
+        let levels = Levels::leaf(&[
+            (M, block.rows.get()),
+            (N, block.columns.get()),
+            (K, block.depth.get()),
+        ])
+        .walk(&[(K, stage_step_count)])
+        .units(&[
+            (M, settings.units.along_m.get()),
+            (N, settings.units.along_n.get()),
+        ])
+        .planes(&[
+            (M, settings.planes.along_m.get()),
+            (N, settings.planes.along_n.get()),
+        ])
+        .walk_every(&[K])
+        .cubes(&[M, N])
+        .build();
+        Ok(Self {
+            elements,
+            microkernel,
+            widths: elements.widths(hw, lines, &vectorization),
+            storage,
+            plane_width,
+            one_cube: OneCube::new(levels, ComputeScope::Cube, stages * stage_step_count),
+        })
+    }
+}
+
+impl MatmulLaunch for CubeUnitsLaunch {
+    fn elements(&self) -> MatmulElements {
+        self.elements
+    }
+
+    fn lhs_layout(&self) -> MatmulLayout {
+        match self.storage {
+            CubeUnitsStorage::Transposed => MatmulLayout::Col,
+            _ => MatmulLayout::Row,
+        }
+    }
+
+    fn rhs_layout(&self) -> MatmulLayout {
+        self.storage.layouts().rhs
+    }
+
+    fn shape(&self) -> [usize; 3] {
+        let [m, n, k] = self.one_cube.shape;
+        match self.storage {
+            CubeUnitsStorage::Transposed => [n, m, k],
+            _ => [m, n, k],
+        }
+    }
+
+    fn launch(
+        &self,
+        client: &Client,
+        lhs: TensorArg,
+        rhs: TensorArg,
+        out: TensorArg,
+    ) -> Result<(), Decline> {
+        let launcher = self.one_cube.launcher(client, self.plane_width)?;
+        let [lhs, rhs, out] = match self.storage {
+            CubeUnitsStorage::Transposed => self.elements.bound_over(
+                &launcher,
+                [rhs, lhs, out],
+                MatmulOperands {
+                    lhs: &[K, M],
+                    rhs: &[K, N],
+                    out: &[N, M],
+                },
+                self.widths,
+            ),
+            _ => (self.elements).bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths),
+        };
+        // SAFETY: every operand is bound through the launcher at the problem's own extents, and
+        // the kernel indexes no buffer but through its tiles; its shared memory is its stages.
+        unsafe {
+            cube_units_kernel::launch_unchecked(
+                client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                lhs,
+                rhs,
+                out,
+                launcher.partitioning_arg(),
+                self.microkernel,
+                [self.elements.sum, self.elements.input],
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The one cube walking its box's `K` a stage at a time, each unit its block.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`.
+/// - `rhs`: float tile tensor bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "each element is defined from its operand at launch, which the kernel is compiled for"
+)]
+#[cube(launch_unchecked)]
+fn cube_units_kernel<EA: Numeric, EL: Numeric>(
+    lhs: &TileTensor<'_>,
+    rhs: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+    #[comptime] microkernel: CubeUnitsMatmulMicrokernel,
+    #[define(EA, EL)] _elements: [ElemType; 2],
+) {
+    let a = lhs.tile(&partitioning);
+    let b = rhs.tile(&partitioning);
+    let c = out.tile_mut(&partitioning);
+    for cube in &partitioning {
+        microkernel.runtime().matmul::<EA, Tile>(
+            cube.walk(),
+            &a.at(&cube),
+            &b.at(&cube),
+            &c,
+            &cube,
+            StageStorage::STRIDED,
         );
     }
 }

@@ -9,8 +9,6 @@ pub enum ViewOrder {
     Stored,
     /// The group, stored just before the channels last, listed first.
     GroupsFirst,
-    /// The output channels, stored first after the groups, listed last.
-    ChannelsOutLast,
     /// The output channels, stored first after the groups, listed just before the input channels.
     ChannelsOutAfterTaps,
     /// A depthwise weight `[filters, taps.., 1]` listed `[taps.., filters]`: its one input channel
@@ -30,10 +28,6 @@ impl ViewOrder {
                 .chain(0..=spatial)
                 .chain([channels])
                 .collect(),
-            Self::ChannelsOutLast => (0..groups)
-                .chain(groups + 1..=channels)
-                .chain([groups])
-                .collect(),
             Self::ChannelsOutAfterTaps => (0..groups)
                 .chain(1 + groups..=spatial + groups)
                 .chain([groups, channels])
@@ -45,12 +39,12 @@ impl ViewOrder {
 
 impl ViewOrder {
     /// `values`, one per dim of a buffer, in the order of its view.
-    pub fn view(
+    pub fn view<T: Copy>(
         self,
         spatial_dims: SpatialDimCount,
         grouping: ConvGrouping,
-        values: &[usize],
-    ) -> Vec<usize> {
+        values: &[T],
+    ) -> Vec<T> {
         let buffer_dims = self.buffer_dims(spatial_dims, grouping);
         buffer_dims.into_iter().map(|dim| values[dim]).collect()
     }
