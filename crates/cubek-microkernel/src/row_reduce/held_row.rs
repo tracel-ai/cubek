@@ -119,7 +119,6 @@ fn write_lines<E: Float, N: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn eval_and_write_line<E: Float, N: Size>(
     held: Vector<E, N>,
     aux_flat: &ComptimeOption<Masked<'_, Vector<E, N>, Coords1d>>,

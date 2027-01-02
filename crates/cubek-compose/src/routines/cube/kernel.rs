@@ -540,7 +540,6 @@ fn run_cube_window_direct(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_cube_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
@@ -579,7 +578,6 @@ fn run_cube_row_reduce<S: ServedDestination>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_cube_groups_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,

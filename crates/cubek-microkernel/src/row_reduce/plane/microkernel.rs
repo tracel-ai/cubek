@@ -11,7 +11,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// plane under `program.monoid`, evaluates `program.scalar_post` in `f32`, writes
 /// `program.epilogue` into `out`, and optionally publishes the row's finite `amax`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_row_reduce_microkernel<E: Float, N: Size>(
     input: &Tile,
     input1: &ComptimeOption<Tile>,

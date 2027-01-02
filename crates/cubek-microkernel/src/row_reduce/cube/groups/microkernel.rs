@@ -14,7 +14,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// through [`CubeStore`], and optionally reuses the group's shared slots to reduce and publish
 /// the row's finite `amax`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
@@ -35,8 +34,8 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     let row_lines = comptime!(share.lines_at_width(width));
     let monoid = program.monoid;
     let mut slots = alloc_group_slots(share.units, group_count, reduce);
-    let sync_after_prologue = comptime!(group_count > 1 || program.has_amax_output);
-    let sync_after_amax = comptime!(group_count > 1 || program.has_amax_output);
+    let sync_after_prologue = group_count > 1 || program.has_amax_output;
+    let sync_after_amax = group_count > 1 || program.has_amax_output;
 
     for group in cube {
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);
@@ -91,17 +90,16 @@ fn alloc_group_slots(
     match reduce {
         GroupReduce::Alone | GroupReduce::Shuffles => ComptimeOption::new_None(),
         GroupReduce::Planes { lane_count } => ComptimeOption::new_Some(Shared::<[f32]>::new_slice(
-            comptime!(group_count * (unit_count / lane_count)),
+            group_count * (unit_count / lane_count),
         )),
-        GroupReduce::Halving => ComptimeOption::new_Some(Shared::<[f32]>::new_slice(comptime!(
-            group_count * unit_count
-        ))),
+        GroupReduce::Halving => {
+            ComptimeOption::new_Some(Shared::<[f32]>::new_slice(group_count * unit_count))
+        }
     }
 }
 
 /// Combines `partial` across a group of `unit_count` units under `monoid` using strategy `reduce`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn group_reduce(
     partial: f32,
     slots: &mut ComptimeOption<Shared<[f32]>>,
@@ -146,7 +144,6 @@ fn shuffled_reduce(partial: f32, #[comptime] unit_count: usize, #[comptime] mono
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn planes_reduce(
     partial: f32,
     slots: &mut Shared<[f32]>,
@@ -178,7 +175,6 @@ fn planes_reduce(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn halving_reduce(
     partial: f32,
     slots: &mut Shared<[f32]>,
@@ -209,7 +205,6 @@ fn halving_reduce(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn publish_group_amax(
     local_amax: f32,
     slots: &mut ComptimeOption<Shared<[f32]>>,
@@ -239,7 +234,6 @@ fn publish_group_amax(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn reduce_and_publish_group_amax(
     local_amax: f32,
     slots: &mut ComptimeOption<Shared<[f32]>>,

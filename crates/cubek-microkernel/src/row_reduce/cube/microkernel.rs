@@ -11,7 +11,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// `plane.program().monoid`, synchronizes again before slot reuse, writes through `CubeStore`,
 /// and optionally reuses the same shared slots to reduce and publish the row's finite `amax`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
