@@ -18,6 +18,7 @@ use super::{ProblemNode, ReduceProblemRef, StagePlan, StageProblem};
 enum StageShape {
     Pointwise,
     Reduction,
+    ClosedReduction,
     Contraction,
     BridgedContraction,
     DualContraction,
@@ -175,14 +176,27 @@ fn append_node_to_groups(
     let node_shape = classify_node(&node.problem);
     let bridge = node.problem.is_streaming_bridge();
     let full_max_abs = is_full_space_max_abs(&node, operands);
+    let current_has_row_epilogue = full_max_abs
+        && groups.last().is_some_and(|group| {
+            node.inputs
+                .first()
+                .is_some_and(|&input| has_row_epilogue_output(group, input, operands))
+        });
     let quantize_to = node
         .problem
         .as_map()
         .and_then(MapOp::quantize_target)
         .is_some();
-    if let Some(merged) = current_shape
-        .and_then(|shape| try_merge(shape, node_shape, bridge, full_max_abs, quantize_to))
-        && let Some(current) = groups.last_mut()
+    if let Some(merged) = current_shape.and_then(|shape| {
+        try_merge(
+            shape,
+            node_shape,
+            bridge,
+            full_max_abs,
+            current_has_row_epilogue,
+            quantize_to,
+        )
+    }) && let Some(current) = groups.last_mut()
     {
         current.push(node);
         return Some(merged);
@@ -197,17 +211,55 @@ fn append_node_to_groups(
     Some(node_shape)
 }
 
+fn has_row_epilogue_output(
+    group: &[ProblemNode],
+    max_abs_input: TensorId,
+    operands: &[OperandSpec],
+) -> bool {
+    let Some(reduce_idx) = group
+        .iter()
+        .position(|node| node.problem.is_non_selection_reduce())
+    else {
+        return false;
+    };
+    let Some(reduce_out) = group[reduce_idx].sole_output() else {
+        return false;
+    };
+    let Some(reduce_rank) =
+        find_spec(operands, reduce_out, |spec| spec.id).map(|spec| spec.dims.len())
+    else {
+        return false;
+    };
+    let Some(input_rank) =
+        find_spec(operands, max_abs_input, |spec| spec.id).map(|spec| spec.dims.len())
+    else {
+        return false;
+    };
+    if input_rank <= reduce_rank {
+        return false;
+    }
+    group[reduce_idx + 1..]
+        .iter()
+        .any(|node| node.problem.as_map().is_some() && node.outputs.contains(&max_abs_input))
+}
+
 fn try_merge(
     current: StageShape,
     incoming: StageShape,
     incoming_streaming_bridge: bool,
     incoming_full_space_max_abs: bool,
+    current_has_row_epilogue: bool,
     incoming_quantize_to: bool,
 ) -> Option<StageShape> {
     match (current, incoming) {
         (StageShape::Pointwise, StageShape::Pointwise) => Some(StageShape::Pointwise),
         (StageShape::Pointwise, StageShape::Reduction) => Some(StageShape::Reduction),
         (StageShape::Reduction, StageShape::Pointwise) => Some(StageShape::Reduction),
+        (StageShape::Reduction, StageShape::Reduction)
+            if incoming_full_space_max_abs && current_has_row_epilogue =>
+        {
+            Some(StageShape::ClosedReduction)
+        }
         (StageShape::Contraction, StageShape::Pointwise) => Some(StageShape::Contraction),
         (StageShape::BridgedContraction, StageShape::Pointwise) => {
             Some(StageShape::BridgedContraction)
@@ -1015,5 +1067,82 @@ mod tests {
         assert_eq!(stages.len(), 2);
         assert!(stages[0].problem.has_contraction());
         assert!(stages[1].problem.is_pointwise());
+    }
+
+    #[test]
+    fn fuses_two_input_row_reduce_with_side_output_and_full_space_max_abs() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = comp.input(&[M, K]);
+        let residual = comp.input(&[M, K]);
+        let weight = comp.input(&[K]);
+        let eps = comp.scalar();
+        let added = comp.map(MapOp::Add, &[x, residual]);
+        let sq = comp.map(MapOp::Mul, &[added, added]);
+        let sum = comp.reduce(sq, Algebra::Monoid(Monoid::Sum), &[K]);
+        let mean = comp.map(MapOp::DivExtent { dim: K }, &[sum]);
+        let rsqrt = comp.map(MapOp::RsqrtEps, &[mean, eps]);
+        let norm = comp.map(MapOp::Mul, &[added, rsqrt]);
+        let out = comp.map(MapOp::Mul, &[norm, weight]);
+        let amax = comp.reduce(out, Algebra::MaxAbs, &[M, K]);
+        comp.output(added).output(out).output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_reduction());
+        assert_eq!(stages[0].problem.outputs(), &[added, out, amax]);
+    }
+
+    #[test]
+    fn splits_partial_max_abs_after_row_reduction() {
+        let mut partial_comp = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = partial_comp.input(&[M, K]);
+        let row_max = partial_comp.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let centered = partial_comp.map(MapOp::Sub, &[x, row_max]);
+        let row_amax = partial_comp.reduce(centered, Algebra::MaxAbs, &[K]);
+        partial_comp.output(row_amax);
+        let partial_stages = CompositionFuser::new().fuse(partial_comp, &[]);
+        assert_eq!(partial_stages.len(), 2);
+    }
+
+    #[test]
+    fn splits_trailing_ops_after_closed_reduction() {
+        let mut trailing_comp = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = trailing_comp.input(&[M, K]);
+        let row_max = trailing_comp.reduce(x, Algebra::Monoid(Monoid::Max), &[K]);
+        let centered = trailing_comp.map(MapOp::Sub, &[x, row_max]);
+        let amax = trailing_comp.reduce(centered, Algebra::MaxAbs, &[M, K]);
+        let post = trailing_comp.map(MapOp::Silu, &[amax]);
+        trailing_comp.output(centered).output(post);
+        let trailing_stages = CompositionFuser::new().fuse(trailing_comp, &[]);
+        assert_eq!(trailing_stages.len(), 2);
+        assert!(trailing_stages[0].problem.has_reduction());
+        assert!(trailing_stages[1].problem.is_pointwise());
+    }
+
+    #[test]
+    fn splits_standalone_reduce_followed_by_full_space_max_abs() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = comp.input(&[M, K]);
+        let sum = comp.reduce(x, Algebra::Monoid(Monoid::Sum), &[K]);
+        let amax = comp.reduce(sum, Algebra::MaxAbs, &[M]);
+        comp.output(amax);
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_reduction());
+        assert!(stages[1].problem.has_reduction());
+    }
+
+    #[test]
+    fn splits_scalar_post_reduce_followed_by_full_space_max_abs() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = comp.input(&[M, K]);
+        let sum = comp.reduce(x, Algebra::Monoid(Monoid::Sum), &[K]);
+        let mean = comp.map(MapOp::DivExtent { dim: K }, &[sum]);
+        let amax = comp.reduce(mean, Algebra::MaxAbs, &[M]);
+        comp.output(amax);
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_reduction());
+        assert!(stages[1].problem.has_reduction());
     }
 }

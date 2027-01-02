@@ -1414,6 +1414,7 @@ dependencies = [
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
+ "half",
  "serde",
 ]
 

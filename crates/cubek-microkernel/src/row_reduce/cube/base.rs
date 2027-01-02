@@ -68,22 +68,45 @@ impl CubeRowReduceMicrokernel {
 
 #[cube]
 impl CubeRowReduceMicrokernel {
-    /// Evaluates `self.program()` over `cube`'s row of `input` (and optional `aux`), writing `out`
-    /// through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
+    /// Evaluates `self.program()` over `cube`'s row of `input` (with optional `input1` and `aux`),
+    /// writing `out` through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`,
+    /// optional `side_out`, and optional global `amax`.
     ///
     /// # Assumptions
     ///
-    /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`run_element_count`](Self::run_element_count).
+    /// - Active tile operands (`input1`, `aux`, `side_out` when `Some`, and `out` under
+    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
+    ///   [`run_element_count`](Self::run_element_count).
+    /// - `input1` is `ComptimeOption::Some` if and only if `self.program().has_second_input`.
     /// - `aux` is `ComptimeOption::Some` if and only if `self.program().has_aux_input`.
+    /// - `side_out` is `ComptimeOption::Some` if and only if `self.program().has_side_output`.
+    /// - `amax` is `ComptimeOption::Some` if and only if `self.program().has_amax_output`; when
+    ///   `Some`, it holds at least one `Atomic<u32>` word initialized to the bit pattern of a
+    ///   finite non-negative `f32` with cleared sign bit (`< F32_INF_BITS`), monotonically
+    ///   non-decreasing throughout the launch, `stage` is [`CubeStage::Direct`], and the device
+    ///   supports global `Atomic<u32>` `load` and `fetch_max`.
+    /// - `input`'s boundary mask reflects row in-bounds status at index `0`
+    ///   (`input.flat::<E, N>().is_in_bounds(0)` is `true` for in-bounds rows and `false` for
+    ///   overhanging rows).
     /// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
     /// - Every unit of the cube calls this once in uniform control flow.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every in-run element of the held prologue value verbatim to `side_out` when `Some`.
+    /// - When `amax` is `Some`, atomically raises `amax[0]` to at least the largest finite
+    ///   magnitude of the rounded output written on in-bounds rows, ignoring `±Inf`, `NaN`, and
+    ///   overhanging rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
+        input1: &ComptimeOption<Tile>,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
+        side_out: &ComptimeOption<Tile>,
+        amax: ComptimeOption<&[Atomic<u32>]>,
         scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
@@ -91,8 +114,11 @@ impl CubeRowReduceMicrokernel {
         cube_row_reduce_microkernel::<E, N>(
             cube,
             input,
+            input1,
             aux,
             out,
+            side_out,
+            amax,
             scalar0,
             self.plane,
             self.plane_count,
@@ -113,8 +139,7 @@ impl Microkernel for CubeRowReduceMicrokernel {
     type Operand = RowReduceOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str =
-        "the cube's planes reduce across a plane, and the device commits to no plane width";
+    const DECLINE: &'static str = "the cube's planes require a committed plane width, and fused amax requires a plain output store and global u32 atomic load-store and max";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::TARGETS.into()
@@ -148,6 +173,9 @@ fn pick_candidate(
     item: &RowReduceWorkItem,
     settings: &CubeRowReduceMicrokernelSettings,
 ) -> Option<CubeRowReduceMicrokernel> {
+    if !item.supports_amax_on(hw) {
+        return None;
+    }
     let (width, lines) = (item.lane_count, item.lines());
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let lane_count = hw.plane_dim().ok()? as usize;
@@ -223,5 +251,55 @@ mod tests {
         let settings = CubeRowReduceMicrokernelSettings::DEFAULT;
         let cube = CubeRowReduceMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
         assert_eq!((cube.plane_count(), cube.run_element_count()), (3, 64));
+    }
+
+    #[test]
+    fn a_cube_declines_amax_without_u32_minmax_atomics() {
+        let mut no_atomics = devices::h100();
+        devices::features(&mut no_atomics).types.atomic.clear();
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram {
+                has_amax_output: true,
+                ..RowReduceProgram::max_center_fixture()
+            },
+            element: F32,
+            dim_count: 1024,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        assert_eq!(
+            CubeRowReduceMicrokernel::best(
+                &no_atomics,
+                &item,
+                &CubeRowReduceMicrokernelSettings::DEFAULT
+            ),
+            Err(Decline::Unserved {
+                why: CubeRowReduceMicrokernel::DECLINE
+            })
+        );
+    }
+
+    #[test]
+    fn a_cube_declines_amax_with_encoded_store() {
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram {
+                has_amax_output: true,
+                ..RowReduceProgram::max_center_fixture()
+            },
+            element: F32,
+            dim_count: 1024,
+            store: RowStore::Scaled,
+            lane_count: 4,
+        };
+        assert_eq!(
+            CubeRowReduceMicrokernel::best(
+                &devices::h100(),
+                &item,
+                &CubeRowReduceMicrokernelSettings::DEFAULT
+            ),
+            Err(Decline::Unserved {
+                why: CubeRowReduceMicrokernel::DECLINE
+            })
+        );
     }
 }

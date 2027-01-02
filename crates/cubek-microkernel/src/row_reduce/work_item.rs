@@ -1,6 +1,7 @@
 use crate::row_reduce::RowReduceProgram;
 use crate::row_store::{RowStore, RunShare};
 use cubecl::ir::ElemType;
+use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// Row-wise `Map -> Reduce -> Map` work item described to row-reduce microkernels: the compile-
@@ -39,12 +40,12 @@ impl RowReduceWorkItem {
     }
 
     /// Lower-bound register footprint of one unit holding its share of `share` in registers beside
-    /// its reduction partial.
+    /// its reduction partial (and optional `amax` accumulator when `program.has_amax_output`).
     ///
     /// # Guarantees
     ///
-    /// - Counts the live held-row lines and one `f32` partial register running on vector
-    ///   arithmetic.
+    /// - Counts the live held-row lines, one `f32` partial register, and one extra `f32` register
+    ///   when `program.has_amax_output` is true, running on vector arithmetic.
     ///
     /// # Panics
     ///
@@ -55,7 +56,16 @@ impl RowReduceWorkItem {
             share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
         UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
+            registers: bytes.div_ceil(size_of::<u32>()) as u32
+                + 1
+                + u32::from(self.program.has_amax_output),
         }
+    }
+
+    /// Returns `true` when `self.program` requires no `amax` output, or `self.store` is
+    /// [`RowStore::Plain`] and `hw` supports global `u32` atomic load-store and max.
+    pub fn supports_amax_on(&self, hw: &Hardware) -> bool {
+        !self.program.has_amax_output
+            || (self.store == RowStore::Plain && self.program.supports_amax_on(hw))
     }
 }

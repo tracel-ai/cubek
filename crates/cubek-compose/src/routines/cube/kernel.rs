@@ -26,6 +26,7 @@ use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
+use crate::launch::optional_atomic_u32;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
@@ -35,7 +36,9 @@ use crate::planning::{
 use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
 use crate::routines::dual_contract_grad::execute_cube_dual_grad;
-use crate::routines::reduce_input::{resolve_top_k, serve_bias_tile, serve_reduce_input};
+use crate::routines::reduce_input::{
+    resolve_top_k, row_reduce_inputs, serve_bias_tile, serve_reduce_input,
+};
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -47,15 +50,18 @@ use crate::routines::reduce_input::{resolve_top_k, serve_bias_tile, serve_reduce
 ///
 /// - `operands.in0`: left-hand or primary input tile tensor (plain buffer, packed block-scaled
 ///   tensor, or TMA descriptor) bound through `partitioning`.
-/// - `operands.in1`: right-hand or auxiliary input tile tensor bound through `partitioning`.
+/// - `operands.in1`: right-hand, secondary row-reduce prologue input, or auxiliary input tile
+///   tensor bound through `partitioning`.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
 ///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
 ///   region handoff) served at vector width `VO`; must not alias any input operand.
-/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
-/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
+/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices or a live
+///   row-reduce side output).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle (such as fused region
+///   or row-reduce `amax`).
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -160,6 +166,8 @@ pub fn cube_composition_kernel<
                 run_cube_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
+                    raw_outputs,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -170,6 +178,8 @@ pub fn cube_composition_kernel<
                 run_cube_groups_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
+                    &aux0,
+                    raw_outputs,
                     &partitioning,
                     blueprint.clone(),
                     *microkernel,
@@ -533,25 +543,33 @@ fn run_cube_window_direct(
 fn run_cube_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    side_out: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
     #[comptime] store: RowStore,
 ) {
     let stage = comptime!(store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube)));
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
-    let x = operands.input0_tile(partitioning);
-    let aux = operands.optional_input1_tile(partitioning);
+    let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
+    let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
+        let x1_cube = window_optional(&x1, &cube);
         let aux_cube = window_optional(&aux, &cube);
+        let side_cube = window_optional(side_out, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),
+            &x1_cube,
             &aux_cube,
             &o.at(&cube),
+            &side_cube,
+            amax,
             scalar0,
             stage.clone(),
         );
@@ -562,6 +580,8 @@ fn run_cube_row_reduce<S: ServedDestination>(
 fn run_cube_groups_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
+    side_out: &ComptimeOption<Tile>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
@@ -571,19 +591,25 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
         let cube_box = blueprint.partitioning().box_of(ComputeScope::Cube);
         (cube_box.extent(R), store.cube_stage(&cube_box))
     });
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
-    let x = operands.input0_tile(partitioning);
-    let aux = operands.optional_input1_tile(partitioning);
+    let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
+    let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
+        let x1_cube = window_optional(&x1, &cube);
         let aux_cube = window_optional(&aux, &cube);
+        let side_cube = window_optional(side_out, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),
+            &x1_cube,
             &aux_cube,
             &o.at(&cube),
+            &side_cube,
+            amax,
             scalar0,
             group_count,
             stage.clone(),

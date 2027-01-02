@@ -24,7 +24,7 @@ impl RunShare {
     /// The most lines one unit's walk of its share unrolls: past it the registers, not the row,
     /// bound the kernel, an unrolled walk takes longer to compile than the launch it serves takes
     /// to run, and the share is walked in a loop.
-    pub const MAX_UNROLLED_LINES: usize = 16;
+    pub const MAX_UNROLLED_LINES: usize = 20;
 
     /// Lines of `elements` at `lane_count` elements a line.
     pub fn lines_of(elements: usize, lane_count: usize) -> usize {

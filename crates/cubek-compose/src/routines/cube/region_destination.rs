@@ -20,6 +20,7 @@ use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
 
 use super::region_opened_destination::RegionMapOpenedDestination;
 use crate::launch::operands::KernelOperands;
+use crate::launch::optional_atomic_u32;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{Nvfp4OutputLayoutKind, RegionEpilogue};
 
@@ -182,7 +183,7 @@ fn build_region_sink<S: ServedDestination>(
     match epilogue {
         RegionEpilogue::Float { map, with_amax } => RegionSink::new_Float(RegionFloatSink {
             half: served.tile(),
-            amax: extract_atomic_u32(raw_outputs, with_amax),
+            amax: optional_atomic_u32(raw_outputs, with_amax),
             microkernel: map,
         }),
         RegionEpilogue::Nvfp4 { map, layout } => {
@@ -208,19 +209,6 @@ fn build_nvfp4_region_sink(
         layout,
         microkernel,
     })
-}
-
-#[cube]
-fn extract_atomic_u32(
-    raw_outputs: &mut ComptimeOption<RawOutputs>,
-    #[comptime] with_amax: bool,
-) -> ComptimeOption<&'static [Atomic<u32>]> {
-    if with_amax {
-        let raw = raw_outputs.as_mut().unwrap();
-        raw.atomic_u32
-    } else {
-        ComptimeOption::new_None()
-    }
 }
 
 #[cube]

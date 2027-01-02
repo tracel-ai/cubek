@@ -53,6 +53,8 @@ const MISSING_RAW_OUTPUT_SLOTS: &str =
     "launch requires bound raw_outputs slots matching its microkernel node";
 const MISSING_AUX_OUTPUT: &str =
     "launch requires a bound auxiliary output tensor for its microkernel node";
+const UNEXPECTED_AUX_OUTPUT: &str =
+    "launch received an unexpected auxiliary output tensor not expected by its microkernel node";
 const UNSUPPORTED_EXECUTE_SCOPE: &str =
     "prepared launch scope is not served by a composition kernel";
 
@@ -104,16 +106,17 @@ impl HypercubeMergeArgs {
 /// # Assumptions
 ///
 /// - Operands supplied to [`execute`](Self::execute), [`execute_with_input`](Self::execute_with_input),
-///   or [`execute_hypercube`](Self::execute_hypercube) match the [`CompositionBlueprint`] and
-///   [`Grid`] this launch was prepared for.
+///   [`execute_raw`](Self::execute_raw), or [`execute_hypercube`](Self::execute_hypercube) match
+///   the [`CompositionBlueprint`] and [`Grid`] this launch was prepared for.
 /// - Any supplied `workspace` lives on the same [`Client`] passed to execution.
 ///
 /// # Guarantees
 ///
 /// - Execution methods return [`Decline::Broken`] before launching on the device if the workspace
 ///   is smaller than [`workspace_bytes`](Self::workspace_bytes), if `output_width_count` is zero,
-///   if the blueprint carries no nodes, or if a last-arrival hypercube launch omits its scratch
-///   `slots` or `arrivals`.
+///   if the blueprint carries no nodes, if a node's required `aux_out` or `raw_outputs` slots or
+///   atomics are missing (or if an unexpected `aux_out` is supplied to a row reduction with no
+///   side output), or if a last-arrival hypercube launch omits its scratch `slots` or `arrivals`.
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
     inner: Arc<PreparedStage>,
@@ -732,6 +735,15 @@ fn check_raw_node_preconditions(
             raw_outputs.is_some_and(|raw| raw.has_raw_slots_with_raw3(true)),
             MISSING_RAW_OUTPUT_SLOTS,
         ),
+        Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel))) => {
+            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+        }
+        Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. })) => {
+            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+        }
+        Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. })) => {
+            check_row_reduce_output_preconditions(microkernel.program(), has_aux_out, raw_outputs)
+        }
         Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node))) => match node.kind
         {
             CubeDualContractGradKind::ColGrad {
@@ -752,6 +764,22 @@ fn check_raw_node_preconditions(
     }
 }
 
+fn check_row_reduce_output_preconditions(
+    program: cubek_microkernel::row_reduce::RowReduceProgram,
+    has_aux_out: bool,
+    raw_outputs: Option<&RawOutputsLaunch>,
+) -> Result<(), Decline> {
+    require(!program.has_side_output || has_aux_out, MISSING_AUX_OUTPUT)?;
+    require(
+        program.has_side_output || !has_aux_out,
+        UNEXPECTED_AUX_OUTPUT,
+    )?;
+    require(
+        !program.has_amax_output || raw_outputs.is_some_and(RawOutputsLaunch::has_atomic_u32),
+        MISSING_RAW_OUTPUT_SLOTS,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
@@ -767,7 +795,7 @@ mod tests {
 
     use super::{
         HYPERCUBE_MISSING_ARRIVALS, HYPERCUBE_MISSING_RAW_OUTPUTS, HypercubeMergeArgs,
-        MISSING_AUX_OUTPUT, MISSING_RAW_OUTPUT_SLOTS, PreparedLaunch,
+        MISSING_AUX_OUTPUT, MISSING_RAW_OUTPUT_SLOTS, PreparedLaunch, UNEXPECTED_AUX_OUTPUT,
         check_hypercube_preconditions, check_raw_node_preconditions,
     };
     use crate::launch::bind_meta::StageBindMeta;
@@ -1231,5 +1259,131 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn prepare_row_reduce_stages(
+        with_side_out: bool,
+        with_amax: bool,
+    ) -> Vec<crate::prepare::PreparedStage> {
+        use cubecl::ir::UIntKind;
+        use cubecl::tile::Monoid;
+        use cubek_std::matmul_dimensions::{K, M};
+
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let r = pc.input(&[M, K]);
+        let eps = pc.scalar();
+        let added = pc.map(MapOp::Add, &[x, r]);
+        let sq = pc.map(MapOp::Mul, &[added, added]);
+        let sum = pc.reduce(sq, Monoid::Sum, &[K]);
+        let mean = pc.map(MapOp::DivExtent { dim: K }, &[sum]);
+        let rsqrt = pc.map(MapOp::RsqrtEps, &[mean, eps]);
+        let out = pc.map(MapOp::Mul, &[added, rsqrt]);
+        let amax = with_amax.then(|| pc.reduce(out, Algebra::MaxAbs, &[M, K]));
+        for id in with_side_out
+            .then_some(added)
+            .into_iter()
+            .chain(core::iter::once(out))
+            .chain(amax)
+        {
+            pc.output(id);
+        }
+        let bindings: Vec<_> = [
+            OperandBindingSpec::plain(x, F16),
+            OperandBindingSpec::plain(r, F16),
+            OperandBindingSpec::plain(out, F16),
+        ]
+        .into_iter()
+        .chain(with_side_out.then(|| OperandBindingSpec::plain(added, F16)))
+        .chain(amax.map(|id| OperandBindingSpec::plain(id, ElemType::UInt(UIntKind::U32))))
+        .collect();
+        let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("plans");
+        let stage = &plan.stages()[0];
+        let preparer = StagePreparer::new();
+        [
+            ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+            ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+            ScopeSettings::Cube(CubeCompositionSettings {
+                row_reduce: crate::settings::CubeRowReduceMode::Groups,
+                ..CubeCompositionSettings::DEFAULT
+            }),
+        ]
+        .into_iter()
+        .map(|settings| {
+            preparer
+                .prepare(
+                    &h100,
+                    stage,
+                    &settings,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .expect("prepares")
+        })
+        .collect()
+    }
+
+    fn dummy_atomic_u32_raw() -> RawOutputsLaunch {
+        RawOutputsLaunch::atomic_u32(cubecl::prelude::BufferArg::Alias {
+            input_pos: 0,
+            length: [1],
+        })
+    }
+
+    #[test]
+    fn row_reduce_preconditions_decline_broken_when_side_out_is_missing() {
+        let atomic_out = dummy_atomic_u32_raw();
+        for prepared in prepare_row_reduce_stages(true, true) {
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, false, Some(&atomic_out)),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: MISSING_AUX_OUTPUT,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn row_reduce_preconditions_decline_broken_when_side_out_is_unexpected() {
+        for prepared in prepare_row_reduce_stages(false, false) {
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, true, None),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: UNEXPECTED_AUX_OUTPUT,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn row_reduce_preconditions_decline_broken_when_amax_raw_outputs_is_missing() {
+        for prepared in prepare_row_reduce_stages(true, true) {
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, true, None),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: MISSING_RAW_OUTPUT_SLOTS,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                check_raw_node_preconditions(&prepared, true, Some(&RawOutputsLaunch::empty())),
+                Err(cubecl::tile::launch::Decline::Broken {
+                    condition: MISSING_RAW_OUTPUT_SLOTS,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn row_reduce_preconditions_accept_bound_side_out_and_amax() {
+        let atomic_out = dummy_atomic_u32_raw();
+        for prepared in prepare_row_reduce_stages(true, true) {
+            assert!(check_raw_node_preconditions(&prepared, true, Some(&atomic_out)).is_ok());
+        }
     }
 }

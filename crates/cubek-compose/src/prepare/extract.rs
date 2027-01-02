@@ -686,7 +686,7 @@ impl<'a> StageExtractor<'a> {
         let is_scalar = problem
             .operands()
             .iter()
-            .any(|spec| spec.id == id && spec.is_scalar);
+            .any(|spec| spec.id == id && (spec.is_scalar || spec.dims.is_empty()));
         is_boundary && !is_scalar
     }
 }
@@ -935,5 +935,43 @@ mod tests {
             StageExtractor::require_u32_atomic_counter(&no_atomics, decline.clone()),
             Err(decline)
         );
+    }
+
+    #[test]
+    fn zero_dim_boundary_output_does_not_clamp_vector_alignment() {
+        use crate::plan::ExecutionPlan;
+        use crate::problem::{MapOp, ProblemComposition};
+        use cubecl::tile::Monoid;
+        use cubek_std::algebra::Algebra;
+
+        let h100 = cubek_std::devices::h100();
+        let mut comp = ProblemComposition::new(Space::new(&[(D0, 4), (D1, 64)]));
+        let x = comp.input(&[D0, D1]);
+        let row_max = comp.reduce(x, Algebra::Monoid(Monoid::Max), &[D1]);
+        let centered = comp.map(MapOp::Sub, &[x, row_max]);
+        let amax = comp.reduce(centered, Algebra::MaxAbs, &[D0, D1]);
+        comp.output(centered).output(amax);
+        let mut amax_binding = OperandBindingSpec::plain(amax, U32);
+        amax_binding.alignment_bytes = 4;
+        amax_binding.placement = Placement {
+            elem_alignment: ElemAlignment::ONE,
+            start_bytes: 0,
+        };
+        let bindings = [
+            OperandBindingSpec::plain(x, F16).with_placement(Placement {
+                elem_alignment: ElemAlignment::dense_rows(64),
+                start_bytes: 0,
+            }),
+            OperandBindingSpec::plain(centered, F16).with_placement(Placement {
+                elem_alignment: ElemAlignment::dense_rows(64),
+                start_bytes: 0,
+            }),
+            amax_binding,
+        ];
+        let plan = ExecutionPlan::plan(&h100, comp, &bindings).expect("compiles");
+        let extractor = StageExtractor::new(&plan.stages()[0]);
+        let mut vectorization = Vectorization::new();
+        extractor.apply_binding_alignment(&mut vectorization, 0u8, F16);
+        assert_eq!(vectorization.width(0u8, |_| 8), 8);
     }
 }

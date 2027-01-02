@@ -95,7 +95,9 @@ pub use prepare::dual_contract_grad::{
 pub use prepare::map::{
     INDEX_COMPOSE_EMPTY, INDEX_COMPOSE_UNCOUNTED, STRIDED_CAST_EMPTY, STRIDED_CAST_UNCOUNTED,
 };
-pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
+pub use prepare::row_reduce::{
+    ENCODED_STORE_NEEDS_CUBE, ROW_REDUCE_AMAX_ATOMIC_UNSUPPORTED, ROW_REDUCE_AMAX_NEEDS_PLAIN_STORE,
+};
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};
 pub use problem::{Composable, CompositionRecorder};
 pub use routines::{

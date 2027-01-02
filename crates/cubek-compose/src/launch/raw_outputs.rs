@@ -128,6 +128,28 @@ pub fn raw0_owned<C: CubePrimitive>(
     raw_outputs.as_mut().unwrap().raw0_owned::<C>()
 }
 
+/// Extracts `raw_outputs.atomic_u32` when `present` is true, or returns `ComptimeOption::None`.
+///
+/// # Assumptions
+///
+/// - When `present` is true, `raw_outputs` and its `atomic_u32` slot are `Some`.
+///
+/// # Panics
+///
+/// Panics at kernel expansion when `present` is true and either `raw_outputs` or
+/// `raw_outputs.atomic_u32` is `None`, violating `# Assumptions`.
+#[cube]
+pub fn optional_atomic_u32(
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    #[comptime] present: bool,
+) -> ComptimeOption<&'static [Atomic<u32>]> {
+    if present {
+        ComptimeOption::new_Some(raw_outputs.as_mut().unwrap().atomic_u32.unwrap())
+    } else {
+        ComptimeOption::new_None()
+    }
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "kernel argument slots are expanded at compile time; absent slots emit no payload"
@@ -172,6 +194,10 @@ impl RawOutputsInnerLaunch {
 
     fn has_atomics_with_second(&self, needs_second: bool) -> bool {
         has_arg(&self.atomic0) && (!needs_second || has_arg(&self.atomic1))
+    }
+
+    fn has_atomic_u32(&self) -> bool {
+        has_arg(&self.atomic_u32)
     }
 }
 
@@ -305,6 +331,10 @@ impl RawOutputsLaunch {
 
     pub(crate) fn has_atomics_with_second(&self, needs_second: bool) -> bool {
         self.inner.has_atomics_with_second(needs_second)
+    }
+
+    pub(crate) fn has_atomic_u32(&self) -> bool {
+        self.inner.has_atomic_u32()
     }
 }
 

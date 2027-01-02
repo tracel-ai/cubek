@@ -97,6 +97,23 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands carrying three input tensors (`in0`, `in1`, `in2`) and one runtime
+    /// `f32` scalar leaf.
+    pub fn three_inputs_with_f32_scalar(
+        in0: TileTensorLaunch,
+        in1: TileTensorLaunch,
+        in2: TileTensorLaunch,
+        scalar: f32,
+    ) -> Self {
+        Self::four_inputs_with_optional_f32_scalar(
+            Some(in0),
+            Some(in1),
+            Some(in2),
+            None,
+            Some(scalar),
+        )
+    }
+
     /// Builds launch operands carrying one input tensor (`in0`) and one inline runtime `u32`
     /// scalar leaf (`u32_scalar0`) with zero heap allocation.
     pub fn one_input_with_u32_scalar(in0: TileTensorLaunch, scalar: u32) -> Self {
