@@ -713,3 +713,797 @@ fn encoded_scaled_row_store_writes_plain_side_output_alongside_fp8_rows() {
         );
     }
 }
+
+struct SoftmaxProblem {
+    rows: usize,
+    dim: usize,
+    element: ElemType,
+    out_element: ElemType,
+    use_recip: bool,
+    with_amax: bool,
+}
+
+impl Composable for SoftmaxProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+        let x = recorder.input(&[ROW_DIM, COL_DIM]);
+        let row_max = recorder.reduce(x, Algebra::Monoid(Monoid::Max), &[COL_DIM]);
+        let shifted = recorder.map(MapOp::Sub, &[x, row_max]);
+        let exp = recorder.map(MapOp::Exp, &[shifted]);
+        let denom = recorder.reduce(exp, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+        let out = if self.use_recip {
+            let inv = recorder.map(MapOp::Recip, &[denom]);
+            recorder.map(MapOp::Mul, &[exp, inv])
+        } else {
+            recorder.map(MapOp::Div, &[exp, denom])
+        };
+        recorder.output(out);
+        let amax = self
+            .with_amax
+            .then(|| recorder.reduce(out, Algebra::MaxAbs, &[ROW_DIM, COL_DIM]));
+        if let Some(a) = amax {
+            recorder.output(a);
+        }
+        recorder.dynamic(&[ROW_DIM]);
+        recorder.bind(OperandBindingSpec::plain(x, self.element));
+        recorder.bind(OperandBindingSpec::plain(out, self.out_element));
+        if let Some(a) = amax {
+            recorder.bind(OperandBindingSpec::plain(a, U32));
+        }
+    }
+}
+
+#[test]
+fn two_pass_softmax_div_and_recip_mul_with_zero_scalars_and_optional_amax() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+
+    for (rows, dim, element, out_element, use_recip, with_amax) in [
+        (5, 111, F32, F32, false, false),
+        (5, 111, F32, F32, true, true),
+        (3, 320, F16, F16, false, true),
+        (3, 320, F16, F32, true, false),
+    ] {
+        let (x_data, _) = synthetic_inputs(rows, dim);
+        let problem = SoftmaxProblem {
+            rows,
+            dim,
+            element,
+            out_element,
+            use_recip,
+            with_amax,
+        };
+        let tol = match (element, out_element) {
+            (F32, F32) => 1e-4,
+            (_, F32) => 2e-4,
+            _ => 4e-3,
+        };
+
+        for settings in all_row_reduce_settings() {
+            let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+                continue;
+            };
+            let launcher = prepared.launcher(&client).expect("launcher builds");
+            let width = prepared.width();
+            let x = TestInput::builder(client.clone(), shape![1, rows, dim])
+                .dtype(element)
+                .custom(x_data.clone())
+                .generate_without_host_data();
+            let out = TestInput::builder(client.clone(), shape![1, rows, dim])
+                .dtype(out_element)
+                .zeros()
+                .generate_without_host_data();
+            let amax = with_amax.then(|| {
+                TestInput::builder(client.clone(), shape![1])
+                    .dtype(F32)
+                    .zeros()
+                    .generate_without_host_data()
+            });
+
+            let x_bound = launcher
+                .arg(x.binding(), element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind x");
+            let out_bound = launcher
+                .arg(out.clone().binding(), out_element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind out");
+            let raw_outputs = amax.as_ref().map(|t| {
+                // SAFETY: `amax` holds one 4-byte `f32` word initialized to zero.
+                let buf = unsafe { BufferArg::from_raw_parts(t.handle.clone(), 1) };
+                RawOutputsLaunch::atomic_u32(buf)
+            });
+
+            prepared
+                .execute_raw::<Buffered, StoredTileOperand>(
+                    &client,
+                    LaunchOperands {
+                        partitioning: launcher.partitioning_arg(),
+                        operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                            [Some(x_bound.arg()), None, None, None, None, None],
+                            &[],
+                        ),
+                        elements: [F32, element, element, out_element],
+                        output_width_count: width,
+                    },
+                    None,
+                    (out_bound, Write::Replace),
+                    None,
+                    raw_outputs,
+                    None,
+                )
+                .expect("softmax execute succeeds");
+
+            let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+            let mut expected_amax = 0.0f32;
+            for row in 0..rows {
+                let row_in: Vec<f32> = (0..dim)
+                    .map(|col| round_elem(x_data[row * dim + col], element))
+                    .collect();
+                let max = row_in.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row_in.iter().map(|&v| (v - max).exp()).collect();
+                let sum = exps.iter().map(|&e| f64::from(e)).sum::<f64>() as f32;
+                for (col, &e) in exps.iter().enumerate() {
+                    let got = out_host.get_f32(&[0, row, col]);
+                    expected_amax = expected_amax.max(got.abs());
+                    let expected = round_elem(e / sum, out_element);
+                    assert_finite_close("softmax", row, col, got, expected, tol);
+                }
+            }
+            if let Some(amax_tensor) = amax {
+                let got_amax =
+                    HostData::from_tensor_handle(&client, amax_tensor, HostDataType::F32)
+                        .get_f32(&[0]);
+                assert_eq!(got_amax.to_bits(), expected_amax.to_bits());
+            }
+        }
+    }
+}
+
+struct LogSoftmaxProblem {
+    rows: usize,
+    dim: usize,
+    element: ElemType,
+    use_prev_scalar_form: bool,
+}
+
+impl Composable for LogSoftmaxProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+        let x = recorder.input(&[ROW_DIM, COL_DIM]);
+        let row_max = recorder.reduce(x, Algebra::Monoid(Monoid::Max), &[COL_DIM]);
+        let shifted = recorder.map(MapOp::Sub, &[x, row_max]);
+        let exp = recorder.map(MapOp::Exp, &[shifted]);
+        let denom = recorder.reduce(exp, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+        let log_denom = recorder.map(MapOp::Log, &[denom]);
+        let out = if self.use_prev_scalar_form {
+            let lse = recorder.map(MapOp::Add, &[row_max, log_denom]);
+            recorder.map(MapOp::Sub, &[x, lse])
+        } else {
+            recorder.map(MapOp::Sub, &[shifted, log_denom])
+        };
+        recorder.output(out).dynamic(&[ROW_DIM]);
+        recorder.bind(OperandBindingSpec::plain(x, self.element));
+        recorder.bind(OperandBindingSpec::plain(out, self.element));
+    }
+}
+
+#[test]
+fn two_pass_log_softmax_both_forms() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+
+    for (rows, dim, element, use_prev_scalar_form) in [
+        (5, 111, F32, false),
+        (5, 111, F32, true),
+        (3, 320, F16, false),
+        (3, 320, F16, true),
+    ] {
+        let (x_data, _) = synthetic_inputs(rows, dim);
+        let problem = LogSoftmaxProblem {
+            rows,
+            dim,
+            element,
+            use_prev_scalar_form,
+        };
+        let tol = match element {
+            F32 => 1e-4,
+            _ => 5e-3,
+        };
+
+        for settings in all_row_reduce_settings() {
+            let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+                continue;
+            };
+            let launcher = prepared.launcher(&client).expect("launcher builds");
+            let width = prepared.width();
+            let x = TestInput::builder(client.clone(), shape![1, rows, dim])
+                .dtype(element)
+                .custom(x_data.clone())
+                .generate_without_host_data();
+            let out = TestInput::builder(client.clone(), shape![1, rows, dim])
+                .dtype(element)
+                .zeros()
+                .generate_without_host_data();
+            let x_bound = launcher
+                .arg(x.binding(), element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind x");
+            let out_bound = launcher
+                .arg(out.clone().binding(), element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind out");
+
+            prepared
+                .execute_raw::<Buffered, StoredTileOperand>(
+                    &client,
+                    LaunchOperands {
+                        partitioning: launcher.partitioning_arg(),
+                        operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                            [Some(x_bound.arg()), None, None, None, None, None],
+                            &[],
+                        ),
+                        elements: [F32, element, element, element],
+                        output_width_count: width,
+                    },
+                    None,
+                    (out_bound, Write::Replace),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("log_softmax execute succeeds");
+
+            let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+            for row in 0..rows {
+                let row_in: Vec<f32> = (0..dim)
+                    .map(|col| round_elem(x_data[row * dim + col], element))
+                    .collect();
+                let max = row_in.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum = row_in
+                    .iter()
+                    .map(|&v| f64::from((v - max).exp()))
+                    .sum::<f64>() as f32;
+                let log_sum = sum.ln();
+                for (col, &v) in row_in.iter().enumerate() {
+                    let expected = round_elem((v - max) - log_sum, element);
+                    let got = out_host.get_f32(&[0, row, col]);
+                    assert_finite_close("log_softmax", row, col, got, expected, tol);
+                }
+            }
+        }
+    }
+}
+
+struct LayerNormProblem {
+    rows: usize,
+    dim: usize,
+    element: ElemType,
+    out_element: ElemType,
+}
+
+impl Composable for LayerNormProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+        let x = recorder.input(&[ROW_DIM, COL_DIM]);
+        let weight = recorder.input(&[COL_DIM]);
+        let bias = recorder.input(&[COL_DIM]);
+        let eps = recorder.scalar();
+        let sum = recorder.reduce(x, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+        let mean = recorder.map(MapOp::DivExtent { dim: COL_DIM }, &[sum]);
+        let centered = recorder.map(MapOp::Sub, &[x, mean]);
+        let sq = recorder.map(MapOp::Mul, &[centered, centered]);
+        let var_sum = recorder.reduce(sq, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+        let var = recorder.map(MapOp::DivExtent { dim: COL_DIM }, &[var_sum]);
+        let inv_std = recorder.map(MapOp::RsqrtEps, &[var, eps]);
+        let norm = recorder.map(MapOp::Mul, &[centered, inv_std]);
+        let scaled = recorder.map(MapOp::Mul, &[norm, weight]);
+        let out = recorder.map(MapOp::Add, &[scaled, bias]);
+        recorder.output(out).dynamic(&[ROW_DIM]);
+        recorder.bind(OperandBindingSpec::plain(x, self.element));
+        recorder.bind(OperandBindingSpec::plain(weight, self.element));
+        recorder.bind(OperandBindingSpec::plain(bias, self.element));
+        recorder.bind(OperandBindingSpec::plain(out, self.out_element));
+    }
+}
+
+#[test]
+fn two_pass_layer_norm_with_weight_bias_and_eps() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+
+    for (rows, dim, element, out_element) in
+        [(5, 111, F32, F32), (3, 320, F16, F16), (3, 320, F16, F32)]
+    {
+        let (x_data, _) = synthetic_inputs(rows, dim);
+        let w_data: Vec<f32> = (0..dim)
+            .map(|i| ((i * 11) % 17) as f32 / 8.0 + 0.25)
+            .collect();
+        let b_data: Vec<f32> = (0..dim)
+            .map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) / 8.0)
+            .collect();
+        let problem = LayerNormProblem {
+            rows,
+            dim,
+            element,
+            out_element,
+        };
+        let tol = match (element, out_element) {
+            (F32, F32) => 1e-4,
+            (_, F32) => 3e-4,
+            _ => 5e-3,
+        };
+
+        for settings in all_row_reduce_settings() {
+            let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+                continue;
+            };
+            let launcher = prepared.launcher(&client).expect("launcher builds");
+            let width = prepared.width();
+            let make = |values: Vec<f32>, shape, dt| {
+                TestInput::builder(client.clone(), shape)
+                    .dtype(dt)
+                    .custom(values)
+                    .generate_without_host_data()
+            };
+            let x = make(x_data.clone(), shape![1, rows, dim], element);
+            let w = make(w_data.clone(), shape![dim], element);
+            let b = make(b_data.clone(), shape![dim], element);
+            let out = make(vec![0.0; rows * dim], shape![1, rows, dim], out_element);
+
+            let x_bound = launcher
+                .arg(x.binding(), element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind x");
+            let w_bound = launcher
+                .arg(w.binding(), element)
+                .dimensions(&[D])
+                .vectorize(width)
+                .build()
+                .expect("bind weight");
+            let b_bound = launcher
+                .arg(b.binding(), element)
+                .dimensions(&[D])
+                .vectorize(width)
+                .build()
+                .expect("bind bias");
+            let out_bound = launcher
+                .arg(out.clone().binding(), out_element)
+                .dimensions(&[B, R, D])
+                .vectorize(width)
+                .build()
+                .expect("bind out");
+
+            prepared
+                .execute_raw::<Buffered, StoredTileOperand>(
+                    &client,
+                    LaunchOperands {
+                        partitioning: launcher.partitioning_arg(),
+                        operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                            [
+                                Some(x_bound.arg()),
+                                Some(w_bound.arg()),
+                                Some(b_bound.arg()),
+                                None,
+                                None,
+                                None,
+                            ],
+                            &[EPSILON],
+                        ),
+                        elements: [F32, element, element, out_element],
+                        output_width_count: width,
+                    },
+                    None,
+                    (out_bound, Write::Replace),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("layer_norm execute succeeds");
+
+            let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+            for row in 0..rows {
+                let row_in: Vec<f32> = (0..dim)
+                    .map(|col| round_elem(x_data[row * dim + col], element))
+                    .collect();
+                let mean = (row_in.iter().map(|&v| f64::from(v)).sum::<f64>() / dim as f64) as f32;
+                let var = row_in
+                    .iter()
+                    .map(|&v| {
+                        let d = v - mean;
+                        f64::from(d * d)
+                    })
+                    .sum::<f64>()
+                    / dim as f64;
+                let inv_std = (1.0 / (var + f64::from(EPSILON)).sqrt()) as f32;
+                for (col, &v) in row_in.iter().enumerate() {
+                    let wv = round_elem(w_data[col], element);
+                    let bv = round_elem(b_data[col], element);
+                    let expected = round_elem((v - mean) * inv_std * wv + bv, out_element);
+                    let got = out_host.get_f32(&[0, row, col]);
+                    assert_finite_close("layer_norm", row, col, got, expected, tol);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_aux_multi_scalar_and_const_f32_epilogues() {
+    // Epilogue A: tanh((rms_norm(x, w, eps) * 0.5 + bias) * s0 + s1)
+    struct TanhAffineNormProblem {
+        rows: usize,
+        dim: usize,
+    }
+    impl Composable for TanhAffineNormProblem {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+            let x = recorder.input(&[ROW_DIM, COL_DIM]);
+            let weight = recorder.input(&[COL_DIM]);
+            let bias = recorder.input(&[COL_DIM]);
+            let eps = recorder.scalar();
+            let s0 = recorder.scalar();
+            let s1 = recorder.scalar();
+            let c_half = recorder.map(MapOp::ConstF32(0.5f32.to_bits()), &[]);
+            let sq = recorder.map(MapOp::Mul, &[x, x]);
+            let sum = recorder.reduce(sq, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+            let mean = recorder.map(MapOp::DivExtent { dim: COL_DIM }, &[sum]);
+            let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
+            let norm = recorder.map(MapOp::Mul, &[x, rsqrt]);
+            let weighted = recorder.map(MapOp::Mul, &[norm, weight]);
+            let halved = recorder.map(MapOp::Mul, &[weighted, c_half]);
+            let biased = recorder.map(MapOp::Add, &[halved, bias]);
+            let scaled = recorder.map(MapOp::Mul, &[biased, s0]);
+            let shifted = recorder.map(MapOp::Add, &[scaled, s1]);
+            let out = recorder.map(MapOp::Tanh, &[shifted]);
+            recorder.output(out).dynamic(&[ROW_DIM]);
+            recorder.bind(OperandBindingSpec::plain(x, F32));
+            recorder.bind(OperandBindingSpec::plain(weight, F32));
+            recorder.bind(OperandBindingSpec::plain(bias, F32));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    // Epilogue B: rms_norm(x, w, eps) * silu(gate) + residual (1D [D] + two 2D [R, D] aux tiles)
+    struct GatedResidualNormProblem {
+        rows: usize,
+        dim: usize,
+    }
+    impl Composable for GatedResidualNormProblem {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+            let x = recorder.input(&[ROW_DIM, COL_DIM]);
+            let weight = recorder.input(&[COL_DIM]);
+            let gate = recorder.input(&[ROW_DIM, COL_DIM]);
+            let residual = recorder.input(&[ROW_DIM, COL_DIM]);
+            let eps = recorder.scalar();
+            let sq = recorder.map(MapOp::Mul, &[x, x]);
+            let sum = recorder.reduce(sq, Algebra::Monoid(Monoid::Sum), &[COL_DIM]);
+            let mean = recorder.map(MapOp::DivExtent { dim: COL_DIM }, &[sum]);
+            let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
+            let norm = recorder.map(MapOp::Mul, &[x, rsqrt]);
+            let weighted = recorder.map(MapOp::Mul, &[norm, weight]);
+            let silu_gate = recorder.map(MapOp::Silu, &[gate]);
+            let gated = recorder.map(MapOp::Mul, &[weighted, silu_gate]);
+            let out = recorder.map(MapOp::Add, &[gated, residual]);
+            recorder.output(out).dynamic(&[ROW_DIM]);
+            recorder.bind(OperandBindingSpec::plain(x, F32));
+            recorder.bind(OperandBindingSpec::plain(weight, F32));
+            recorder.bind(OperandBindingSpec::plain(gate, F32));
+            recorder.bind(OperandBindingSpec::plain(residual, F32));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, dim) = (5, 111);
+    let (x_data, r_data) = synthetic_inputs(rows, dim);
+    let w_data: Vec<f32> = (0..dim)
+        .map(|i| ((i * 11) % 17) as f32 / 8.0 + 0.25)
+        .collect();
+    let b_data: Vec<f32> = (0..dim)
+        .map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) / 8.0)
+        .collect();
+    let g_data: Vec<f32> = (0..rows * dim)
+        .map(|i| (((i * 9 + 5) % 23) as f32 - 11.0) / 8.0)
+        .collect();
+    let (s0, s1) = (0.75f32, -0.25f32);
+
+    // Run Epilogue A
+    let prob_a = TanhAffineNormProblem { rows, dim };
+    for settings in all_row_reduce_settings() {
+        let Some(prepared) = prepare_or_skip(&hw, &prob_a, &settings) else {
+            continue;
+        };
+        let launcher = prepared.launcher(&client).expect("launcher builds");
+        let width = prepared.width();
+        let make = |values: Vec<f32>, shape| {
+            TestInput::builder(client.clone(), shape)
+                .dtype(F32)
+                .custom(values)
+                .generate_without_host_data()
+        };
+        let x = make(x_data.clone(), shape![1, rows, dim]);
+        let w = make(w_data.clone(), shape![dim]);
+        let b = make(b_data.clone(), shape![dim]);
+        let out = make(vec![0.0; rows * dim], shape![1, rows, dim]);
+        let x_bound = launcher
+            .arg(x.binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind x");
+        let w_bound = launcher
+            .arg(w.binding(), F32)
+            .dimensions(&[D])
+            .vectorize(width)
+            .build()
+            .expect("bind w");
+        let b_bound = launcher
+            .arg(b.binding(), F32)
+            .dimensions(&[D])
+            .vectorize(width)
+            .build()
+            .expect("bind b");
+        let out_bound = launcher
+            .arg(out.clone().binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind out");
+
+        prepared
+            .execute_raw::<Buffered, StoredTileOperand>(
+                &client,
+                LaunchOperands {
+                    partitioning: launcher.partitioning_arg(),
+                    operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                        [
+                            Some(x_bound.arg()),
+                            Some(w_bound.arg()),
+                            Some(b_bound.arg()),
+                            None,
+                            None,
+                            None,
+                        ],
+                        &[EPSILON, s0, s1],
+                    ),
+                    elements: [F32, F32, F32, F32],
+                    output_width_count: width,
+                },
+                None,
+                (out_bound, Write::Replace),
+                None,
+                None,
+                None,
+            )
+            .expect("epilogue A execute succeeds");
+
+        let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+        for row in 0..rows {
+            let row_slice = &x_data[row * dim..(row + 1) * dim];
+            let mean = row_slice.iter().map(|&v| f64::from(v * v)).sum::<f64>() / dim as f64;
+            let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
+            for (col, &v) in row_slice.iter().enumerate() {
+                let norm = v * factor * w_data[col];
+                let expected = ((norm * 0.5 + b_data[col]) * s0 + s1).tanh();
+                let got = out_host.get_f32(&[0, row, col]);
+                assert_finite_close("tanh_affine_norm", row, col, got, expected, 1e-4);
+            }
+        }
+    }
+
+    // Run Epilogue B
+    let prob_b = GatedResidualNormProblem { rows, dim };
+    for settings in all_row_reduce_settings() {
+        let Some(prepared) = prepare_or_skip(&hw, &prob_b, &settings) else {
+            continue;
+        };
+        let launcher = prepared.launcher(&client).expect("launcher builds");
+        let width = prepared.width();
+        let make = |values: Vec<f32>, shape| {
+            TestInput::builder(client.clone(), shape)
+                .dtype(F32)
+                .custom(values)
+                .generate_without_host_data()
+        };
+        let x = make(x_data.clone(), shape![1, rows, dim]);
+        let w = make(w_data.clone(), shape![dim]);
+        let g = make(g_data.clone(), shape![1, rows, dim]);
+        let r = make(r_data.clone(), shape![1, rows, dim]);
+        let out = make(vec![0.0; rows * dim], shape![1, rows, dim]);
+        let x_bound = launcher
+            .arg(x.binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind x");
+        let w_bound = launcher
+            .arg(w.binding(), F32)
+            .dimensions(&[D])
+            .vectorize(width)
+            .build()
+            .expect("bind w");
+        let g_bound = launcher
+            .arg(g.binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind g");
+        let r_bound = launcher
+            .arg(r.binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind r");
+        let out_bound = launcher
+            .arg(out.clone().binding(), F32)
+            .dimensions(&[B, R, D])
+            .vectorize(width)
+            .build()
+            .expect("bind out");
+
+        prepared
+            .execute_raw::<Buffered, StoredTileOperand>(
+                &client,
+                LaunchOperands {
+                    partitioning: launcher.partitioning_arg(),
+                    operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                        [
+                            Some(x_bound.arg()),
+                            Some(w_bound.arg()),
+                            Some(g_bound.arg()),
+                            Some(r_bound.arg()),
+                            None,
+                            None,
+                        ],
+                        &[EPSILON],
+                    ),
+                    elements: [F32, F32, F32, F32],
+                    output_width_count: width,
+                },
+                None,
+                (out_bound, Write::Replace),
+                None,
+                None,
+                None,
+            )
+            .expect("epilogue B execute succeeds");
+
+        let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+        for row in 0..rows {
+            let row_slice = &x_data[row * dim..(row + 1) * dim];
+            let mean = row_slice.iter().map(|&v| f64::from(v * v)).sum::<f64>() / dim as f64;
+            let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
+            for (col, &v) in row_slice.iter().enumerate() {
+                let idx = row * dim + col;
+                let gv = g_data[idx];
+                let silu_g = gv / (1.0 + (-gv).exp());
+                let expected = (v * factor * w_data[col]) * silu_g + r_data[idx];
+                let got = out_host.get_f32(&[0, row, col]);
+                assert_finite_close("gated_residual_norm", row, col, got, expected, 1e-4);
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_float_cube_map_with_multi_scalar_and_const_f32() {
+    struct MixedMapProblem {
+        rows: usize,
+        dim: usize,
+    }
+    impl Composable for MixedMapProblem {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            recorder.dims(&[(ROW_DIM, self.rows), (COL_DIM, self.dim)]);
+            let a = recorder.input(&[ROW_DIM, COL_DIM]);
+            let b = recorder.input(&[ROW_DIM, COL_DIM]);
+            let s0 = recorder.scalar();
+            let s1 = recorder.scalar();
+            let c_half = recorder.map(MapOp::ConstF32(0.5f32.to_bits()), &[]);
+            let ah = recorder.map(MapOp::Mul, &[a, c_half]);
+            let sum = recorder.map(MapOp::Add, &[ah, b]);
+            let scaled = recorder.map(MapOp::Mul, &[sum, s0]);
+            let shifted = recorder.map(MapOp::Add, &[scaled, s1]);
+            let out = recorder.map(MapOp::Sigmoid, &[shifted]);
+            recorder.output(out).dynamic(&[ROW_DIM]);
+            recorder.bind(OperandBindingSpec::plain(a, F16));
+            recorder.bind(OperandBindingSpec::plain(b, F16));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, dim) = (5, 111);
+    let (a_data, b_data) = synthetic_inputs(rows, dim);
+    let (s0, s1) = (1.25f32, -0.5f32);
+    let problem = MixedMapProblem { rows, dim };
+    let settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+        return;
+    };
+    let launcher = prepared.launcher(&client).expect("launcher builds");
+    let width = prepared.width();
+    let a = TestInput::builder(client.clone(), shape![rows, dim])
+        .dtype(F16)
+        .custom(a_data.clone())
+        .generate_without_host_data();
+    let b = TestInput::builder(client.clone(), shape![rows, dim])
+        .dtype(F16)
+        .custom(b_data.clone())
+        .generate_without_host_data();
+    let out = TestInput::builder(client.clone(), shape![rows, dim])
+        .dtype(F32)
+        .zeros()
+        .generate_without_host_data();
+    let a_bound = launcher
+        .arg(a.binding(), F16)
+        .dimensions(&[R, D])
+        .vectorize(width)
+        .build()
+        .expect("bind a");
+    let b_bound = launcher
+        .arg(b.binding(), F16)
+        .dimensions(&[R, D])
+        .vectorize(width)
+        .build()
+        .expect("bind b");
+    let out_bound = launcher
+        .arg(out.clone().binding(), F32)
+        .dimensions(&[R, D])
+        .vectorize(width)
+        .build()
+        .expect("bind out");
+
+    prepared
+        .execute_raw::<Buffered, StoredTileOperand>(
+            &client,
+            LaunchOperands {
+                partitioning: launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::with_inputs_and_f32_scalars(
+                    [
+                        Some(a_bound.arg()),
+                        Some(b_bound.arg()),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                    &[s0, s1],
+                ),
+                elements: [F32, F16, F16, F32],
+                output_width_count: width,
+            },
+            None,
+            (out_bound, Write::Replace),
+            None,
+            None,
+            None,
+        )
+        .expect("mixed map execute succeeds");
+
+    let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for row in 0..rows {
+        for col in 0..dim {
+            let idx = row * dim + col;
+            let av = round_elem(a_data[idx], F16);
+            let bv = round_elem(b_data[idx], F16);
+            let z = (av * 0.5 + bv) * s0 + s1;
+            let expected = 1.0 / (1.0 + (-z).exp());
+            let got = out_host.get_f32(&[row, col]);
+            assert_finite_close("mixed_map", row, col, got, expected, 2e-4);
+        }
+    }
+}

@@ -1,5 +1,5 @@
-use super::region_bounds::{RegionBoxBounds, build_region_views};
-use crate::map::{MapProgram, eval_program_f32};
+use super::region_bounds::RegionBoxBounds;
+use crate::map::{MapInputTiles, MapProgram, eval_program_f32};
 use crate::row_store::{BoundScalar, Nvfp4OutputLayout, Nvfp4Packing};
 use cubecl::ir::ElemType;
 use cubecl::quant::scheme::ScaleDtype;
@@ -55,8 +55,8 @@ impl CubeRegionNvfp4MapMicrokernel {
 
 #[cube]
 impl CubeRegionNvfp4MapMicrokernel {
-    /// Evaluates the configured [`MapProgram`] over `(in0, in1, in2, in3)` and optional `scalar0`
-    /// across the cube's `[bounds.box_row_count, bounds.box_col_count]` Region at
+    /// Evaluates the configured [`MapProgram`] over `inputs` and runtime `scalars` across the
+    /// cube's `[bounds.box_row_count, bounds.box_col_count]` Region at
     /// `(bounds.row_origin, bounds.col_origin)`, writing packed NVFP4 words and packed `ue4m3`
     /// block-scale words directly to global memory.
     ///
@@ -67,9 +67,9 @@ impl CubeRegionNvfp4MapMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - The configured program has `input_count` in `1..=MAX_MAP_INPUT_COUNT`, references operand
-    ///   `0` (`in0`), and every active `operand_index` in `1..=3` names a `ComptimeOption::Some`
-    ///   tile. `scalar0` is `Some` iff the program reads `Scalar0`.
+    /// - The configured program has `input_count` in `1..=MAX_MAP_INPUT_COUNT`, and every active
+    ///   `operand_index` names a `ComptimeOption::Some` slot in `inputs`. `scalars` holds at least
+    ///   `self.program().scalar_count` runtime `f32` values.
     /// - After applying each view's optional role restriction, every active input view is a dense,
     ///   unswizzled memory tile on the same Subspace holding finite float values of the facade's
     ///   element type, with `bounds.box_row_count * bounds.box_col_count == view.space().cells()`,
@@ -101,11 +101,8 @@ impl CubeRegionNvfp4MapMicrokernel {
     #[allow(clippy::too_many_arguments)]
     pub fn map(
         &self,
-        in0: &Tile,
-        in1: &ComptimeOption<Tile>,
-        in2: &ComptimeOption<Tile>,
-        in3: &ComptimeOption<Tile>,
-        scalar0: ComptimeOption<f32>,
+        inputs: &MapInputTiles,
+        scalars: &Sequence<f32>,
         bounds: RegionBoxBounds,
         bound: &BoundScalar,
         layout: &Nvfp4OutputLayout,
@@ -114,17 +111,14 @@ impl CubeRegionNvfp4MapMicrokernel {
     ) {
         let define!(E) = comptime!(self.element);
         cube_region_nvfp4_map_microkernel::<E>(
-            in0,
-            in1,
-            in2,
-            in3,
-            scalar0,
+            inputs,
+            scalars,
             &bounds,
             bound,
             layout,
             out_words,
             out_scales,
-            comptime!(self.program),
+            self.program,
         )
     }
 }
@@ -141,11 +135,8 @@ impl CubeRegionNvfp4MapMicrokernel {
 ///   which writes it to `out_scales`.
 #[cube]
 fn cube_region_nvfp4_map_microkernel<E: Float>(
-    in0: &Tile,
-    in1: &ComptimeOption<Tile>,
-    in2: &ComptimeOption<Tile>,
-    in3: &ComptimeOption<Tile>,
-    scalar0: ComptimeOption<f32>,
+    inputs: &MapInputTiles,
+    scalars: &Sequence<f32>,
     bounds: &RegionBoxBounds,
     bound: &BoundScalar,
     layout: &Nvfp4OutputLayout,
@@ -153,7 +144,7 @@ fn cube_region_nvfp4_map_microkernel<E: Float>(
     out_scales: &mut Box<[u32]>,
     #[comptime] program: MapProgram,
 ) {
-    let views = build_region_views(in0, in1, in2, in3, program);
+    let views = inputs.build_views(program);
     let first_view = views.index(0usize);
     let space = comptime!(first_view.space());
     #[unroll]
@@ -170,8 +161,8 @@ fn cube_region_nvfp4_map_microkernel<E: Float>(
             "cube_region_nvfp4_map_microkernel: input vector width ({width}) must be a power of two"
         ));
     }
-    let box_m = comptime!(bounds.box_row_count);
-    let box_n = comptime!(bounds.box_col_count);
+    let box_m = bounds.box_row_count;
+    let box_n = bounds.box_col_count;
     let packing = comptime!(Nvfp4Packing::nvfp4());
     comptime!(assert!(
         box_n > 0
@@ -203,7 +194,7 @@ fn cube_region_nvfp4_map_microkernel<E: Float>(
         // Clamp inactive groups to 0 so every lane stays in bounds of SMEM and executes every
         // plane shuffle in uniform control flow.
         let safe_group = select(active, group_idx, 0u32);
-        let y = eval_eight::<E>(&views, safe_group, lane_in_group, scalar0, program);
+        let y = eval_eight::<E>(&views, safe_group, lane_in_group, scalars, program);
         let (word, packed_scales) = quantize_eight(y, inv_coarse, group_base);
 
         let r = m_start + safe_group / groups_per_row;
@@ -229,7 +220,7 @@ fn eval_eight<E: Float>(
     views: &Sequence<Tile>,
     group: u32,
     lane_in_group: u32,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     #[comptime] program: MapProgram,
 ) -> Vector<f32, Const<8>> {
     let mut loaded = Sequence::<Vector<f32, Const<8>>>::new();
@@ -239,7 +230,7 @@ fn eval_eight<E: Float>(
         let size!(W) = view.vector_size();
         loaded.push(read_eight::<E, W>(view, group, lane_in_group));
     }
-    eval_program_f32::<Const<8>>(&loaded, scalar0, program)
+    eval_program_f32::<Const<8>>(&loaded, scalars, program)
 }
 
 /// Computes the 16-element block scale via lane-pair shuffle over `y`, quantizes to 1 packed
@@ -434,7 +425,7 @@ mod tests {
             step_count: 1,
             steps,
             output_step_index: 0,
-            has_scalar_input: false,
+            scalar_count: 0,
         };
         let elem = ElemType::Float(FloatKind::BF16);
         let mk = CubeRegionNvfp4MapMicrokernel::new(elem, program);

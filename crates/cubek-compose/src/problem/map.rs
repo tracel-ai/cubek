@@ -21,6 +21,32 @@ pub enum MapOp {
     Mul,
     /// Elementwise division.
     Div,
+    /// Elementwise negation (`-x`).
+    Neg,
+    /// Elementwise absolute value (`|x|`).
+    Abs,
+    /// Elementwise natural exponential (`e^x`).
+    Exp,
+    /// Elementwise natural logarithm (`ln(x)`).
+    Log,
+    /// Elementwise base-2 logarithm (`log2(x)`).
+    Log2,
+    /// Elementwise square root (`sqrt(x)`).
+    Sqrt,
+    /// Elementwise reciprocal square root (`1 / sqrt(x)`).
+    Rsqrt,
+    /// Elementwise reciprocal (`1 / x`).
+    Recip,
+    /// Elementwise hyperbolic tangent (`tanh(x)`).
+    Tanh,
+    /// Elementwise logistic sigmoid (`1 / (1 + e^-x)`).
+    Sigmoid,
+    /// Elementwise minimum (`min(x, y)`).
+    Min,
+    /// Elementwise maximum (`max(x, y)`).
+    Max,
+    /// Compile-time `f32` constant materialized from its IEEE 754 bit pattern.
+    ConstF32(u32),
     /// Elementwise division by the extent of `dim` in the composition's space, cast to float.
     DivExtent {
         /// Dimension whose extent divides each element of the input operand.

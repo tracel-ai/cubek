@@ -50,7 +50,7 @@ fn swiglu_region_program() -> MapProgram {
         step_count: 2,
         steps,
         output_step_index: 1,
-        has_scalar_input: false,
+        scalar_count: 0,
     }
 }
 
@@ -69,7 +69,7 @@ fn single_scaled_silu_program() -> MapProgram {
     steps[1] = MapStep {
         op: MapStepOp::Mul,
         lhs: MapOperand::Step(0),
-        rhs: MapOperand::Scalar0,
+        rhs: MapOperand::Scalar(0),
     };
     MapProgram {
         input_count: 1,
@@ -77,7 +77,7 @@ fn single_scaled_silu_program() -> MapProgram {
         step_count: 2,
         steps,
         output_step_index: 1,
-        has_scalar_input: true,
+        scalar_count: 1,
     }
 }
 
@@ -105,7 +105,7 @@ fn binary_scaled_relu_mul_program() -> MapProgram {
     steps[2] = MapStep {
         op: MapStepOp::Mul,
         lhs: MapOperand::Step(1),
-        rhs: MapOperand::Scalar0,
+        rhs: MapOperand::Scalar(0),
     };
     MapProgram {
         input_count: 2,
@@ -113,7 +113,7 @@ fn binary_scaled_relu_mul_program() -> MapProgram {
         step_count: 3,
         steps,
         output_step_index: 2,
-        has_scalar_input: true,
+        scalar_count: 1,
     }
 }
 
@@ -1023,7 +1023,7 @@ fn cube_region_map_three_and_four_inputs_match_mirror() {
         step_count: 2,
         steps: steps3,
         output_step_index: 1,
-        has_scalar_input: false,
+        scalar_count: 0,
     };
 
     let mut steps4 = steps3;
@@ -1038,7 +1038,7 @@ fn cube_region_map_three_and_four_inputs_match_mirror() {
         step_count: 3,
         steps: steps4,
         output_step_index: 2,
-        has_scalar_input: false,
+        scalar_count: 0,
     };
 
     let (rows, cols) = (12usize, 16usize);

@@ -6,14 +6,22 @@ use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::map::MapProgram;
 use cubek_microkernel::map::cube::{
     CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel, RegionBoxBounds,
 };
+use cubek_microkernel::map::{MapInputTiles, MapProgram};
 use cubek_microkernel::row_store::{
     BoundScalar, BoundScalarArgs, Nvfp4OutputLayout, Nvfp4OutputLayoutArgs,
 };
 use cubek_std::matmul_dimensions::{M, N, S};
+
+fn opt_scalar_sequence(scalar0: Option<f32>) -> SequenceArg<f32> {
+    let mut seq = SequenceArg::new();
+    if let Some(value) = scalar0 {
+        seq.push(value);
+    }
+    seq
+}
 
 /// Where a cube reads its primary input region from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +69,7 @@ impl RegionMapLaunch {
     ) -> Result<(), Decline> {
         let (launcher, microkernel, input_width, shared) = self.prepare_launcher(client)?;
         let spec0 = self.input0_spec();
-        let scalar_arg = match scalar0 {
-            Some(v) => ComptimeOptionArgs::Some(v),
-            None => ComptimeOptionArgs::None,
-        };
+        let scalars = opt_scalar_sequence(scalar0);
         // SAFETY: operands are bound through `launcher` at the problem's exact extents.
         unsafe {
             cube_region_map_kernel::launch_unchecked(
@@ -76,7 +81,7 @@ impl RegionMapLaunch {
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::None,
                 TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
-                scalar_arg,
+                scalars,
                 launcher.partitioning_arg(),
                 microkernel,
                 shared,
@@ -132,10 +137,7 @@ impl RegionMapLaunch {
             )),
             None => ComptimeOptionArgs::None,
         };
-        let scalar_arg = match scalar0 {
-            Some(v) => ComptimeOptionArgs::Some(v),
-            None => ComptimeOptionArgs::None,
-        };
+        let scalars = opt_scalar_sequence(scalar0);
         // SAFETY: operands are bound through `launcher` at the problem's exact extents.
         unsafe {
             cube_region_map_kernel::launch_unchecked(
@@ -147,7 +149,7 @@ impl RegionMapLaunch {
                 opt_arg(in2),
                 opt_arg(in3),
                 TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
-                scalar_arg,
+                scalars,
                 launcher.partitioning_arg(),
                 microkernel,
                 shared,
@@ -172,10 +174,7 @@ impl RegionMapLaunch {
     ) -> Result<(), Decline> {
         let (launcher, microkernel, input_width, shared) = self.prepare_launcher(client)?;
         let spec0 = self.input0_spec();
-        let scalar_arg = match scalar0 {
-            Some(v) => ComptimeOptionArgs::Some(v),
-            None => ComptimeOptionArgs::None,
-        };
+        let scalars = opt_scalar_sequence(scalar0);
         // SAFETY: operands are bound through `launcher`, and `amax` holds one 32-bit atomic word.
         unsafe {
             cube_region_map_with_amax_kernel::launch_unchecked(
@@ -184,7 +183,7 @@ impl RegionMapLaunch {
                 launcher.cube_dim(),
                 TileTensorLaunch::new(in0, self.element, input_width, spec0),
                 TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
-                scalar_arg,
+                scalars,
                 amax,
                 valid_rows as u32,
                 valid_cols as u32,
@@ -216,10 +215,7 @@ impl RegionMapLaunch {
         let (launcher, _, input_width, shared) = self.prepare_launcher(client)?;
         let spec0 = self.input0_spec();
         let microkernel = CubeRegionNvfp4MapMicrokernel::new(self.element, self.program);
-        let scalar_arg = match scalar0 {
-            Some(v) => ComptimeOptionArgs::Some(v),
-            None => ComptimeOptionArgs::None,
-        };
+        let scalars = opt_scalar_sequence(scalar0);
         // SAFETY: `in0` is bound through `launcher`, and `out_words`, `out_scales`, and `bound`
         // are sized for `layout` over `[0..valid_rows, 0..valid_cols)`.
         unsafe {
@@ -228,7 +224,7 @@ impl RegionMapLaunch {
                 launcher.cube_count(),
                 launcher.cube_dim(),
                 TileTensorLaunch::new(in0, self.element, input_width, spec0),
-                scalar_arg,
+                scalars,
                 bound,
                 layout,
                 out_words,
@@ -312,7 +308,7 @@ fn cube_region_map_kernel<E: Float>(
     in2: &ComptimeOption<TileTensor<'_>>,
     in3: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     partitioning: Partitioning,
     #[comptime] microkernel: CubeRegionMapMicrokernel,
     #[comptime] shared: bool,
@@ -332,13 +328,25 @@ fn cube_region_map_kernel<E: Float>(
             let mut boxed = read0.smem_box();
             boxed.copy_from(&read0);
             sync_cube();
-            microkernel
-                .runtime()
-                .map(&boxed, &read1, &read2, &read3, &o.at(&cube), scalar0);
+            let inputs = MapInputTiles {
+                in0: ComptimeOption::new_Some(boxed),
+                in1: read1,
+                in2: read2,
+                in3: read3,
+                in4: ComptimeOption::new_None(),
+                in5: ComptimeOption::new_None(),
+            };
+            microkernel.runtime().map(&inputs, &o.at(&cube), &scalars);
         } else {
-            microkernel
-                .runtime()
-                .map(&read0, &read1, &read2, &read3, &o.at(&cube), scalar0);
+            let inputs = MapInputTiles {
+                in0: ComptimeOption::new_Some(read0),
+                in1: read1,
+                in2: read2,
+                in3: read3,
+                in4: ComptimeOption::new_None(),
+                in5: ComptimeOption::new_None(),
+            };
+            microkernel.runtime().map(&inputs, &o.at(&cube), &scalars);
         }
     }
 }
@@ -347,7 +355,7 @@ fn cube_region_map_kernel<E: Float>(
 ///
 /// - `in0`: primary region input tile tensor.
 /// - `out`: output tile tensor.
-/// - `scalar0`: optional runtime `f32` scalar.
+/// - `scalars`: runtime `f32` scalar sequence.
 /// - `amax`: 1-word `Atomic<u32>` holding the non-negative `f32` bit-pattern of the running max.
 /// - `valid_rows`, `valid_cols`: logical output extents past which cells are excluded from `amax`.
 /// - `partitioning`: cubes over `in0` and `out`.
@@ -363,7 +371,7 @@ fn cube_region_map_kernel<E: Float>(
 fn cube_region_map_with_amax_kernel<E: Float>(
     in0: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     amax: &[Atomic<u32>],
     valid_rows: u32,
     valid_cols: u32,
@@ -376,7 +384,6 @@ fn cube_region_map_with_amax_kernel<E: Float>(
 ) {
     let x0 = in0.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
-    let none = ComptimeOption::new_None();
     for cube in &partitioning {
         let read0 = x0.at(&cube);
         let bounds = RegionBoxBounds {
@@ -391,27 +398,29 @@ fn cube_region_map_with_amax_kernel<E: Float>(
             let mut boxed = read0.smem_box();
             boxed.copy_from(&read0);
             sync_cube();
-            microkernel.runtime().map_with_amax(
-                &boxed,
-                &none,
-                &none,
-                &none,
-                &o.at(&cube),
-                scalar0,
-                amax,
-                bounds,
-            );
+            let inputs = MapInputTiles {
+                in0: ComptimeOption::new_Some(boxed),
+                in1: ComptimeOption::new_None(),
+                in2: ComptimeOption::new_None(),
+                in3: ComptimeOption::new_None(),
+                in4: ComptimeOption::new_None(),
+                in5: ComptimeOption::new_None(),
+            };
+            microkernel
+                .runtime()
+                .map_with_amax(&inputs, &o.at(&cube), &scalars, amax, bounds);
         } else {
-            microkernel.runtime().map_with_amax(
-                &read0,
-                &none,
-                &none,
-                &none,
-                &o.at(&cube),
-                scalar0,
-                amax,
-                bounds,
-            );
+            let inputs = MapInputTiles {
+                in0: ComptimeOption::new_Some(read0),
+                in1: ComptimeOption::new_None(),
+                in2: ComptimeOption::new_None(),
+                in3: ComptimeOption::new_None(),
+                in4: ComptimeOption::new_None(),
+                in5: ComptimeOption::new_None(),
+            };
+            microkernel
+                .runtime()
+                .map_with_amax(&inputs, &o.at(&cube), &scalars, amax, bounds);
         }
     }
 }
@@ -419,7 +428,7 @@ fn cube_region_map_with_amax_kernel<E: Float>(
 /// Component-test launch kernel for [`CubeRegionNvfp4MapMicrokernel::map`].
 ///
 /// - `in0`: primary region input tile tensor.
-/// - `scalar0`: optional runtime `f32` scalar.
+/// - `scalars`: runtime `f32` scalar sequence.
 /// - `bound`: 1-element calibration bound driving the NVFP4 coarse scale.
 /// - `layout`: output word/scale index layout (`Rows` or `TileOrder`).
 /// - `out_words`: packed `e2m1` output `u32` words.
@@ -437,7 +446,7 @@ fn cube_region_map_with_amax_kernel<E: Float>(
 #[cube(launch_unchecked)]
 fn cube_region_map_nvfp4_kernel<E: Float>(
     in0: &TileTensor<'_>,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     bound: &BoundScalar,
     layout: &Nvfp4OutputLayout,
     out_words: &mut Box<[u32]>,
@@ -452,7 +461,6 @@ fn cube_region_map_nvfp4_kernel<E: Float>(
     #[define(E)] _element: ElemType,
 ) {
     let x0 = in0.tile(&partitioning);
-    let none = ComptimeOption::new_None();
     for cube in &partitioning {
         let read0 = x0.at(&cube);
         let bounds = RegionBoxBounds {
@@ -466,7 +474,7 @@ fn cube_region_map_nvfp4_kernel<E: Float>(
         if shared {
             run_nvfp4_staged(
                 &read0,
-                scalar0,
+                &scalars,
                 bounds,
                 bound,
                 layout,
@@ -475,8 +483,16 @@ fn cube_region_map_nvfp4_kernel<E: Float>(
                 microkernel,
             );
         } else {
+            let inputs = MapInputTiles {
+                in0: ComptimeOption::new_Some(read0),
+                in1: ComptimeOption::new_None(),
+                in2: ComptimeOption::new_None(),
+                in3: ComptimeOption::new_None(),
+                in4: ComptimeOption::new_None(),
+                in5: ComptimeOption::new_None(),
+            };
             microkernel.runtime().map(
-                &read0, &none, &none, &none, scalar0, bounds, bound, layout, out_words, out_scales,
+                &inputs, &scalars, bounds, bound, layout, out_words, out_scales,
             );
         }
     }
@@ -485,7 +501,7 @@ fn cube_region_map_nvfp4_kernel<E: Float>(
 #[cube]
 fn run_nvfp4_staged(
     read0: &cubecl::tile::Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: RegionBoxBounds,
     bound: &BoundScalar,
     layout: &Nvfp4OutputLayout,
@@ -496,9 +512,16 @@ fn run_nvfp4_staged(
     let mut boxed = read0.smem_box();
     boxed.copy_from(read0);
     sync_cube();
-    let none = ComptimeOption::new_None();
+    let inputs = MapInputTiles {
+        in0: ComptimeOption::new_Some(boxed),
+        in1: ComptimeOption::new_None(),
+        in2: ComptimeOption::new_None(),
+        in3: ComptimeOption::new_None(),
+        in4: ComptimeOption::new_None(),
+        in5: ComptimeOption::new_None(),
+    };
     microkernel.runtime().map(
-        &boxed, &none, &none, &none, scalar0, bounds, bound, layout, out_words, out_scales,
+        &inputs, scalars, bounds, bound, layout, out_words, out_scales,
     );
 }
 

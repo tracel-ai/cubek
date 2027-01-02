@@ -8,7 +8,7 @@ use cubecl::tile::{
 };
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeMapMicrokernelSettings};
-use cubek_microkernel::map::{MapProgram, MapTileOperand, MapWorkItem};
+use cubek_microkernel::map::{MapInputTiles, MapProgram, MapTileOperand, MapWorkItem};
 use cubek_microkernel::row_store::{CubeStage, ROWS, RowStore, WIDTH};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::batch_dimension;
@@ -20,28 +20,42 @@ pub const R: Dimension = ROWS;
 pub const H: Dimension = batch_dimension(0);
 pub const D: Dimension = WIDTH;
 
+fn f32_sequence_arg(values: &[f32]) -> SequenceArg<f32> {
+    let mut seq = SequenceArg::new();
+    for &value in values {
+        seq.push(value);
+    }
+    seq
+}
+
 /// A cube map microkernel ready to launch over `rows` rows, its operands bound at `width`.
 #[derive(Debug, Clone, Copy)]
 pub struct MapLaunch {
     pub microkernel: CubeMapMicrokernel,
     pub item: MapWorkItem,
+    pub out_element: ElemType,
     pub rows: usize,
     pub width: usize,
 }
 
 impl MapLaunch {
-    /// Selects the cube map microkernel for `program` over `batch`'s rows of `element`.
-    pub fn new(
+    /// Selects the cube map microkernel for `program` reading `element` and writing `out_element`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mixed(
         hw: &Hardware,
         program: MapProgram,
         element: ElemType,
+        out_element: ElemType,
         batch: RowBatch,
         settings: &CubeMapMicrokernelSettings,
         planned: Lines,
         bound: Lines,
     ) -> Result<Self, Decline> {
         let RowBatch { rows, dim } = batch;
-        let ceiling = |_| hw.vector_ceiling(element);
+        let shared_ceiling = hw
+            .vector_ceiling(element)
+            .min(hw.vector_ceiling(out_element));
+        let ceiling = |_| shared_ceiling;
         let mut vectorization = Vectorization::new();
         for requirement in MapTileOperand::along_run(program.distinct_operand_count(), dim) {
             vectorization.require(requirement);
@@ -59,6 +73,7 @@ impl MapLaunch {
         Ok(Self {
             microkernel,
             item,
+            out_element,
             rows,
             width,
         })
@@ -97,7 +112,7 @@ impl MapLaunch {
             cube_dim: partitioning.cube_dim(self.microkernel.unit_count() as u32),
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
-        let (element, width) = (self.item.element, self.width);
+        let (element, out_element, width) = (self.item.element, self.out_element, self.width);
         // SAFETY: both operands are bound through the launcher at the problem's own extents.
         unsafe {
             cube_map_kernel::launch_unchecked(
@@ -111,24 +126,24 @@ impl MapLaunch {
                     TileSpec::direct(&[R, H, D]),
                 )),
                 ComptimeOptionArgs::None,
-                TileTensorLaunch::new(out, element, width, TileSpec::direct(&[R, D])),
-                ComptimeOptionArgs::None,
+                TileTensorLaunch::new(out, out_element, width, TileSpec::direct(&[R, D])),
+                f32_sequence_arg(&[]),
                 launcher.partitioning_arg(),
                 self.microkernel,
-                element,
+                [element, out_element],
             );
         }
         Ok(())
     }
 
-    /// Launches a 2-input program with optional scalar over `[rows, dim]` -> `[rows, dim]`.
-    pub fn launch_binary_scalar(
+    /// Launches a 2-input program with runtime `scalars` over `[rows, dim]` -> `[rows, dim]`.
+    pub fn launch_binary_scalars(
         &self,
         client: &Client,
         in0: TensorArg,
         in1: TensorArg,
         out: TensorArg,
-        scalar0: Option<f32>,
+        scalars: &[f32],
     ) -> Result<(), Decline> {
         let store = self.item.store;
         let space = Space::new(
@@ -155,11 +170,7 @@ impl MapLaunch {
             cube_dim: partitioning.cube_dim(self.microkernel.unit_count() as u32),
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
-        let (element, width) = (self.item.element, self.width);
-        let scalar_arg = match scalar0 {
-            Some(v) => ComptimeOptionArgs::Some(v),
-            None => ComptimeOptionArgs::None,
-        };
+        let (element, out_element, width) = (self.item.element, self.out_element, self.width);
         // SAFETY: all operands are bound through the launcher at the problem's own extents.
         unsafe {
             cube_map_kernel::launch_unchecked(
@@ -178,11 +189,11 @@ impl MapLaunch {
                     width,
                     TileSpec::direct(&[R, D]),
                 )),
-                TileTensorLaunch::new(out, element, width, TileSpec::direct(&[R, D])),
-                scalar_arg,
+                TileTensorLaunch::new(out, out_element, width, TileSpec::direct(&[R, D])),
+                f32_sequence_arg(scalars),
                 launcher.partitioning_arg(),
                 self.microkernel,
-                element,
+                [element, out_element],
             );
         }
         Ok(())
@@ -194,33 +205,34 @@ impl MapLaunch {
 /// - `in0`: optional primary input tile tensor.
 /// - `in1`: optional secondary input tile tensor.
 /// - `out`: output tile tensor.
-/// - `scalar0`: optional runtime `f32` scalar.
+/// - `scalars`: runtime `f32` scalar sequence.
 /// - `partitioning`: cube and group partitioning.
 #[cube(launch_unchecked)]
-fn cube_map_kernel<E: Float>(
+fn cube_map_kernel<EI: Float, EO: Float>(
     in0: &ComptimeOption<TileTensor<'_>>,
     in1: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     partitioning: Partitioning,
     #[comptime] microkernel: CubeMapMicrokernel,
-    #[define(E)] _element: ElemType,
+    #[define(EI, EO)] _elements: [ElemType; 2],
 ) {
-    let t0 = opt_tile(in0, &partitioning);
-    let t1 = opt_tile(in1, &partitioning);
+    let inputs = MapInputTiles {
+        in0: opt_tile(in0, &partitioning),
+        in1: opt_tile(in1, &partitioning),
+        in2: ComptimeOption::new_None(),
+        in3: ComptimeOption::new_None(),
+        in4: ComptimeOption::new_None(),
+        in5: ComptimeOption::new_None(),
+    };
     let o = out.tile_mut(&partitioning);
-    let none = ComptimeOption::new_None();
     for cube in &partitioning {
-        let c0 = opt_at(&t0, &cube);
-        let c1 = opt_at(&t1, &cube);
-        microkernel.runtime().map::<E>(
+        let cube_inputs = inputs.window(&cube);
+        microkernel.runtime().map::<EI, EO>(
             &cube,
-            &c0,
-            &c1,
-            &none,
-            &none,
+            &cube_inputs,
             &o.at(&cube),
-            scalar0,
+            &scalars,
             CubeStage::Direct,
         );
     }
@@ -234,18 +246,6 @@ fn opt_tile(
     #[comptime]
     match tensor {
         ComptimeOption::Some(t) => ComptimeOption::new_Some(t.tile(partitioning)),
-        ComptimeOption::None => ComptimeOption::new_None(),
-    }
-}
-
-#[cube]
-fn opt_at(
-    tile: &ComptimeOption<cubecl::tile::Tile>,
-    region: &cubecl::tile::Region,
-) -> ComptimeOption<cubecl::tile::Tile> {
-    #[comptime]
-    match tile {
-        ComptimeOption::Some(t) => ComptimeOption::new_Some(t.at(region)),
         ComptimeOption::None => ComptimeOption::new_None(),
     }
 }

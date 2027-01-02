@@ -346,11 +346,15 @@ impl<'a> StageExtractor<'a> {
         operand: O,
         element: ElemType,
     ) {
-        let elem_bytes = element.size().max(1);
+        let fallback_bytes = element.size().max(1);
         for binding in &self.stage.bindings {
             if !self.is_non_scalar_boundary(binding.id) {
                 continue;
             }
+            let elem_bytes = match binding.scheme.store == QuantStore::Native {
+                true => binding.storage_elem.size().max(1),
+                false => fallback_bytes,
+            };
             Self::apply_single_binding_alignment(vectorization, operand, binding, elem_bytes);
         }
     }

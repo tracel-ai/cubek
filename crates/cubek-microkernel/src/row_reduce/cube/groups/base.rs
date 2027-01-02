@@ -1,6 +1,6 @@
 use super::CubeGroupsRowReduceMicrokernelSettings;
 use super::microkernel::cube_groups_row_reduce_microkernel;
-use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
+use crate::row_reduce::{RowReduceAuxTiles, RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::{CubeStage, RunShare};
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Region, Tile};
@@ -10,8 +10,9 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 
 /// A cube's rows, each owned by a power-of-two group of units: each unit holds its lines in
 /// registers, maps them through `program.prologue`, reduces partials across its group under
-/// `program.monoid` via [`GroupReduce`], evaluates `program.scalar_post`, and writes
-/// `program.epilogue` through [`CubeStore`](crate::row_store::CubeStore).
+/// `program.monoid` via [`GroupReduce`], evaluates `program.scalar_post`, optionally executes a
+/// second reduction pass over the held `f32` row, and writes `program.epilogue` through
+/// [`CubeStore`](crate::row_store::CubeStore).
 ///
 /// Under a plain store without fused `amax`, it asks nothing of the hardware, halving in shared
 /// memory whenever the device commits to no plane width.
@@ -112,7 +113,7 @@ impl CubeGroupsRowReduceMicrokernel {
         self.dim_count
     }
 
-    /// Compile-time `Map -> Reduce -> Map` program executed over each row.
+    /// Compile-time single- or two-pass row-reduction program executed over each row.
     pub fn program(&self) -> RowReduceProgram {
         self.program
     }
@@ -127,19 +128,18 @@ impl CubeGroupsRowReduceMicrokernel {
 #[cube]
 impl CubeGroupsRowReduceMicrokernel {
     /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (with
-    /// optional `input1` and `aux`), writing `out` through
-    /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, optional `side_out`, and
-    /// optional global `amax`.
+    /// optional `input1` and `aux` tiles in `EI`), writing `EO` into `out` through
+    /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`, optional `side_out` in
+    /// `EI`, and optional global `amax`.
     ///
     /// # Assumptions
     ///
-    /// - Active tile operands (`input1`, `aux`, `side_out` when `Some`, and `out` under
-    ///   [`CubeStage::Direct`]) bind at `input`'s vector width, which divides
-    ///   [`dim_count`](Self::dim_count).
+    /// - Active tile operands (`input1`, `aux` slots `0..program.aux_input_count`, `side_out` when
+    ///   `Some`, and `out` under [`CubeStage::Direct`]) bind at `input`'s vector width, which
+    ///   divides [`dim_count`](Self::dim_count).
     /// - `input1` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_second_input` is true.
-    /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
-    ///   `has_aux_input` is true.
+    /// - `aux` slots `0..program.aux_input_count` are `ComptimeOption::Some`.
     /// - `side_out` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_side_output` is true.
     /// - `amax` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
@@ -149,10 +149,10 @@ impl CubeGroupsRowReduceMicrokernel {
     ///   [`CubeStage::Direct`], and the device supports global `Atomic<u32>` `load` and
     ///   `fetch_max`.
     /// - `input`'s boundary mask reflects row in-bounds status at index `0`
-    ///   (`input.flat::<E, N>().is_in_bounds(0)` is `true` for in-bounds rows and `false` for
+    ///   (`input.flat::<EI, N>().is_in_bounds(0)` is `true` for in-bounds rows and `false` for
     ///   overhanging rows).
-    /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
-    ///   `has_scalar_input` is true.
+    /// - `scalars` holds at least [`program`](Self::program)'s `scalar_count` runtime `f32`
+    ///   values.
     /// - `cube` yields the same count of groups (at most one, uniformly `0` or `1`) for every unit
     ///   in the cube, and every unit of the cube calls this in uniform control flow.
     ///
@@ -163,38 +163,57 @@ impl CubeGroupsRowReduceMicrokernel {
     ///   magnitude of the rounded output written on in-bounds rows, ignoring `±Inf`, `NaN`, and
     ///   overhanging rows.
     #[allow(clippy::too_many_arguments)]
-    pub fn row_reduce<E: Float>(
+    pub fn row_reduce<EI: Float, EO: Float>(
         &self,
         cube: &Region,
         input: &Tile,
         input1: &ComptimeOption<Tile>,
-        aux: &ComptimeOption<Tile>,
+        aux: &RowReduceAuxTiles,
         out: &Tile,
         side_out: &ComptimeOption<Tile>,
         amax: ComptimeOption<&[Atomic<u32>]>,
-        scalar0: ComptimeOption<f32>,
+        scalars: &Sequence<f32>,
         #[comptime] group_count: usize,
         #[comptime] stage: CubeStage,
     ) {
         let size!(N) = input.vector_size();
-        cube_groups_row_reduce_microkernel::<E, N>(
-            cube,
-            input,
-            input1,
-            aux,
-            out,
-            side_out,
-            amax,
-            scalar0,
-            comptime!(RunShare {
-                elements: self.dim_count,
-                units: self.unit_count,
-            }),
-            self.reduce,
-            group_count,
-            self.program,
-            stage,
-        );
+        let share = comptime!(RunShare {
+            elements: self.dim_count,
+            units: self.unit_count,
+        });
+        if comptime!(self.program.has_second_pass()) {
+            cube_groups_row_reduce_microkernel::<EI, f32, EO, N>(
+                cube,
+                input,
+                input1,
+                aux,
+                out,
+                side_out,
+                amax,
+                scalars,
+                share,
+                self.reduce,
+                group_count,
+                self.program,
+                stage,
+            );
+        } else {
+            cube_groups_row_reduce_microkernel::<EI, EI, EO, N>(
+                cube,
+                input,
+                input1,
+                aux,
+                out,
+                side_out,
+                amax,
+                scalars,
+                share,
+                self.reduce,
+                group_count,
+                self.program,
+                stage,
+            );
+        }
     }
 }
 
@@ -219,7 +238,7 @@ impl Microkernel for CubeGroupsRowReduceMicrokernel {
     type Operand = RowReduceOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "fused row-reduce amax requires a plain output store and global u32 atomic load-store and max";
+    const DECLINE: &'static str = "cube-groups row-reduce requires valid program bounds, and fused amax requires a plain output store and global u32 atomic load-store and max";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::TARGETS.into()
@@ -255,7 +274,7 @@ fn pick_candidate(
     item: &RowReduceWorkItem,
     settings: &CubeGroupsRowReduceMicrokernelSettings,
 ) -> Option<CubeGroupsRowReduceMicrokernel> {
-    if !item.supports_amax_on(hw) {
+    if !item.program.has_valid_bounds() || !item.supports_amax_on(hw) {
         return None;
     }
     let lines = item.lines();
@@ -280,7 +299,10 @@ mod tests {
     use super::*;
     use crate::row_store::RowStore;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     #[test]
     fn group_reduce_selects_alone_shuffles_planes_and_halving() {
@@ -309,7 +331,8 @@ mod tests {
         let hw = devices::m2_pro();
         let item = RowReduceWorkItem {
             program: RowReduceProgram::max_center_fixture(),
-            element: ElemType::Float(FloatKind::F32),
+            element: F32,
+            out_element: F32,
             dim_count: 20_480,
             store: RowStore::Plain,
             lane_count: 4,
@@ -329,15 +352,14 @@ mod tests {
 
     #[test]
     fn cube_groups_declines_amax_without_u32_minmax_atomics() {
-        use cubecl::tile::launch::Decline;
-
         let no_features = devices::lacking_every_feature(devices::h100());
         let item = RowReduceWorkItem {
             program: RowReduceProgram {
                 has_amax_output: true,
                 ..RowReduceProgram::max_center_fixture()
             },
-            element: ElemType::Float(FloatKind::F32),
+            element: F32,
+            out_element: F32,
             dim_count: 1024,
             store: RowStore::Plain,
             lane_count: 4,
@@ -356,16 +378,40 @@ mod tests {
 
     #[test]
     fn cube_groups_declines_amax_with_encoded_store() {
-        use cubecl::tile::launch::Decline;
-
         let item = RowReduceWorkItem {
             program: RowReduceProgram {
                 has_amax_output: true,
                 ..RowReduceProgram::max_center_fixture()
             },
-            element: ElemType::Float(FloatKind::F32),
+            element: F32,
+            out_element: F32,
             dim_count: 1024,
             store: RowStore::Scaled,
+            lane_count: 4,
+        };
+        assert_eq!(
+            CubeGroupsRowReduceMicrokernel::best(
+                &devices::h100(),
+                &item,
+                &CubeGroupsRowReduceMicrokernelSettings::DEFAULT
+            ),
+            Err(Decline::Unserved {
+                why: CubeGroupsRowReduceMicrokernel::DECLINE
+            })
+        );
+    }
+
+    #[test]
+    fn cube_groups_declines_program_with_invalid_bounds() {
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram {
+                aux_input_count: 5,
+                ..RowReduceProgram::max_center_fixture()
+            },
+            element: F32,
+            out_element: F32,
+            dim_count: 128,
+            store: RowStore::Plain,
             lane_count: 4,
         };
         assert_eq!(

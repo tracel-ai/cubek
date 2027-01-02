@@ -1,6 +1,7 @@
-use super::region_bounds::{RegionBoxBounds, build_region_views};
+use super::region_bounds::RegionBoxBounds;
 use crate::map::{
-    F32_INF_BITS, MapProgram, cast_to_f32, eval_program, finite_abs, raise_global_amax_bits,
+    F32_INF_BITS, MAX_MAP_INPUT_COUNT, MapInputTiles, MapProgram, cast_to_f32, eval_program,
+    finite_abs, raise_global_amax_bits,
 };
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::layout::Coords1d;
@@ -8,18 +9,18 @@ use cubecl::tile::Tile;
 use cubecl::tile::kind::Masked;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
+const _: () = assert!(MAX_MAP_INPUT_COUNT == 8);
+
 /// A cube evaluating a compile-time [`MapProgram`] cell by cell over a drained Region of memory
 /// tiles into an output Region window, reading each input view and writing `out` at its own vector
 /// width.
 ///
 /// # Assumptions
 ///
-/// - The configured [`MapProgram`] has `input_count` in `1..=MAX_MAP_INPUT_COUNT`, references
-///   operand `0` (`in0`), and every active `operand_index` in `1..=3` corresponds to a
-///   `ComptimeOption::Some` slot passed to [`map`](Self::map) or
-///   [`map_with_amax`](Self::map_with_amax).
-/// - `scalar0` is `ComptimeOption::Some` if and only if the configured program reads
-///   [`MapOperand::Scalar0`](crate::map::MapOperand::Scalar0).
+/// - The configured [`MapProgram`] has `input_count` in `1..=MAX_MAP_INPUT_COUNT`, and every
+///   active `operand_index` corresponds to a `ComptimeOption::Some` slot in the [`MapInputTiles`]
+///   passed to [`map`](Self::map) or [`map_with_amax`](Self::map_with_amax).
+/// - `scalars` holds at least `self.program().scalar_count` runtime `f32` values.
 /// - After applying each view's optional role restriction, every active input view and `out` are
 ///   memory tiles on the same Subspace, placed at one Region, laid row-major over it, each tile's
 ///   vector width dividing its innermost extent, with `out` and every input tile holding the
@@ -64,31 +65,15 @@ impl CubeRegionMapMicrokernel {
 
 #[cube]
 impl CubeRegionMapMicrokernel {
-    /// Evaluates the configured program over `(in0, in1, in2, in3)` and optional `scalar0`,
-    /// writing the result into `out`.
+    /// Evaluates the configured program over `inputs` and runtime `scalars`, writing the result
+    /// into `out`.
     ///
     /// The Scope Instance is one cube: unit `u` takes chunks `u + i · CUBE_DIM`, each chunk as
     /// wide as the widest active input view or `out`. It issues no barrier.
-    pub fn map(
-        &self,
-        in0: &Tile,
-        in1: &ComptimeOption<Tile>,
-        in2: &ComptimeOption<Tile>,
-        in3: &ComptimeOption<Tile>,
-        out: &Tile,
-        scalar0: ComptimeOption<f32>,
-    ) {
+    pub fn map(&self, inputs: &MapInputTiles, out: &Tile, scalars: &Sequence<f32>) {
         let define!(E) = comptime!(self.element);
         let size!(V) = out.vector_size();
-        cube_region_map_microkernel::<E, V>(
-            in0,
-            in1,
-            in2,
-            in3,
-            out,
-            scalar0,
-            comptime!(self.program),
-        )
+        cube_region_map_microkernel::<E, V>(inputs, out, scalars, self.program)
     }
 
     /// As [`map`](Self::map), also raising `amax[0]` (the bit-pattern of a non-negative `f32`
@@ -123,49 +108,39 @@ impl CubeRegionMapMicrokernel {
     /// # Panics
     ///
     /// At expansion if `bounds` does not match `out`'s cell count.
-    #[allow(clippy::too_many_arguments)]
     pub fn map_with_amax(
         &self,
-        in0: &Tile,
-        in1: &ComptimeOption<Tile>,
-        in2: &ComptimeOption<Tile>,
-        in3: &ComptimeOption<Tile>,
+        inputs: &MapInputTiles,
         out: &Tile,
-        scalar0: ComptimeOption<f32>,
+        scalars: &Sequence<f32>,
         amax: &[Atomic<u32>],
         bounds: RegionBoxBounds,
     ) {
         let define!(E) = comptime!(self.element);
         let size!(V) = out.vector_size();
         cube_region_map_with_amax_microkernel::<E, V>(
-            in0,
-            in1,
-            in2,
-            in3,
+            inputs,
             out,
-            scalar0,
+            scalars,
             amax,
             bounds,
-            comptime!(self.program),
+            self.program,
         )
     }
 }
 
 #[cube]
 fn cube_region_map_microkernel<E: Float, V: Size>(
-    in0: &Tile,
-    in1: &ComptimeOption<Tile>,
-    in2: &ComptimeOption<Tile>,
-    in3: &ComptimeOption<Tile>,
+    inputs: &MapInputTiles,
     out: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     #[comptime] program: MapProgram,
 ) {
-    let views = build_region_views(in0, in1, in2, in3, program);
+    let views = inputs.build_views(program);
     let _ = map_box::<E, V>(
         &views,
         out,
-        scalar0,
+        scalars,
         &ComptimeOption::new_None(),
         program,
         false,
@@ -174,12 +149,9 @@ fn cube_region_map_microkernel<E: Float, V: Size>(
 
 #[cube]
 fn cube_region_map_with_amax_microkernel<E: Float, V: Size>(
-    in0: &Tile,
-    in1: &ComptimeOption<Tile>,
-    in2: &ComptimeOption<Tile>,
-    in3: &ComptimeOption<Tile>,
+    inputs: &MapInputTiles,
     out: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     amax: &[Atomic<u32>],
     bounds: RegionBoxBounds,
     #[comptime] program: MapProgram,
@@ -195,14 +167,14 @@ fn cube_region_map_with_amax_microkernel<E: Float, V: Size>(
         bounds.box_col_count,
         out.space().cells()
     ));
-    let views = build_region_views(in0, in1, in2, in3, program);
-    let full_box = bounds.row_origin + comptime!(bounds.box_row_count) <= bounds.row_count
-        && bounds.col_origin + comptime!(bounds.box_col_count) <= bounds.col_count;
+    let views = inputs.build_views(program);
+    let full_box = bounds.row_origin + bounds.box_row_count <= bounds.row_count
+        && bounds.col_origin + bounds.box_col_count <= bounds.col_count;
     let opt_bounds = ComptimeOption::new_Some(bounds);
     let most = if full_box {
-        map_box::<E, V>(&views, out, scalar0, &opt_bounds, program, false)
+        map_box::<E, V>(&views, out, scalars, &opt_bounds, program, false)
     } else {
-        map_box::<E, V>(&views, out, scalar0, &opt_bounds, program, true)
+        map_box::<E, V>(&views, out, scalars, &opt_bounds, program, true)
     };
 
     publish_cube_amax::<E, V>(most, &cube_max, amax);
@@ -233,7 +205,7 @@ fn view_width_at(
 fn map_box<E: Float, V: Size>(
     views: &Sequence<Tile>,
     out: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: &ComptimeOption<RegionBoxBounds>,
     #[comptime] program: MapProgram,
     #[comptime] masked: bool,
@@ -243,11 +215,33 @@ fn map_box<E: Float, V: Size>(
     let w1 = view_width_at(views, 1usize, program.input_count, out_width);
     let w2 = view_width_at(views, 2usize, program.input_count, out_width);
     let w3 = view_width_at(views, 3usize, program.input_count, out_width);
-    if comptime!(w0 == out_width && w1 == out_width && w2 == out_width && w3 == out_width) {
-        map_box_matched::<E, V>(views, out, scalar0, bounds, program, masked)
+    let w4 = view_width_at(views, 4usize, program.input_count, out_width);
+    let w5 = view_width_at(views, 5usize, program.input_count, out_width);
+    let w6 = view_width_at(views, 6usize, program.input_count, out_width);
+    let w7 = view_width_at(views, 7usize, program.input_count, out_width);
+    if comptime!(
+        w0 == out_width
+            && w1 == out_width
+            && w2 == out_width
+            && w3 == out_width
+            && w4 == out_width
+            && w5 == out_width
+            && w6 == out_width
+            && w7 == out_width
+    ) {
+        map_box_matched::<E, V>(views, out, scalars, bounds, program, masked)
     } else {
-        let size!(C) = comptime!(w0.max(w1).max(w2).max(w3).max(out_width));
-        map_box_repacked::<E, V, C>(views, out, scalar0, bounds, program, masked)
+        let size!(C) = comptime!(
+            w0.max(w1)
+                .max(w2)
+                .max(w3)
+                .max(w4)
+                .max(w5)
+                .max(w6)
+                .max(w7)
+                .max(out_width)
+        );
+        map_box_repacked::<E, V, C>(views, out, scalars, bounds, program, masked)
     }
 }
 
@@ -255,7 +249,7 @@ fn map_box<E: Float, V: Size>(
 fn map_box_matched<E: Float, V: Size>(
     views: &Sequence<Tile>,
     out: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: &ComptimeOption<RegionBoxBounds>,
     #[comptime] program: MapProgram,
     #[comptime] masked: bool,
@@ -271,7 +265,7 @@ fn map_box_matched<E: Float, V: Size>(
     }
     let mut most = Vector::<E, V>::new(E::new(0.0));
     for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-        let value = eval_matched::<E, V>(&flats, at, scalar0, program);
+        let value = eval_matched::<E, V>(&flats, at, scalars, program);
         written.write(at, value);
         most = maybe_update_most::<E, V>(most, value, at, bounds, masked);
     }
@@ -282,7 +276,7 @@ fn map_box_matched<E: Float, V: Size>(
 fn eval_matched<E: Float, V: Size>(
     flats: &Sequence<Masked<'_, Vector<E, V>, Coords1d>>,
     at: usize,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     #[comptime] program: MapProgram,
 ) -> Vector<E, V> {
     let mut loaded = Sequence::<Vector<f32, V>>::new();
@@ -290,14 +284,14 @@ fn eval_matched<E: Float, V: Size>(
     for input_idx in 0..program.input_count {
         loaded.push(cast_to_f32::<E, V>(flats.index(input_idx).read(at)));
     }
-    eval_program::<E, V>(&loaded, scalar0, program)
+    eval_program::<E, V>(&loaded, scalars, program)
 }
 
 #[cube]
 fn map_box_repacked<E: Float, V: Size, C: Size>(
     views: &Sequence<Tile>,
     out: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: &ComptimeOption<RegionBoxBounds>,
     #[comptime] program: MapProgram,
     #[comptime] masked: bool,
@@ -318,7 +312,7 @@ fn map_box_repacked<E: Float, V: Size, C: Size>(
         #[unroll]
         for line in 0..lines {
             let vec_idx = at * lines + line;
-            let value = eval_repacked_line::<E, V>(&loaded_chunks, line, scalar0, program);
+            let value = eval_repacked_line::<E, V>(&loaded_chunks, line, scalars, program);
             written.write(vec_idx, value);
             most = maybe_update_most::<E, V>(most, value, vec_idx, bounds, masked);
         }
@@ -330,7 +324,7 @@ fn map_box_repacked<E: Float, V: Size, C: Size>(
 fn eval_repacked_line<E: Float, V: Size>(
     loaded_chunks: &Sequence<Array<f32>>,
     #[comptime] line: usize,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     #[comptime] program: MapProgram,
 ) -> Vector<E, V> {
     let mut loaded = Sequence::<Vector<f32, V>>::new();
@@ -338,7 +332,7 @@ fn eval_repacked_line<E: Float, V: Size>(
     for input_idx in 0..program.input_count {
         loaded.push(vector_at_f32::<V>(loaded_chunks.index(input_idx), line));
     }
-    eval_program::<E, V>(&loaded, scalar0, program)
+    eval_program::<E, V>(&loaded, scalars, program)
 }
 
 /// The `C` cells of chunk `at` of `tile`, read `W` a vector and widened to `f32`.
@@ -412,7 +406,7 @@ fn update_most_masked<E: Float, V: Size>(
     bounds: &RegionBoxBounds,
 ) -> Vector<E, V> {
     let cell = vec_idx * V::value();
-    let box_cols = comptime!(bounds.box_col_count);
+    let box_cols = bounds.box_col_count;
     let local_row = cell / box_cols;
     let local_col = cell % box_cols;
     if bounds.row_origin + local_row < bounds.row_count
@@ -489,7 +483,7 @@ mod tests {
             step_count: 1,
             steps,
             output_step_index: 0,
-            has_scalar_input: false,
+            scalar_count: 0,
         }
     }
 

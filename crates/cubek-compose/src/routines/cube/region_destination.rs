@@ -86,7 +86,7 @@ pub enum RegionSink {
 pub struct RegionMapServedDestination<E: Numeric> {
     product: Tile,
     sink: RegionSink,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     half_rows: u32,
     half_cols: u32,
     #[cube(comptime)]
@@ -99,6 +99,13 @@ pub struct RegionMapServedDestination<E: Numeric> {
     col_layout: AxisLayout,
     #[cube(comptime)]
     _elem: PhantomData<E>,
+}
+
+fn epilogue_scalar_count(epilogue: RegionEpilogue) -> usize {
+    match epilogue {
+        RegionEpilogue::Float { map, .. } => map.program().scalar_count,
+        RegionEpilogue::Nvfp4 { map, .. } => map.program().scalar_count,
+    }
 }
 
 #[cube]
@@ -121,10 +128,11 @@ impl<E: Numeric> RegionMapServedDestination<E> {
         let col_layout = comptime!(AxisLayout::from_space(&space, NB, NI));
         let product = build_unwritten_product_tile::<E, VO>(partitioning, half_rows, half_cols);
         let sink = build_region_sink::<S>(operands, served, raw_outputs, epilogue);
+        let scalar_count = comptime!(epilogue_scalar_count(epilogue));
         RegionMapServedDestination::<E> {
             product,
             sink,
-            scalar0: operands.optional_f32_scalar(),
+            scalars: operands.f32_scalar_sequence(scalar_count),
             half_rows,
             half_cols,
             box_row_count,
@@ -147,7 +155,7 @@ impl<E: Numeric> ServedDestination for RegionMapServedDestination<E> {
     fn open(&self, _owner: &Region, _sum: &Tile) -> RegionMapOpenedDestination<E> {
         RegionMapOpenedDestination::<E>::new(
             self.sink.clone(),
-            self.scalar0,
+            self.scalars.clone(),
             self.half_rows,
             self.half_cols,
             self.box_row_count,

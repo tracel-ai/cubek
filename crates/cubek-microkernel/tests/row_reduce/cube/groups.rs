@@ -50,3 +50,13 @@ fn a_cube_of_groups_row_amax_masks_nonzero_on_zero_overhanging_rows() {
         group_count: 4,
     });
 }
+
+#[test]
+fn a_cube_of_groups_row_reduces_two_pass_and_mixed_output_programs() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = [1, 4].map(|group_count| RowReduceSettings::CubeGroups {
+        group: CubeGroupsRowReduceMicrokernelSettings::DEFAULT,
+        group_count,
+    });
+    RowReduceChecker { hw }.check(RowReduceCase::two_pass_and_mixed_cases(settings));
+}

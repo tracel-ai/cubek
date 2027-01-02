@@ -43,3 +43,12 @@ fn a_cube_row_amax_masks_nonzero_on_zero_overhanging_rows() {
         CubeRowReduceMicrokernelSettings::DEFAULT,
     ));
 }
+
+#[test]
+fn a_cube_row_reduces_two_pass_and_mixed_output_programs() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = [RowReduceSettings::Cube(
+        CubeRowReduceMicrokernelSettings::DEFAULT,
+    )];
+    RowReduceChecker { hw }.check(RowReduceCase::two_pass_and_mixed_cases(settings));
+}

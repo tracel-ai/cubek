@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use cubecl::tile::launch::{OpenedDestination, OpenedDestinationExpand};
 use cubecl::tile::{Dimension, Region, Tile};
 use cubecl::{self as cubecl, CubeType, cube, prelude::*};
+use cubek_microkernel::map::MapInputTiles;
 use cubek_microkernel::map::cube::RegionBoxBounds;
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI};
 
@@ -18,7 +19,7 @@ use super::region_destination::{
 #[derive(CubeType)]
 pub struct RegionMapOpenedDestination<E: Numeric> {
     sink: RegionSink,
-    scalar0: ComptimeOption<f32>,
+    scalars: Sequence<f32>,
     half_rows: u32,
     half_cols: u32,
     #[cube(comptime)]
@@ -42,7 +43,7 @@ impl<E: Numeric> RegionMapOpenedDestination<E> {
     )]
     pub fn new(
         sink: RegionSink,
-        scalar0: ComptimeOption<f32>,
+        scalars: Sequence<f32>,
         half_rows: u32,
         half_cols: u32,
         #[comptime] box_row_count: usize,
@@ -52,7 +53,7 @@ impl<E: Numeric> RegionMapOpenedDestination<E> {
     ) -> Self {
         RegionMapOpenedDestination::<E> {
             sink,
-            scalar0,
+            scalars,
             half_rows,
             half_cols,
             box_row_count,
@@ -80,9 +81,11 @@ impl<E: Numeric> OpenedDestination for RegionMapOpenedDestination<E> {
         let mut sink = self.sink.clone();
         match &mut sink {
             RegionSink::Float(float_sink) => {
-                consume_float(at, &wide, self.scalar0, bounds, float_sink)
+                consume_float(at, &wide, &self.scalars, bounds, float_sink)
             }
-            RegionSink::Nvfp4(nvfp4_sink) => consume_nvfp4(&wide, self.scalar0, bounds, nvfp4_sink),
+            RegionSink::Nvfp4(nvfp4_sink) => {
+                consume_nvfp4(&wide, &self.scalars, bounds, nvfp4_sink)
+            }
         }
     }
 
@@ -95,39 +98,48 @@ impl<E: Numeric> OpenedDestination for RegionMapOpenedDestination<E> {
 fn consume_float(
     at: &Region,
     wide: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: RegionBoxBounds,
     float_sink: &mut RegionFloatSink,
 ) {
     let microkernel = float_sink.microkernel;
     let out = float_sink.half.at(at);
-    let none = ComptimeOption::new_None();
+    let inputs = MapInputTiles {
+        in0: ComptimeOption::new_Some(wide.clone()),
+        in1: ComptimeOption::new_None(),
+        in2: ComptimeOption::new_None(),
+        in3: ComptimeOption::new_None(),
+        in4: ComptimeOption::new_None(),
+        in5: ComptimeOption::new_None(),
+    };
     #[comptime]
     match float_sink.amax {
         ComptimeOption::Some(amax) => microkernel
             .runtime()
-            .map_with_amax(wide, &none, &none, &none, &out, scalar0, amax, bounds),
-        ComptimeOption::None => microkernel
-            .runtime()
-            .map(wide, &none, &none, &none, &out, scalar0),
+            .map_with_amax(&inputs, &out, scalars, amax, bounds),
+        ComptimeOption::None => microkernel.runtime().map(&inputs, &out, scalars),
     }
 }
 
 #[cube]
 fn consume_nvfp4(
     wide: &Tile,
-    scalar0: ComptimeOption<f32>,
+    scalars: &Sequence<f32>,
     bounds: RegionBoxBounds,
     nvfp4_sink: &mut RegionNvfp4Sink,
 ) {
     let microkernel = nvfp4_sink.microkernel;
-    let none = ComptimeOption::new_None();
+    let inputs = MapInputTiles {
+        in0: ComptimeOption::new_Some(wide.clone()),
+        in1: ComptimeOption::new_None(),
+        in2: ComptimeOption::new_None(),
+        in3: ComptimeOption::new_None(),
+        in4: ComptimeOption::new_None(),
+        in5: ComptimeOption::new_None(),
+    };
     microkernel.runtime().map(
-        wide,
-        &none,
-        &none,
-        &none,
-        scalar0,
+        &inputs,
+        scalars,
         bounds,
         &nvfp4_sink.bound,
         &nvfp4_sink.layout,

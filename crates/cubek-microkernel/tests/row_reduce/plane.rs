@@ -32,6 +32,7 @@ fn a_plane_row_reduces_a_long_row_a_value_a_line() {
     let case = RowReduceCase {
         kind: RowReduceProgramKind::RmsNorm,
         element: F32,
+        out_element: F32,
         batch: RowBatch {
             rows: 1,
             dim: 262_144,
@@ -70,4 +71,14 @@ fn a_plane_row_amax_masks_nonzero_on_zero_overhanging_rows() {
         plane: PlaneRowReduceMicrokernelSettings,
         planes_per_cube: 4,
     });
+}
+
+#[test]
+fn a_plane_row_reduces_two_pass_and_mixed_output_programs() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = [1, 4].map(|planes_per_cube| RowReduceSettings::Plane {
+        plane: PlaneRowReduceMicrokernelSettings,
+        planes_per_cube,
+    });
+    RowReduceChecker { hw }.check(RowReduceCase::two_pass_and_mixed_cases(settings));
 }

@@ -645,6 +645,18 @@ const fn compact_map_op(op: MapOp) -> Option<u64> {
         MapOp::ReluMul => Some(17),
         MapOp::Zero => Some(18),
         MapOp::RoundScaleUp => Some(19),
+        MapOp::Neg => Some(20),
+        MapOp::Abs => Some(21),
+        MapOp::Exp => Some(22),
+        MapOp::Log => Some(23),
+        MapOp::Log2 => Some(24),
+        MapOp::Sqrt => Some(25),
+        MapOp::Rsqrt => Some(26),
+        MapOp::Recip => Some(27),
+        MapOp::Tanh => Some(28),
+        MapOp::Sigmoid => Some(29),
+        MapOp::Min => Some(30),
+        MapOp::Max => Some(31),
         _ => None,
     }
 }
@@ -1039,5 +1051,54 @@ mod tests {
             run_delim_digest(R, Some(64)),
             run_delim_digest(R, Some(512))
         );
+    }
+
+    #[test]
+    fn extended_map_ops_and_const_f32_produce_distinct_digests() {
+        use std::collections::BTreeSet;
+
+        let map_digest = |op: MapOp, arity: usize| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 4);
+            enc.record_dim(D, 16);
+            let a = enc.record_input(&[R, D]);
+            let b = enc.record_input(&[R, D]);
+            let out = match arity {
+                0 => enc.record_map(op, &[]),
+                1 => enc.record_map(op, &[a]),
+                _ => enc.record_map(op, &[a, b]),
+            };
+            enc.record_output(out);
+            let encoded = enc.encode_finish();
+            assert!(!encoded.uncacheable, "expected cacheable digest for {op:?}");
+            (encoded.state_lo, encoded.state_hi)
+        };
+
+        let unit_ops: &[(MapOp, usize)] = &[
+            (MapOp::Neg, 1),
+            (MapOp::Abs, 1),
+            (MapOp::Exp, 1),
+            (MapOp::Log, 1),
+            (MapOp::Log2, 1),
+            (MapOp::Sqrt, 1),
+            (MapOp::Rsqrt, 1),
+            (MapOp::Recip, 1),
+            (MapOp::Tanh, 1),
+            (MapOp::Sigmoid, 1),
+            (MapOp::Min, 2),
+            (MapOp::Max, 2),
+        ];
+        let mut seen = BTreeSet::new();
+        for &(op, arity) in unit_ops {
+            let d = map_digest(op, arity);
+            assert!(seen.insert(d), "digest collision for {op:?}");
+        }
+
+        let c_half = map_digest(MapOp::ConstF32(0.5f32.to_bits()), 0);
+        let c_neg_half = map_digest(MapOp::ConstF32((-0.5f32).to_bits()), 0);
+        let c_one = map_digest(MapOp::ConstF32(1.0f32.to_bits()), 0);
+        assert_ne!(c_half, c_neg_half);
+        assert_ne!(c_half, c_one);
+        assert_ne!(c_neg_half, c_one);
     }
 }
