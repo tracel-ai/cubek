@@ -22,11 +22,11 @@ struct MaxPoolWithIndicesStrategy;
 impl Pool2dDirectStrategyFamily for MaxPoolWithIndicesStrategy {
     type Indices<N: Size> = ViewMut<'static, Vector<i32, N>, Position>;
     type Config = ();
-    type Pool2d<T: Numeric, N: Size> = Self;
+    type Pool2d<T: Numeric, A: Numeric, N: Size> = Self;
 }
 
 #[cube]
-impl<T: Numeric, N: Size> Pool2dDirectStrategy<T, N> for MaxPoolWithIndicesStrategy {
+impl<T: Numeric, A: Numeric, N: Size> Pool2dDirectStrategy<T, A, N> for MaxPoolWithIndicesStrategy {
     type Accumulator = (Vector<T, N>, Vector<i32, N>);
     type Config = ();
     type Indices = ViewMut<'static, Vector<i32, N>, Position>;
@@ -121,6 +121,7 @@ pub(crate) fn max_pool2d_with_indices_launch(
             options.window.kernel_size[1] as u32,
         ),
         (),
+        dtype,
         dtype,
     );
 

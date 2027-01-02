@@ -15,13 +15,15 @@ use cubecl::{
 pub trait Pool2dDirectStrategyFamily: Send + Sync + 'static {
     type Indices<N: Size>: LaunchArg;
     type Config: CubeType + Clone + Send + Sync + core::fmt::Debug + Hash + core::cmp::Eq;
-    type Pool2d<T: Numeric, N: Size>: Pool2dDirectStrategy<T, N, Config = Self::Config, Indices = Self::Indices<N>>;
+    type Pool2d<T: Numeric, A: Numeric, N: Size>: Pool2dDirectStrategy<T, A, N, Config = Self::Config, Indices = Self::Indices<N>>;
 }
 
 pub(crate) type Position = (usize, usize, usize, usize);
 
 #[cube]
-pub(crate) trait Pool2dDirectStrategy<T: Numeric, N: Size>: Send + Sync + 'static {
+pub(crate) trait Pool2dDirectStrategy<T: Numeric, A: Numeric, N: Size>:
+    Send + Sync + 'static
+{
     type Accumulator: CubeType;
     type Config: CubeType + Clone + Send + Sync + core::fmt::Debug + Hash + core::cmp::Eq;
 
@@ -66,7 +68,7 @@ pub struct Pool2dDirectArgs {
 }
 
 #[cube(launch, address_type = "dynamic")]
-pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
+pub fn pool2d_direct<E: Numeric, EA: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
     input: &Tensor<Vector<E, N>>,
     mut output: ViewMut<'_, Vector<E, N>, Position>,
     indices: &mut S::Indices<N>,
@@ -76,6 +78,7 @@ pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
     #[comptime] kernel_size: (u32, u32),
     #[comptime] config: S::Config,
     #[define(E)] _dtype: ElemType,
+    #[define(EA)] _acc_dtype: ElemType,
 ) {
     if ABSOLUTE_POS >= working_units {
         terminate!();
@@ -86,7 +89,7 @@ pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
     let (in_stride_h, in_stride_w) = (input.stride(1), input.stride(2));
     let (in_h, in_w) = (input.shape(1) as u32, input.shape(2) as u32);
 
-    let mut accumulator = S::Pool2d::<E, N>::initialize(&config);
+    let mut accumulator = S::Pool2d::<E, EA, N>::initialize(&config);
 
     let in_b_off = b * input.stride(0);
     let in_c_off = c * input.stride(3);
@@ -103,7 +106,7 @@ pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
             let within_padding_w = iw >= args.padding_1 && iw < border_right;
 
             // Let strategy handle position counting (only used by avg_pool)
-            S::Pool2d::<E, N>::count_position(&config, &mut accumulator, ih, iw);
+            S::Pool2d::<E, EA, N>::count_position(&config, &mut accumulator, ih, iw);
 
             // Only accumulate values from valid input positions
             if within_padding_h && within_padding_w {
@@ -115,7 +118,7 @@ pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
 
                 let index_input = in_b_off + in_c_off + in_h_off + in_w_off;
 
-                S::Pool2d::<E, N>::accumulate(
+                S::Pool2d::<E, EA, N>::accumulate(
                     &config,
                     &mut accumulator,
                     ih_pad as usize * in_w as usize + iw_pad as usize,
@@ -125,7 +128,7 @@ pub fn pool2d_direct<E: Numeric, N: Size, S: Pool2dDirectStrategyFamily>(
         }
     }
 
-    S::Pool2d::<E, N>::store(&config, (b, oh, ow, c), &mut output, indices, accumulator);
+    S::Pool2d::<E, EA, N>::store(&config, (b, oh, ow, c), &mut output, indices, accumulator);
 }
 
 pub(crate) fn view4d(tensor: TensorBinding, vector_size: VectorSize) -> ViewArg<Position> {

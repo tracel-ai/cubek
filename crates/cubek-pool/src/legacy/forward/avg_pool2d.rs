@@ -22,7 +22,7 @@ struct AvgPoolStrategy;
 impl Pool2dDirectStrategyFamily for AvgPoolStrategy {
     type Indices<N: Size> = ();
     type Config = AvgPoolStrategyConfig;
-    type Pool2d<T: Numeric, N: Size> = Self;
+    type Pool2d<T: Numeric, A: Numeric, N: Size> = Self;
 }
 
 #[derive(CubeType, Debug, PartialEq, Eq, Hash, Clone, Copy)]
@@ -35,13 +35,13 @@ pub struct AvgPoolStrategyConfig {
 }
 
 #[cube]
-impl<T: Numeric, N: Size> Pool2dDirectStrategy<T, N> for AvgPoolStrategy {
-    type Accumulator = (Vector<T, N>, u32);
+impl<T: Numeric, A: Numeric, N: Size> Pool2dDirectStrategy<T, A, N> for AvgPoolStrategy {
+    type Accumulator = (Vector<A, N>, u32);
     type Config = AvgPoolStrategyConfig;
     type Indices = ();
 
     fn initialize(#[comptime] _config: &Self::Config) -> Self::Accumulator {
-        let sum = Vector::zero();
+        let sum = Vector::<A, N>::zero();
         // Count will be set dynamically: either by accumulate (count_include_pad=false)
         // or by set_padded_count (count_include_pad=true)
         let count = 0u32;
@@ -63,7 +63,7 @@ impl<T: Numeric, N: Size> Pool2dDirectStrategy<T, N> for AvgPoolStrategy {
             *count += 1;
         }
 
-        *sum += result;
+        *sum += Vector::cast_from(result);
     }
 
     fn count_position(
@@ -89,7 +89,8 @@ impl<T: Numeric, N: Size> Pool2dDirectStrategy<T, N> for AvgPoolStrategy {
     ) {
         let (sum, count) = accumulator;
         // A dilated window can miss every input position when padding is excluded.
-        output.write(position, sum / Vector::cast_from(clamp_min(count, 1)));
+        let average = sum / Vector::cast_from(clamp_min(count, 1));
+        output.write(position, Vector::cast_from(average));
     }
 }
 
@@ -103,10 +104,11 @@ pub(crate) fn avg_pool2d_launch(
     let [_, in_h, in_w, _] = input.shape.dims();
     super::super::validate_dilation(&options.dilation)?;
 
+    let acc_dtype = accumulator_dtype(dtype);
     let vector_size = tensor_vector_size_parallel(
         client
             .properties()
-            .vector_sizes_in_registers(accumulator_dtype(dtype).size(), LIVE_VECTORS),
+            .vector_sizes_in_registers(acc_dtype.size(), LIVE_VECTORS),
         &input.shape,
         &input.strides,
         input.shape.len() - 1,
@@ -152,6 +154,7 @@ pub(crate) fn avg_pool2d_launch(
             padded_w: padded_1,
         },
         dtype,
+        acc_dtype,
     );
 
     Ok(())
