@@ -4,11 +4,12 @@
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Monoid, Space};
 use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
 use cubek_microkernel::dual_contract_grad::{
     DualContractGradOperand, DualContractGradOperands, DualContractGradWorkItem,
 };
+use cubek_std::algebra::Algebra;
 use cubek_std::band::BandVisibility;
 use cubek_std::microkernel::StagedOperand;
 use cubek_std::operand::TensorId;
@@ -40,20 +41,6 @@ const DIMS_RHS0: [Dimension; 4] = [B, KV, S, D];
 const DIMS_RHS1: [Dimension; 4] = [B, KV, S, DV];
 const DIMS_OUT_GRAD: [Dimension; 5] = [B, KV, G, Q, DV];
 const DIMS_ROW_DOT: [Dimension; 4] = [B, KV, G, Q];
-
-type GraphOperandIds = (
-    Option<(TensorId, TensorId)>,
-    Option<(TensorId, TensorId)>,
-    Option<TensorId>,
-    Option<TensorId>,
-    Option<TensorId>,
-);
-type OutputGradIds = (
-    Option<TensorId>,
-    Option<TensorId>,
-    Option<TensorId>,
-    Option<TensorId>,
-);
 
 /// Structural role of an adjoint dual-contraction stage resolved strictly from its contracted
 /// gradient outputs.
@@ -145,10 +132,19 @@ impl DualContractGradSpecs {
 
     /// Structurally extracts a `RowGrad`, `ColGrad`, or `JointGrad` specification from `stage`.
     ///
-    /// Resolves the stage role strictly from the contracted gradient outputs exported by `stage`:
-    /// - `dLhs` (`[B, KV, G, Q, D]`) alone (or with `row_dot` `[B, KV, G, Q]`) -> `RowGrad`
-    /// - `(dRhs0, dRhs1)` (`[B, KV, S, D]`, `[B, KV, S, DV]`) -> `ColGrad`
-    /// - `(dRhs0, dRhs1, dLhs)` -> `JointGrad`
+    /// The stage holds these nodes and no other, in any order:
+    ///
+    /// ```text
+    /// probs   = Exp2(Sub(BandMask?(Mul(Contract(lhs, rhs0, [D]), scale)?), lse))
+    /// d_score = Mul(Mul(probs, Sub(Contract(out_grad, rhs1, [DV]), row_dot)), scale)?
+    /// ```
+    ///
+    /// The role follows from the gradients, which are the stage's outputs:
+    /// - `dLhs = Contract(d_score, rhs0, [S])` -> `RowGrad`, which computes
+    ///   `row_dot = Reduce(Mul(out, out_grad), Sum, [DV])` and may also output it
+    /// - `dRhs0 = Contract(d_score, lhs, [G, Q])` with
+    ///   `dRhs1 = Contract(probs, out_grad, [G, Q])` -> `ColGrad`, which takes `row_dot` as input
+    /// - all three -> `JointGrad`, which takes `row_dot` as input
     ///
     /// # Errors
     ///
@@ -156,59 +152,31 @@ impl DualContractGradSpecs {
     /// adjoint dual-contraction DAG over `[B, KV, G, Q, S, D, DV]`.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
-        let nodes = stage.problem.nodes();
-        let exp2_input = nodes
-            .iter()
-            .rev()
-            .find(|node| node.problem.as_map() == Some(MapOp::Exp2))
-            .and_then(|node| node.inputs.first().copied())
-            .ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
-        let visibility = nodes
-            .iter()
-            .rev()
-            .find_map(|node| node.problem.band_visibility())
-            .unwrap_or(BandVisibility::All);
-
-        let (score_in, d_probs_in, lse_id, sub_row_dot_id, out_id) = nodes
-            .iter()
-            .try_fold((None, None, None, None, None), |acc, node| {
-                classify_graph_node(&extractor, exp2_input, acc, node)
-            })?;
-        let (lhs_id, rhs0_id) = score_in.ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
-        let (out_grad_id, rhs1_id) = d_probs_in.ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
-        let (d_lhs_id, d_rhs0_id, d_rhs1_id, row_dot_id) = stage
-            .problem
-            .outputs()
-            .iter()
-            .try_fold((None, None, None, sub_row_dot_id), |state, &id| {
-                classify_output_grad(&extractor, state, id)
-            })?;
-        let role = match (d_lhs_id.is_some(), d_rhs0_id.is_some(), d_rhs1_id.is_some()) {
-            (true, false, false) => DualContractGradRole::Row,
-            (false, true, true) => DualContractGradRole::Col,
-            (true, true, true) => DualContractGradRole::Joint,
-            _ => return Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE),
+        let (role, visibility, ids) =
+            match_adjoint_graph(stage).ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
+        let (Some(lhs_id), Some(rhs0_id), Some(rhs1_id), Some(out_grad_id), Some(lse_id)) =
+            (ids.lhs, ids.rhs0, ids.rhs1, ids.out_grad, ids.logsumexp)
+        else {
+            return Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE);
         };
-
         let lhs = extractor.extract_operand(lhs_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         lhs.require_dims(&DIMS_LHS, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         extractor.operand_with_dims(rhs0_id, &DIMS_RHS0, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         extractor.operand_with_dims(rhs1_id, &DIMS_RHS1, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         extractor.operand_with_dims(out_grad_id, &DIMS_OUT_GRAD, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+        [Some(lse_id), ids.row_dot]
+            .into_iter()
+            .flatten()
+            .try_for_each(|id| {
+                extractor
+                    .operand_with_dims(id, &DIMS_ROW_DOT, UNSUPPORTED_DUAL_CONTRACT_GRAD)
+                    .map(drop)
+            })?;
+        if let Some(out_id) = ids.out {
+            extractor.operand_with_dims(out_id, &DIMS_OUT_GRAD, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+        }
         let element = lhs.binding_or(UNSUPPORTED_DUAL_CONTRACT_GRAD)?.storage_elem;
 
-        let ids = DualContractGradOperands {
-            lhs: Some(lhs_id),
-            rhs0: Some(rhs0_id),
-            rhs1: Some(rhs1_id),
-            out: out_id,
-            out_grad: Some(out_grad_id),
-            logsumexp: lse_id,
-            row_dot: row_dot_id,
-            lhs_grad: d_lhs_id,
-            rhs0_grad: d_rhs0_id,
-            rhs1_grad: d_rhs1_id,
-        };
         let (elem_alignments, start_bytes) = extract_operand_placements(&extractor, &ids, element)?;
         let space = stage.problem.space();
         Ok(Self {
@@ -317,76 +285,153 @@ impl DualContractGradSpecs {
     }
 }
 
-fn classify_graph_node(
-    extractor: &StageExtractor<'_>,
-    exp2_input: TensorId,
-    state: GraphOperandIds,
-    node: &ProblemNode,
-) -> Result<GraphOperandIds, Decline> {
-    let Some((a_id, b_id, out_id)) = node.binary_io() else {
-        return Ok(state);
+/// A walk over a stage's nodes that counts the ones the adjoint graph accounts for.
+struct NodeClaimer<'a> {
+    /// Arrival Usage.
+    nodes: &'a [ProblemNode],
+    claimed_count: usize,
+}
+
+impl<'a> NodeClaimer<'a> {
+    fn claim(&mut self, matches: impl Fn(&ProblemNode) -> bool) -> Option<&'a ProblemNode> {
+        let node = self.nodes.iter().find(|node| matches(node));
+        self.claimed_count += usize::from(node.is_some());
+        node
+    }
+
+    fn claim_map(&mut self, op: MapOp, inputs: &[TensorId]) -> Option<TensorId> {
+        self.claim(|node| node.problem.as_map() == Some(op) && node.inputs == inputs)?
+            .sole_output()
+    }
+
+    fn claim_contract(&mut self, inputs: [TensorId; 2], dims: &[Dimension]) -> Option<TensorId> {
+        self.claim(|node| node.problem.is_sum_prod_over(dims) && node.inputs == inputs)?
+            .sole_output()
+    }
+}
+
+/// Returns the role, visibility and operands of `stage`, when every node and output of it is one
+/// the adjoint kernels compute.
+fn match_adjoint_graph(
+    stage: &StagePlan,
+) -> Option<(
+    DualContractGradRole,
+    BandVisibility,
+    DualContractGradOperands<Option<TensorId>>,
+)> {
+    let operands = stage.problem.operands();
+    let mut claimer = NodeClaimer {
+        nodes: stage.problem.nodes(),
+        claimed_count: 0,
     };
-    let (score, d_probs, lse, row_dot, out) = state;
-    if let Some(contract) = node.problem.as_contract() {
-        return Ok(match contract.dims {
-            [d] if *d == D => (score.or(Some((a_id, b_id))), d_probs, lse, row_dot, out),
-            [dv] if *dv == DV => (score, d_probs.or(Some((a_id, b_id))), lse, row_dot, out),
-            _ => state,
-        });
-    }
-    match node.problem.as_map() {
-        Some(MapOp::Sub) => classify_sub_operand(extractor, exp2_input, state, b_id, out_id),
-        Some(MapOp::Mul) => classify_mul_operand(extractor, state, a_id, b_id),
-        _ => Ok(state),
-    }
+
+    let score = claimer.claim(|node| node.problem.is_sum_prod_over(&[D]))?;
+    let (lhs, rhs0, raw_scores) = score.binary_io()?;
+    let scaling = claimer.claim(|node| node.scalar_factor_of(raw_scores, operands).is_some());
+    let scale = scaling.and_then(|node| node.scalar_factor_of(raw_scores, operands));
+    let scores = scaling
+        .and_then(ProblemNode::sole_output)
+        .unwrap_or(raw_scores);
+    let mask = claimer.claim(|node| is_band_only(node) && node.inputs == [scores]);
+    let visibility = mask
+        .and_then(|node| node.problem.band_visibility())
+        .unwrap_or(BandVisibility::All);
+    let masked = mask.and_then(ProblemNode::sole_output).unwrap_or(scores);
+    let shifting = claimer.claim(|node| {
+        node.problem.as_map() == Some(MapOp::Sub) && node.inputs.first() == Some(&masked)
+    })?;
+    let (_, lse, shifted) = shifting.binary_io()?;
+    let probs = claimer.claim_map(MapOp::Exp2, &[shifted])?;
+
+    let projecting = claimer.claim(|node| node.problem.is_sum_prod_over(&[DV]))?;
+    let (out_grad, rhs1, d_probs) = projecting.binary_io()?;
+    let centering = claimer.claim(|node| {
+        node.problem.as_map() == Some(MapOp::Sub) && node.inputs.first() == Some(&d_probs)
+    })?;
+    let (_, row_dot, centered) = centering.binary_io()?;
+    let weighted = claimer.claim_map(MapOp::Mul, &[probs, centered])?;
+    let d_scores = match scale {
+        Some(scale) => claimer
+            .claim(|node| node.scalar_factor_of(weighted, operands) == Some(scale))?
+            .sole_output()?,
+        None => weighted,
+    };
+
+    let summing = claimer.claim(|node| is_value_sum(node) && node.sole_output() == Some(row_dot));
+    let out = summing
+        .and_then(|sum| sum.inputs.first().copied())
+        .and_then(|product| {
+            claimer.claim(|node| {
+                node.problem.as_map() == Some(MapOp::Mul)
+                    && node.sole_output() == Some(product)
+                    && node.inputs.get(1) == Some(&out_grad)
+            })
+        })
+        .and_then(|node| node.inputs.first().copied());
+
+    let lhs_grad = claimer.claim_contract([d_scores, rhs0], &[S]);
+    let rhs0_grad = claimer.claim_contract([d_scores, lhs], &[G, Q]);
+    let rhs1_grad = claimer.claim_contract([probs, out_grad], &[G, Q]);
+
+    let role = match (
+        lhs_grad.is_some(),
+        rhs0_grad.is_some(),
+        rhs1_grad.is_some(),
+        out.is_some(),
+    ) {
+        (true, false, false, true) => Some(DualContractGradRole::Row),
+        (false, true, true, false) => Some(DualContractGradRole::Col),
+        (true, true, true, false) => Some(DualContractGradRole::Joint),
+        _ => None,
+    }?;
+
+    let gradients = [lhs_grad, rhs0_grad, rhs1_grad];
+    let outputs = stage.problem.outputs();
+    let computed_row_dot = out.map(|_| row_dot);
+    let inputs = [lhs, rhs0, rhs1, out_grad, lse, out.unwrap_or(row_dot)];
+    let is_whole = claimer.claimed_count == claimer.nodes.len()
+        && gradients.iter().flatten().all(|id| outputs.contains(id))
+        && outputs
+            .iter()
+            .all(|&id| gradients.contains(&Some(id)) || computed_row_dot == Some(id))
+        && inputs.iter().all(|id| stage.problem.inputs().contains(id));
+    is_whole.then_some((
+        role,
+        visibility,
+        DualContractGradOperands {
+            lhs: Some(lhs),
+            rhs0: Some(rhs0),
+            rhs1: Some(rhs1),
+            out,
+            out_grad: Some(out_grad),
+            logsumexp: Some(lse),
+            row_dot: Some(row_dot),
+            lhs_grad,
+            rhs0_grad,
+            rhs1_grad,
+        },
+    ))
 }
 
-fn classify_sub_operand(
-    extractor: &StageExtractor<'_>,
-    exp2_input: TensorId,
-    state: GraphOperandIds,
-    rhs_id: TensorId,
-    out_id: TensorId,
-) -> Result<GraphOperandIds, Decline> {
-    let (score, d_probs, lse, row_dot, out) = state;
-    let rhs = extractor.extract_operand(rhs_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-    if rhs.spec.dims.as_slice() != DIMS_ROW_DOT {
-        return Ok(state);
-    }
-    Ok(match out_id == exp2_input {
-        true => (score, d_probs, Some(rhs_id), row_dot, out),
-        false => (score, d_probs, lse, row_dot.or(Some(rhs_id)), out),
+/// Returns whether `node` is a band mask with no external mask or attended lengths, which the
+/// adjoint kernels bind neither of.
+fn is_band_only(node: &ProblemNode) -> bool {
+    matches!(
+        node.problem.as_map(),
+        Some(MapOp::BandMask {
+            has_external_mask: false,
+            has_lengths: false,
+            ..
+        })
+    )
+}
+
+fn is_value_sum(node: &ProblemNode) -> bool {
+    node.problem.as_reduce().is_some_and(|reduce| {
+        reduce.algebra == Algebra::Monoid(Monoid::Sum)
+            && reduce.dims == [DV]
+            && reduce.runtime_k_input.is_none()
     })
-}
-
-fn classify_mul_operand(
-    extractor: &StageExtractor<'_>,
-    state: GraphOperandIds,
-    a_id: TensorId,
-    b_id: TensorId,
-) -> Result<GraphOperandIds, Decline> {
-    let (score, d_probs, lse, row_dot, out) = state;
-    let a = extractor.extract_operand(a_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-    let b = extractor.extract_operand(b_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-    let next_out = (a.spec.dims.as_slice() == DIMS_OUT_GRAD
-        && b.spec.dims.as_slice() == DIMS_OUT_GRAD)
-        .then_some(a_id);
-    Ok((score, d_probs, lse, row_dot, out.or(next_out)))
-}
-
-fn classify_output_grad(
-    extractor: &StageExtractor<'_>,
-    (d_lhs, d_rhs0, d_rhs1, row_dot): OutputGradIds,
-    id: TensorId,
-) -> Result<OutputGradIds, Decline> {
-    let op = extractor.extract_operand(id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-    match op.spec.dims.as_slice() {
-        d if d == DIMS_LHS => Ok((Some(id), d_rhs0, d_rhs1, row_dot)),
-        d if d == DIMS_RHS0 => Ok((d_lhs, Some(id), d_rhs1, row_dot)),
-        d if d == DIMS_RHS1 => Ok((d_lhs, d_rhs0, Some(id), row_dot)),
-        d if d == DIMS_ROW_DOT => Ok((d_lhs, d_rhs0, d_rhs1, Some(id))),
-        _ => Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE),
-    }
 }
 
 fn extract_operand_placements(
@@ -424,6 +469,7 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Semiring, Space};
     use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+    use cubek_std::band::BandVisibility;
     use cubek_std::devices;
     use cubek_std::operand::OperandBindingSpec;
 
@@ -434,7 +480,24 @@ mod tests {
     const BF16: ElemType = ElemType::Float(FloatKind::BF16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    fn col_grad_stage(rhs0_elem: ElemType, lse_elem: ElemType) -> crate::planning::StagePlan {
+    /// A part of the graph the kernel has no place for.
+    #[derive(Clone, Copy)]
+    enum Stray {
+        ScoreBias,
+        AttendedLengths,
+        UnscaledAdjoint,
+        MaxSumGradient,
+        GradientOfOtherOperand,
+        ScoresOutput,
+        CallerRowDot,
+        RowDotWithoutGroup,
+    }
+
+    fn col_grad_stage(
+        rhs0_elem: ElemType,
+        lse_elem: ElemType,
+        stray: Option<Stray>,
+    ) -> crate::planning::StagePlan {
         let h100 = devices::h100();
         let mut pc = ProblemComposition::new(Space::new(&[
             (B, 1),
@@ -450,20 +513,59 @@ mod tests {
         let v = pc.input(&[B, KV, S, DV]);
         let d_o = pc.input(&[B, KV, G, Q, DV]);
         let lse = pc.input(&[B, KV, G, Q]);
-        let delta = pc.input(&[B, KV, G, Q]);
+        let row_dot_dims: &[_] = match stray {
+            Some(Stray::RowDotWithoutGroup) => &[B, KV, Q],
+            _ => &[B, KV, G, Q],
+        };
+        let delta = pc.input(row_dot_dims);
         let scale = pc.scalar();
         let raw_scores = pc.contract(q, k, Semiring::SumProd, &[D]);
         let scaled = pc.map(MapOp::Mul, &[raw_scores, scale]);
-        let shifted = pc.map(MapOp::Sub, &[scaled, lse]);
+        let masked = match stray {
+            Some(Stray::ScoreBias) => pc.map(MapOp::Add, &[scaled, lse]),
+            Some(Stray::AttendedLengths) => pc.map(
+                MapOp::BandMask {
+                    visibility: BandVisibility::All,
+                    has_external_mask: false,
+                    has_lengths: true,
+                },
+                &[scaled],
+            ),
+            _ => scaled,
+        };
+        let shifted = pc.map(MapOp::Sub, &[masked, lse]);
         let p = pc.map(MapOp::Exp2, &[shifted]);
         let d_p = pc.contract(d_o, v, Semiring::SumProd, &[DV]);
         let centered = pc.map(MapOp::Sub, &[d_p, delta]);
         let d_s_raw = pc.map(MapOp::Mul, &[p, centered]);
-        let d_s = pc.map(MapOp::Mul, &[d_s_raw, scale]);
-        let d_k = pc.contract(d_s, q, Semiring::SumProd, &[G, Q]);
-        let d_v = pc.contract(p, d_o, Semiring::SumProd, &[G, Q]);
-        pc.output(d_k).output(d_v);
-        let bindings = [
+        let d_s = match stray {
+            Some(Stray::UnscaledAdjoint) => d_s_raw,
+            _ => pc.map(MapOp::Mul, &[d_s_raw, scale]),
+        };
+        let semiring = match stray {
+            Some(Stray::MaxSumGradient) => Semiring::MaxSum,
+            _ => Semiring::SumProd,
+        };
+        let weights = match stray {
+            Some(Stray::GradientOfOtherOperand) => d_s,
+            _ => p,
+        };
+        let (d_k, d_v) = match stray {
+            Some(Stray::CallerRowDot) => (pc.contract(d_s, k, Semiring::SumProd, &[S]), None),
+            _ => (
+                pc.contract(d_s, q, semiring, &[G, Q]),
+                Some(pc.contract(weights, d_o, Semiring::SumProd, &[G, Q])),
+            ),
+        };
+        pc.output(d_k);
+        d_v.into_iter().for_each(|id| {
+            pc.output(id);
+        });
+        let exported = matches!(stray, Some(Stray::ScoresOutput)).then_some(scaled);
+        exported.into_iter().for_each(|id| {
+            pc.output(id);
+        });
+        let mut bindings = vec![
             OperandBindingSpec::plain(q, F16).with_inner_dim(D),
             OperandBindingSpec::plain(k, rhs0_elem).with_inner_dim(D),
             OperandBindingSpec::plain(v, F16).with_inner_dim(DV),
@@ -471,29 +573,77 @@ mod tests {
             OperandBindingSpec::plain(lse, lse_elem),
             OperandBindingSpec::plain(delta, F32),
             OperandBindingSpec::plain(d_k, F16).with_inner_dim(D),
-            OperandBindingSpec::plain(d_v, F16).with_inner_dim(DV),
         ];
-        ExecutionPlan::plan(&h100, pc, &bindings)
-            .expect("plan compiles")
-            .stages()[0]
-            .clone()
+        bindings.extend(d_v.map(|id| OperandBindingSpec::plain(id, F16).with_inner_dim(DV)));
+        bindings.extend(exported.map(|id| OperandBindingSpec::plain(id, F32)));
+        let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("plan compiles");
+        assert_eq!(plan.stages().len(), 1, "the adjoint graph fuses to 1 stage");
+        plan.stages()[0].clone()
     }
 
     #[test]
     fn extract_declines_mixed_storage_or_non_f32_summary_elements() {
-        let uniform = col_grad_stage(F16, F32);
+        let uniform = col_grad_stage(F16, F32, None);
         assert!(DualContractGradSpecs::extract(&uniform).is_ok());
 
-        let mixed_cache = col_grad_stage(BF16, F32);
+        let mixed_cache = col_grad_stage(BF16, F32, None);
         assert_eq!(
             DualContractGradSpecs::extract(&mixed_cache),
             Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)
         );
 
-        let non_f32_lse = col_grad_stage(F16, F16);
+        let non_f32_lse = col_grad_stage(F16, F16, None);
         assert_eq!(
             DualContractGradSpecs::extract(&non_f32_lse),
             Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)
         );
+    }
+
+    fn assert_declined(stray: Stray) {
+        let stage = col_grad_stage(F16, F32, Some(stray));
+        assert_eq!(
+            DualContractGradSpecs::extract(&stage),
+            Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)
+        );
+    }
+
+    #[test]
+    fn extract_declines_a_bias_on_the_scores() {
+        assert_declined(Stray::ScoreBias);
+    }
+
+    #[test]
+    fn extract_declines_a_mask_by_attended_lengths() {
+        assert_declined(Stray::AttendedLengths);
+    }
+
+    #[test]
+    fn extract_declines_an_adjoint_missing_the_score_scale() {
+        assert_declined(Stray::UnscaledAdjoint);
+    }
+
+    #[test]
+    fn extract_declines_a_max_sum_gradient() {
+        assert_declined(Stray::MaxSumGradient);
+    }
+
+    #[test]
+    fn extract_declines_a_value_gradient_of_the_score_adjoint() {
+        assert_declined(Stray::GradientOfOtherOperand);
+    }
+
+    #[test]
+    fn extract_declines_an_output_of_the_scores() {
+        assert_declined(Stray::ScoresOutput);
+    }
+
+    #[test]
+    fn extract_declines_a_query_gradient_over_a_caller_row_dot() {
+        assert_declined(Stray::CallerRowDot);
+    }
+
+    #[test]
+    fn extract_declines_a_row_dot_without_the_group() {
+        assert_declined(Stray::RowDotWithoutGroup);
     }
 }

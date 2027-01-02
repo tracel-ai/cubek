@@ -1261,6 +1261,15 @@ mod tests {
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
+    /// A part of the graph the kernel has no place for.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stray {
+        ProbsMap,
+        ScoresOutput,
+        SoftmaxUnread,
+        ScoreSemiring,
+    }
+
     struct ForwardBuilder {
         batch: usize,
         kv_heads: usize,
@@ -1273,6 +1282,7 @@ mod tests {
         visibility: BandVisibility,
         with_mask: bool,
         with_bias: bool,
+        stray: Option<Stray>,
         with_lse: bool,
         paged_block_size: Option<u32>,
         ragged_total_q: Option<Option<usize>>,
@@ -1293,6 +1303,7 @@ mod tests {
                 visibility: BandVisibility::All,
                 with_mask: false,
                 with_bias: false,
+                stray: None,
                 with_lse: false,
                 paged_block_size: None,
                 ragged_total_q: None,
@@ -1371,7 +1382,11 @@ mod tests {
                 );
             }
             let scale = pc.scalar();
-            let raw_scores = pc.contract(q, k, Semiring::SumProd, &[D]);
+            let semiring = match self.stray {
+                Some(Stray::ScoreSemiring) => Semiring::MaxSum,
+                _ => Semiring::SumProd,
+            };
+            let raw_scores = pc.contract(q, k, semiring, &[D]);
             let mut scores = pc.map(MapOp::Mul, &[raw_scores, scale]);
 
             if self.with_bias {
@@ -1402,7 +1417,12 @@ mod tests {
                 &[B, KV, G, Q, S],
                 None,
             );
-            let out = pc.contract(probs, v, Semiring::SumProd, &[S]);
+            let weights = match self.stray {
+                Some(Stray::ProbsMap) => pc.map(MapOp::Silu, &[probs]),
+                Some(Stray::SoftmaxUnread) => scores,
+                _ => probs,
+            };
+            let out = pc.contract(weights, v, Semiring::SumProd, &[S]);
             pc.output(out);
             bindings.push(OperandBindingSpec::plain(out, self.elem).with_inner_dim(DV));
             if self.with_lse {
@@ -1410,6 +1430,11 @@ mod tests {
                 pc.output(lse);
                 bindings.push(OperandBindingSpec::plain(lse, F32));
             }
+            let exported = (self.stray == Some(Stray::ScoresOutput)).then_some(scores);
+            bindings.extend(exported.map(|id| {
+                pc.output(id);
+                OperandBindingSpec::plain(id, F32)
+            }));
             let plan = ExecutionPlan::plan(hw, pc, &bindings).expect("forward plan compiles");
             assert_eq!(
                 plan.stages().len(),
@@ -1421,16 +1446,14 @@ mod tests {
     }
 
     #[test]
-    fn structural_extraction_covers_dense_gqa_band_bias_mask_paged_ragged_codebook_and_lse() {
+    fn structural_extraction_covers_dense_gqa_band_mask_paged_and_codebook() {
         let h100 = devices::h100();
 
         let dense = ForwardBuilder {
             visibility: BandVisibility::Causal {
                 anchor: BandAnchor::Last,
             },
-            with_bias: true,
             with_mask: true,
-            with_lse: true,
             ..ForwardBuilder::default()
         }
         .build_stage(&h100);
@@ -1488,6 +1511,59 @@ mod tests {
                 has_qjl_residual: true
             }
         );
+    }
+
+    fn assert_declined(graph: ForwardBuilder) {
+        let stage = graph.build_stage(&devices::h100());
+        assert!(DualContractSpecs::extract(&stage).is_err());
+    }
+
+    #[test]
+    fn extraction_declines_a_bias_on_the_scores() {
+        assert_declined(ForwardBuilder {
+            with_bias: true,
+            ..ForwardBuilder::default()
+        });
+    }
+
+    #[test]
+    fn extraction_declines_a_map_on_the_probabilities() {
+        assert_declined(ForwardBuilder {
+            stray: Some(Stray::ProbsMap),
+            ..ForwardBuilder::default()
+        });
+    }
+
+    #[test]
+    fn extraction_declines_a_second_softmax() {
+        assert_declined(ForwardBuilder {
+            with_lse: true,
+            ..ForwardBuilder::default()
+        });
+    }
+
+    #[test]
+    fn extraction_declines_an_output_of_the_scores() {
+        assert_declined(ForwardBuilder {
+            stray: Some(Stray::ScoresOutput),
+            ..ForwardBuilder::default()
+        });
+    }
+
+    #[test]
+    fn extraction_declines_values_that_skip_the_softmax() {
+        assert_declined(ForwardBuilder {
+            stray: Some(Stray::SoftmaxUnread),
+            ..ForwardBuilder::default()
+        });
+    }
+
+    #[test]
+    fn extraction_declines_a_score_semiring_other_than_sum_prod() {
+        assert_declined(ForwardBuilder {
+            stray: Some(Stray::ScoreSemiring),
+            ..ForwardBuilder::default()
+        });
     }
 
     #[test]

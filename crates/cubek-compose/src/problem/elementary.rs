@@ -81,6 +81,12 @@ impl ElementaryProblem {
         }
     }
 
+    /// Returns whether this is the ordinary matmul contracting exactly `dims`.
+    pub(crate) fn is_sum_prod_over(&self, dims: &[Dimension]) -> bool {
+        self.as_contract()
+            .is_some_and(|contract| contract.semiring == Semiring::SumProd && contract.dims == dims)
+    }
+
     /// Returns a borrowed [`ContractProblemRef`] when this problem is
     /// [`ElementaryProblem::Contract`].
     pub(crate) fn as_contract(&self) -> Option<ContractProblemRef<'_>> {
