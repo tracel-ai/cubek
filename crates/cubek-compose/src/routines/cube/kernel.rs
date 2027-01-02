@@ -37,7 +37,7 @@ use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
 use crate::routines::dual_contract_grad::execute_cube_dual_grad;
 use crate::routines::reduce_input::{
-    optional_row_side_output, resolve_top_k, row_reduce_inputs, serve_bias_tile, serve_reduce_input,
+    resolve_top_k, row_reduce_inputs, serve_bias_tile, serve_reduce_input,
 };
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -555,14 +555,13 @@ fn run_cube_row_reduce<S: ServedDestination>(
     let define!(EF) = operands.input0_element();
     let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
-    let side_out = optional_row_side_output(side_out, program.has_side_output);
     let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
         let x1_cube = window_optional(&x1, &cube);
         let aux_cube = window_optional(&aux, &cube);
-        let side_cube = window_optional(&side_out, &cube);
+        let side_cube = window_optional(side_out, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),
@@ -596,14 +595,13 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
     let define!(EF) = operands.input0_element();
     let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
-    let side_out = optional_row_side_output(side_out, program.has_side_output);
     let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
 
     for cube in partitioning {
         let x1_cube = window_optional(&x1, &cube);
         let aux_cube = window_optional(&aux, &cube);
-        let side_cube = window_optional(&side_out, &cube);
+        let side_cube = window_optional(side_out, &cube);
         microkernel.runtime().row_reduce::<EF>(
             &cube,
             &x.at(&cube),

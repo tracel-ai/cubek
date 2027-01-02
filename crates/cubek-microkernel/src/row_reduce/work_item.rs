@@ -1,6 +1,7 @@
 use crate::row_reduce::RowReduceProgram;
 use crate::row_store::{RowStore, RunShare};
 use cubecl::ir::ElemType;
+use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// Row-wise `Map -> Reduce -> Map` work item described to row-reduce microkernels: the compile-
@@ -59,5 +60,12 @@ impl RowReduceWorkItem {
                 + 1
                 + u32::from(self.program.has_amax_output),
         }
+    }
+
+    /// Returns `true` when `self.program` requires no `amax` output, or `self.store` is
+    /// [`RowStore::Plain`] and `hw` supports global `u32` atomic load-store and max.
+    pub fn supports_amax_on(&self, hw: &Hardware) -> bool {
+        !self.program.has_amax_output
+            || (self.store == RowStore::Plain && self.program.supports_amax_on(hw))
     }
 }

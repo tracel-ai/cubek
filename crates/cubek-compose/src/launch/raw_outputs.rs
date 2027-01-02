@@ -133,13 +133,18 @@ pub fn raw0_owned<C: CubePrimitive>(
 /// # Assumptions
 ///
 /// - When `present` is true, `raw_outputs` and its `atomic_u32` slot are `Some`.
+///
+/// # Panics
+///
+/// Panics at kernel expansion when `present` is true and either `raw_outputs` or
+/// `raw_outputs.atomic_u32` is `None`, violating `# Assumptions`.
 #[cube]
 pub fn optional_atomic_u32(
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     #[comptime] present: bool,
 ) -> ComptimeOption<&'static [Atomic<u32>]> {
     if present {
-        raw_outputs.as_mut().unwrap().atomic_u32
+        ComptimeOption::new_Some(raw_outputs.as_mut().unwrap().atomic_u32.unwrap())
     } else {
         ComptimeOption::new_None()
     }

@@ -106,16 +106,17 @@ impl HypercubeMergeArgs {
 /// # Assumptions
 ///
 /// - Operands supplied to [`execute`](Self::execute), [`execute_with_input`](Self::execute_with_input),
-///   or [`execute_hypercube`](Self::execute_hypercube) match the [`CompositionBlueprint`] and
-///   [`Grid`] this launch was prepared for.
+///   [`execute_raw`](Self::execute_raw), or [`execute_hypercube`](Self::execute_hypercube) match
+///   the [`CompositionBlueprint`] and [`Grid`] this launch was prepared for.
 /// - Any supplied `workspace` lives on the same [`Client`] passed to execution.
 ///
 /// # Guarantees
 ///
 /// - Execution methods return [`Decline::Broken`] before launching on the device if the workspace
 ///   is smaller than [`workspace_bytes`](Self::workspace_bytes), if `output_width_count` is zero,
-///   if the blueprint carries no nodes, or if a last-arrival hypercube launch omits its scratch
-///   `slots` or `arrivals`.
+///   if the blueprint carries no nodes, if a node's required `aux_out` or `raw_outputs` slots or
+///   atomics are missing (or if an unexpected `aux_out` is supplied to a row reduction with no
+///   side output), or if a last-arrival hypercube launch omits its scratch `slots` or `arrivals`.
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
     inner: Arc<PreparedStage>,
@@ -1280,24 +1281,23 @@ mod tests {
         let rsqrt = pc.map(MapOp::RsqrtEps, &[mean, eps]);
         let out = pc.map(MapOp::Mul, &[added, rsqrt]);
         let amax = with_amax.then(|| pc.reduce(out, Algebra::MaxAbs, &[M, K]));
-        if with_side_out {
-            pc.output(added);
+        for id in with_side_out
+            .then_some(added)
+            .into_iter()
+            .chain(core::iter::once(out))
+            .chain(amax)
+        {
+            pc.output(id);
         }
-        pc.output(out);
-        if let Some(a) = amax {
-            pc.output(a);
-        }
-        let mut bindings = vec![
+        let bindings: Vec<_> = [
             OperandBindingSpec::plain(x, F16),
             OperandBindingSpec::plain(r, F16),
             OperandBindingSpec::plain(out, F16),
-        ];
-        if with_side_out {
-            bindings.push(OperandBindingSpec::plain(added, F16));
-        }
-        if let Some(a) = amax {
-            bindings.push(OperandBindingSpec::plain(a, ElemType::UInt(UIntKind::U32)));
-        }
+        ]
+        .into_iter()
+        .chain(with_side_out.then(|| OperandBindingSpec::plain(added, F16)))
+        .chain(amax.map(|id| OperandBindingSpec::plain(id, ElemType::UInt(UIntKind::U32))))
+        .collect();
         let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("plans");
         let stage = &plan.stages()[0];
         let preparer = StagePreparer::new();

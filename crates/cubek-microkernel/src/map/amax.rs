@@ -8,6 +8,11 @@ pub const F32_INF_BITS: u32 = 0x7F80_0000;
 /// Elementwise finite magnitude of `value`: replaces `±Inf` and `NaN` lanes with `0.0` while
 /// preserving every finite lane's absolute value.
 ///
+/// # Assumptions
+///
+/// - Every finite magnitude of `E` is representable as a finite `f32` (`f32::cast_from(|value[i]|)`
+///   is finite whenever `value[i]` is finite).
+///
 /// # Guarantees
 ///
 /// - Every finite lane `i` yields `|value[i]|`.
@@ -27,6 +32,11 @@ pub fn finite_abs<E: Float, V: Size>(value: Vector<E, V>) -> Vector<E, V> {
 
 /// Largest finite magnitude across all lanes of `value`, returned as a non-negative `f32`.
 ///
+/// # Assumptions
+///
+/// - Every finite magnitude of `E` is representable as a finite `f32` (`f32::cast_from(|value[i]|)`
+///   is finite whenever `value[i]` is finite).
+///
 /// # Guarantees
 ///
 /// - Returns `max_{i} |value[i]|` over all finite lanes in `f32`, or `0.0` when every lane is
@@ -42,8 +52,9 @@ pub fn finite_max_abs<E: Float, V: Size>(value: Vector<E, V>) -> f32 {
 ///
 /// # Assumptions
 ///
-/// - `amax` holds at least one `Atomic<u32>` word initialized to the bit pattern of a non-negative
-///   `f32` (typically `0`).
+/// - `amax` holds at least one `Atomic<u32>` word initialized to the bit pattern of a finite
+///   non-negative `f32` with cleared sign bit (`< F32_INF_BITS`, typically `0`), and its value is
+///   monotonically non-decreasing throughout the launch.
 /// - The device supports global `Atomic<u32>` `fetch_max`.
 ///
 /// # Guarantees
@@ -62,8 +73,9 @@ pub fn raise_global_amax_bits(amax: &[Atomic<u32>], bits: u32) {
 ///
 /// # Assumptions
 ///
-/// - `amax` holds at least one `Atomic<u32>` word initialized to the bit pattern of a non-negative
-///   `f32` (typically `0`).
+/// - `amax` holds at least one `Atomic<u32>` word initialized to the bit pattern of a finite
+///   non-negative `f32` with cleared sign bit (`< F32_INF_BITS`, typically `0`), and its value is
+///   monotonically non-decreasing throughout the launch.
 /// - The device supports global `Atomic<u32>` `load` and `fetch_max`.
 ///
 /// # Guarantees

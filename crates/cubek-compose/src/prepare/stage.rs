@@ -831,7 +831,7 @@ fn plane_settings_for(
         StageKind::RowReduce
             if hw.plane_dim().is_ok()
                 && RowReduceSpecs::extract(stage).is_ok_and(|s| {
-                    s.store == RowStore::Plain && RowReducePreparer::supports_amax_on(hw, s.program)
+                    s.store == RowStore::Plain && RowReducePreparer::supports_amax_stage(hw, &s)
                 }) =>
         {
             default_plane_settings()
@@ -866,10 +866,8 @@ fn cube_settings_for_kind(
             cube_settings_for(&DEFAULT_PLANE_COUNTS)
         }
         StageKind::RowReduce
-            if RowReduceSpecs::extract(stage).is_ok_and(|s| {
-                (!s.program.has_amax_output || s.store == RowStore::Plain)
-                    && RowReducePreparer::supports_amax_on(hw, s.program)
-            }) =>
+            if RowReduceSpecs::extract(stage)
+                .is_ok_and(|s| RowReducePreparer::supports_amax_stage(hw, &s)) =>
         {
             cube_settings_for(&DEFAULT_PLANE_COUNTS)
         }

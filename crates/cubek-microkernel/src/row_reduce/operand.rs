@@ -118,34 +118,54 @@ impl<T: Copy> RowReduceOperands<T> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn active_for_and_along_run_cover_all_eight_operand_combinations() {
+    fn all_flag_programs() -> impl Iterator<Item = RowReduceProgram> {
         let base = RowReduceProgram::max_center_fixture();
-        for has_second_input in [false, true] {
-            for has_aux_input in [false, true] {
-                for has_side_output in [false, true] {
-                    let program = RowReduceProgram {
+        [false, true].into_iter().flat_map(move |has_second_input| {
+            [false, true].into_iter().flat_map(move |has_aux_input| {
+                [false, true]
+                    .into_iter()
+                    .map(move |has_side_output| RowReduceProgram {
                         has_second_input,
                         has_aux_input,
                         has_side_output,
                         ..base
-                    };
-                    let active = RowReduceOperand::active_for(program);
-                    assert_eq!(active[0], RowReduceOperand::Input);
-                    assert!(active.contains(&RowReduceOperand::Out));
-                    assert_eq!(active.contains(&RowReduceOperand::Input1), has_second_input);
-                    assert_eq!(active.contains(&RowReduceOperand::Aux), has_aux_input);
-                    assert_eq!(active.contains(&RowReduceOperand::SideOut), has_side_output);
-                    let expected_len = 2
-                        + usize::from(has_second_input)
-                        + usize::from(has_aux_input)
-                        + usize::from(has_side_output);
-                    assert_eq!(active.len(), expected_len);
+                    })
+            })
+        })
+    }
 
-                    let reqs: Vec<_> = RowReduceOperand::along_run(64, program).collect();
-                    assert_eq!(reqs.len(), 2 * expected_len - 1);
-                }
-            }
+    #[test]
+    fn active_for_covers_all_eight_operand_combinations() {
+        for program in all_flag_programs() {
+            let active = RowReduceOperand::active_for(program);
+            assert_eq!(active[0], RowReduceOperand::Input);
+            assert!(active.contains(&RowReduceOperand::Out));
+            assert_eq!(
+                active.contains(&RowReduceOperand::Input1),
+                program.has_second_input
+            );
+            assert_eq!(
+                active.contains(&RowReduceOperand::Aux),
+                program.has_aux_input
+            );
+            assert_eq!(
+                active.contains(&RowReduceOperand::SideOut),
+                program.has_side_output
+            );
+            let expected_len = 2
+                + usize::from(program.has_second_input)
+                + usize::from(program.has_aux_input)
+                + usize::from(program.has_side_output);
+            assert_eq!(active.len(), expected_len);
+        }
+    }
+
+    #[test]
+    fn along_run_emits_access_and_together_requirements_for_all_active_operands() {
+        for program in all_flag_programs() {
+            let active_len = RowReduceOperand::active_for(program).len();
+            let reqs: Vec<_> = RowReduceOperand::along_run(64, program).collect();
+            assert_eq!(reqs.len(), 2 * active_len - 1);
         }
     }
 }

@@ -34,8 +34,8 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     let row_lines = comptime!(share.lines_at_width(width));
     let monoid = program.monoid;
     let mut slots = alloc_group_slots(share.units, group_count, reduce);
-    let sync_after_prologue = group_count > 1 || program.has_amax_output;
-    let sync_after_amax = group_count > 1 || program.has_amax_output;
+    let sync_after_prologue = program.has_amax_output;
+    let sync_after_amax = false;
 
     for group in cube {
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);
@@ -261,7 +261,7 @@ fn reduce_and_publish_group_amax(
 }
 
 /// Synchronizes the cube after reading shared reduction slots whenever they will be reused later
-/// in the same cube (either by a subsequent `amax` reduction or across multiple groups).
+/// in the same call by a subsequent `amax` reduction.
 #[cube]
 fn sync_cube_if_reused(#[comptime] sync_after: bool) {
     if sync_after {

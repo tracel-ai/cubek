@@ -2,8 +2,7 @@
 //! 1-input, 2-input with held intermediate and live side output, optional auxiliary weight,
 //! optional runtime scalar, and optional global finite `amax`.
 
-use cubecl::features::AtomicUsage;
-use cubecl::ir::{ElemType, Type, UIntKind};
+use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline, Grid, Vectorization};
@@ -74,18 +73,6 @@ impl RowReduceLaunch {
         planned: Lines,
         bound: Lines,
     ) -> Result<Self, Decline> {
-        if program.has_amax_output {
-            let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-            if !hw
-                .properties
-                .atomic_type_usage(u32_atomic)
-                .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax)
-            {
-                return Err(Decline::Unserved {
-                    why: "row-reduce amax requires global u32 atomic load-store and max",
-                });
-            }
-        }
         let RowBatch { rows, dim } = batch;
         let ceiling = |_| hw.vector_ceiling(element);
         let mut vectorization = Vectorization::new();

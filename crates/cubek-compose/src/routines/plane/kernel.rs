@@ -27,9 +27,7 @@ use crate::planning::{
 };
 use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
 use crate::routines::dual_contract_grad::execute_plane_dual_grad;
-use crate::routines::reduce_input::{
-    optional_row_side_output, row_reduce_inputs, serve_bias_tile, serve_reduce_input,
-};
+use crate::routines::reduce_input::{row_reduce_inputs, serve_bias_tile, serve_reduce_input};
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -354,7 +352,6 @@ fn run_plane_row_reduce<S: ServedDestination>(
     let define!(EF) = operands.input0_element();
     let (x, x1, aux) = row_reduce_inputs(operands, partitioning, program);
     let o = served.tile();
-    let side_out = optional_row_side_output(side_out, program.has_side_output);
     let amax = optional_atomic_u32(raw_outputs, program.has_amax_output);
     let scalar0 = operands.optional_f32_scalar();
     let dim_count = comptime!(x.space().extent(D));
@@ -363,7 +360,7 @@ fn run_plane_row_reduce<S: ServedDestination>(
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         let x1_plane = window_optional(&x1, &plane);
         let aux_plane = window_optional(&aux, &plane);
-        let side_plane = window_optional(&side_out, &plane);
+        let side_plane = window_optional(side_out, &plane);
         microkernel.runtime().row_reduce::<EF>(
             &x.at(&plane),
             &x1_plane,

@@ -79,8 +79,12 @@ impl PlaneRowReduceMicrokernel {
     ///   `has_side_output` is true.
     /// - `amax` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_amax_output` is true; when `Some`, it holds at least one `Atomic<u32>` word
-    ///   initialized to the bit pattern of a non-negative `f32`, and the device supports global
-    ///   `Atomic<u32>` `load` and `fetch_max`.
+    ///   initialized to the bit pattern of a finite non-negative `f32` with cleared sign bit
+    ///   (`< F32_INF_BITS`), monotonically non-decreasing throughout the launch, and the device
+    ///   supports global `Atomic<u32>` `load` and `fetch_max`.
+    /// - `input`'s boundary mask reflects row in-bounds status at index `0`
+    ///   (`input.flat::<E, N>().is_in_bounds(0)` is `true` for in-bounds rows and `false` for
+    ///   overhanging rows).
     /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
     ///   `has_scalar_input` is true.
     /// - Every lane of the plane calls this once in uniform control flow.
@@ -200,8 +204,7 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     type Operand = RowReduceOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str =
-        "the plane microkernel reduces across a plane, and the device commits to no plane width";
+    const DECLINE: &'static str = "the plane microkernel requires a committed plane width, and fused amax requires a plain output store and global u32 atomic load-store and max";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneRowReduceMicrokernelSettings]
@@ -233,6 +236,9 @@ impl Microkernel for PlaneRowReduceMicrokernel {
 }
 
 fn pick_candidate(hw: &Hardware, item: &RowReduceWorkItem) -> Option<PlaneRowReduceMicrokernel> {
+    if !item.supports_amax_on(hw) {
+        return None;
+    }
     hw.plane_dim().ok().map(|lane_count| {
         PlaneRowReduceMicrokernel::over_run(lane_count as usize, item.dim_count, item.program)
     })
@@ -302,5 +308,51 @@ mod tests {
             RunShare::MAX_UNROLLED_LINES
         );
         assert!(plane.share().unrolled_at_width(8));
+    }
+
+    #[test]
+    fn a_plane_declines_amax_without_u32_minmax_atomics() {
+        let mut no_atomics = devices::h100();
+        devices::features(&mut no_atomics).types.atomic.clear();
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram {
+                has_amax_output: true,
+                ..RowReduceProgram::max_center_fixture()
+            },
+            element: F32,
+            dim_count: 1024,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        assert_eq!(
+            PlaneRowReduceMicrokernel::best(&no_atomics, &item, &PlaneRowReduceMicrokernelSettings),
+            Err(Decline::Unserved {
+                why: PlaneRowReduceMicrokernel::DECLINE
+            })
+        );
+    }
+
+    #[test]
+    fn a_plane_declines_amax_with_encoded_store() {
+        let item = RowReduceWorkItem {
+            program: RowReduceProgram {
+                has_amax_output: true,
+                ..RowReduceProgram::max_center_fixture()
+            },
+            element: F32,
+            dim_count: 1024,
+            store: RowStore::Scaled,
+            lane_count: 4,
+        };
+        assert_eq!(
+            PlaneRowReduceMicrokernel::best(
+                &devices::h100(),
+                &item,
+                &PlaneRowReduceMicrokernelSettings
+            ),
+            Err(Decline::Unserved {
+                why: PlaneRowReduceMicrokernel::DECLINE
+            })
+        );
     }
 }

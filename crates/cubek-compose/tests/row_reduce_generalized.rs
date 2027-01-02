@@ -68,12 +68,14 @@ impl Composable for AddRmsNormProblem {
         let amax = self
             .with_amax
             .then(|| recorder.reduce(out, Algebra::MaxAbs, &[ROW_DIM, COL_DIM]));
-        if self.with_side_out {
-            recorder.output(added);
-        }
-        recorder.output(out);
-        if let Some(a) = amax {
-            recorder.output(a);
+        for id in self
+            .with_side_out
+            .then_some(added)
+            .into_iter()
+            .chain(core::iter::once(out))
+            .chain(amax)
+        {
+            recorder.output(id);
         }
         recorder.dynamic(&[ROW_DIM]);
 
@@ -82,17 +84,35 @@ impl Composable for AddRmsNormProblem {
             true => self.element,
             false => U32,
         };
-        recorder.bind(OperandBindingSpec::plain(x, self.element));
-        recorder.bind(OperandBindingSpec::plain(residual, self.element));
-        if let Some(w) = weight {
-            recorder.bind(OperandBindingSpec::plain(w, self.element));
+        for binding in [
+            OperandBindingSpec::plain(x, self.element),
+            OperandBindingSpec::plain(residual, self.element),
+            OperandBindingSpec::stored(out, out_elem, self.out_scheme),
+        ]
+        .into_iter()
+        .chain(weight.map(|w| OperandBindingSpec::plain(w, self.element)))
+        .chain(
+            self.with_side_out
+                .then(|| OperandBindingSpec::plain(added, self.element)),
+        )
+        .chain(amax.map(|a| OperandBindingSpec::plain(a, U32)))
+        {
+            recorder.bind(binding);
         }
-        if self.with_side_out {
-            recorder.bind(OperandBindingSpec::plain(added, self.element));
-        }
-        recorder.bind(OperandBindingSpec::stored(out, out_elem, self.out_scheme));
-        if let Some(a) = amax {
-            recorder.bind(OperandBindingSpec::plain(a, U32));
+    }
+}
+
+fn prepare_or_skip<P: Composable>(
+    hw: &Hardware,
+    problem: &P,
+    settings: &ScopeSettings,
+) -> Option<PreparedLaunch> {
+    match PreparedLaunch::prepare_composable(hw, problem, settings) {
+        Ok(prepared) => Some(prepared),
+        Err(err) if err.is_broken() => panic!("unexpected broken decline: {err}"),
+        Err(err) => {
+            TestOutcome::Validated(ValidationResult::Skipped(err.to_string())).enforce();
+            None
         }
     }
 }
@@ -158,13 +178,8 @@ fn run_plain_add_rms_norm_case(
         with_amax,
         out_scheme: plain_scheme(element),
     };
-    let prepared = match PreparedLaunch::prepare_composable(&hw, &problem, settings) {
-        Ok(prepared) => prepared,
-        Err(err) if err.is_broken() => panic!("unexpected broken decline: {err}"),
-        Err(err) => {
-            TestOutcome::Validated(ValidationResult::Skipped(err.to_string())).enforce();
-            return;
-        }
+    let Some(prepared) = prepare_or_skip(&hw, &problem, settings) else {
+        return;
     };
     let launcher = prepared.launcher(&client).expect("launcher builds");
     let width = prepared.width();
@@ -218,25 +233,14 @@ fn run_plain_add_rms_norm_case(
             .arg()
     });
 
-    let kernel_operands = match &weight {
-        Some(w) => {
-            let w_bound = launcher
-                .arg(w.clone().binding(), element)
-                .dimensions(&[D])
-                .vectorize(width)
-                .build()
-                .expect("bind weight");
-            KernelOperandsLaunch::three_inputs_with_f32_scalar(
-                x_bound.arg(),
-                r_bound.arg(),
-                w_bound.arg(),
-                EPSILON,
-            )
-        }
-        None => {
-            KernelOperandsLaunch::two_inputs_with_f32_scalar(x_bound.arg(), r_bound.arg(), EPSILON)
-        }
-    };
+    let kernel_operands = build_add_rms_norm_operands(
+        &launcher,
+        element,
+        width,
+        x_bound.arg(),
+        r_bound.arg(),
+        weight.as_ref(),
+    );
     let raw_outputs = amax.as_ref().map(|t| {
         // SAFETY: `amax` holds one 4-byte `f32` word initialized to zero.
         let buf = unsafe { BufferArg::from_raw_parts(t.handle.clone(), 1) };
@@ -261,50 +265,17 @@ fn run_plain_add_rms_norm_case(
         .expect("execute succeeds");
 
     let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
-    let tol = match element {
-        F32 => 1e-4,
-        _ => 6e-3,
-    };
-    let mut expected_amax = 0.0f32;
     let side_host = side_out.map(|t| HostData::from_tensor_handle(&client, t, HostDataType::F32));
-
-    for row in 0..rows {
-        let mut held_row = Vec::with_capacity(dim);
-        for col in 0..dim {
-            let idx = row * dim + col;
-            let x_val = round_elem(x_data[idx], element);
-            let r_val = round_elem(r_data[idx], element);
-            let sum_val = round_elem(x_val + r_val, element);
-            held_row.push(sum_val);
-            if let Some(ref side) = side_host {
-                let got_side = side.get_f32(&[0, row, col]);
-                if sum_val.is_finite() {
-                    assert!(
-                        (got_side - sum_val).abs() <= tol,
-                        "side_out mismatch at ({row}, {col}): got {got_side}, expected {sum_val}"
-                    );
-                }
-            }
-        }
-        let mean = held_row.iter().map(|&v| f64::from(v * v)).sum::<f64>() / dim as f64;
-        let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
-        for (col, &held_val) in held_row.iter().enumerate() {
-            let got = out_host.get_f32(&[0, row, col]);
-            if got.is_finite() {
-                expected_amax = expected_amax.max(got.abs());
-            }
-            let expected = match with_weight {
-                true => round_elem(held_val * factor * w_data[col], element),
-                false => round_elem(held_val * factor, element),
-            };
-            if expected.is_finite() {
-                assert!(
-                    (got - expected).abs() <= tol,
-                    "out mismatch at ({row}, {col}): got {got}, expected {expected}"
-                );
-            }
-        }
-    }
+    let expected_amax = verify_plain_rows(
+        rows,
+        dim,
+        element,
+        with_weight.then_some(w_data.as_slice()),
+        x_data,
+        r_data,
+        &out_host,
+        side_host.as_ref(),
+    );
 
     if let Some(amax_tensor) = amax {
         let got_amax =
@@ -313,6 +284,103 @@ fn run_plain_add_rms_norm_case(
             got_amax.to_bits(),
             expected_amax.to_bits(),
             "amax mismatch: got {got_amax}, expected {expected_amax}"
+        );
+    }
+}
+
+fn build_add_rms_norm_operands(
+    launcher: &cubecl::tile::Launcher,
+    element: ElemType,
+    width: usize,
+    x_arg: cubecl::tile::TileTensorLaunch,
+    r_arg: cubecl::tile::TileTensorLaunch,
+    weight: Option<&cubecl::std::tensor::TensorHandle>,
+) -> KernelOperandsLaunch {
+    let Some(w) = weight else {
+        return KernelOperandsLaunch::two_inputs_with_f32_scalar(x_arg, r_arg, EPSILON);
+    };
+    let w_bound = launcher
+        .arg(w.clone().binding(), element)
+        .dimensions(&[D])
+        .vectorize(width)
+        .build()
+        .expect("bind weight");
+    KernelOperandsLaunch::three_inputs_with_f32_scalar(x_arg, r_arg, w_bound.arg(), EPSILON)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_plain_rows(
+    rows: usize,
+    dim: usize,
+    element: ElemType,
+    weight: Option<&[f32]>,
+    x_data: &[f32],
+    r_data: &[f32],
+    out_host: &HostData,
+    side_host: Option<&HostData>,
+) -> f32 {
+    let tol = match element {
+        F32 => 1e-4,
+        _ => 6e-3,
+    };
+    let mut expected_amax = 0.0f32;
+    for row in 0..rows {
+        let held_row =
+            compute_and_check_held_row(row, dim, element, tol, x_data, r_data, side_host);
+        let mean = held_row.iter().map(|&v| f64::from(v * v)).sum::<f64>() / dim as f64;
+        let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
+        for (col, &held_val) in held_row.iter().enumerate() {
+            let got = out_host.get_f32(&[0, row, col]);
+            expected_amax = match got.is_finite() {
+                true => expected_amax.max(got.abs()),
+                false => expected_amax,
+            };
+            let expected = match weight {
+                Some(w) => round_elem(held_val * factor * w[col], element),
+                None => round_elem(held_val * factor, element),
+            };
+            assert_finite_close("out", row, col, got, expected, tol);
+        }
+    }
+    expected_amax
+}
+
+fn compute_and_check_held_row(
+    row: usize,
+    dim: usize,
+    element: ElemType,
+    tol: f32,
+    x_data: &[f32],
+    r_data: &[f32],
+    side_host: Option<&HostData>,
+) -> Vec<f32> {
+    let mut held_row = Vec::with_capacity(dim);
+    for col in 0..dim {
+        let idx = row * dim + col;
+        let sum_val = round_elem(
+            round_elem(x_data[idx], element) + round_elem(r_data[idx], element),
+            element,
+        );
+        held_row.push(sum_val);
+        if let Some(side) = side_host {
+            assert_finite_close(
+                "side_out",
+                row,
+                col,
+                side.get_f32(&[0, row, col]),
+                sum_val,
+                tol,
+            );
+        }
+    }
+    held_row
+}
+
+fn assert_finite_close(label: &str, row: usize, col: usize, got: f32, expected: f32, tol: f32) {
+    if expected.is_finite() {
+        assert!(
+            (got - expected).abs() <= tol,
+            "{label} mismatch at ({row}, {col}): got {got}, expected {expected}"
         );
     }
 }
@@ -428,13 +496,8 @@ fn overhanging_row_nonzero_on_zero_epilogue_does_not_pollute_amax() {
             ..CubeCompositionSettings::DEFAULT
         }),
     ] {
-        let prepared = match PreparedLaunch::prepare_composable(&hw, &problem, &settings) {
-            Ok(prepared) => prepared,
-            Err(err) if err.is_broken() => panic!("unexpected broken decline: {err}"),
-            Err(err) => {
-                TestOutcome::Validated(ValidationResult::Skipped(err.to_string())).enforce();
-                continue;
-            }
+        let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+            continue;
         };
         let launcher = prepared.launcher(&client).expect("launcher builds");
         let width = prepared.width();
@@ -535,13 +598,8 @@ fn encoded_scaled_row_store_writes_plain_side_output_alongside_fp8_rows() {
         out_scheme: fp8_per_row,
     };
     let settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
-    let prepared = match PreparedLaunch::prepare_composable(&hw, &problem, &settings) {
-        Ok(prepared) => prepared,
-        Err(err) if err.is_broken() => panic!("unexpected broken decline: {err}"),
-        Err(err) => {
-            TestOutcome::Validated(ValidationResult::Skipped(err.to_string())).enforce();
-            return;
-        }
+    let Some(prepared) = prepare_or_skip(&hw, &problem, &settings) else {
+        return;
     };
     let launcher = prepared.launcher(&client).expect("launcher builds");
     let width = prepared.width();

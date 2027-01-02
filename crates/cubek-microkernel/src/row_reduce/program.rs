@@ -1,5 +1,8 @@
 use crate::map::MapProgram;
+use cubecl::features::AtomicUsage;
+use cubecl::ir::{ElemType, Type, UIntKind};
 use cubecl::tile::Monoid;
+use cubek_std::Hardware;
 
 /// Compile-time `Map -> Reduce -> Map` program executed over each row in `f32`, optionally
 /// reading a second prologue input, holding a rounded prologue intermediate for a live side
@@ -19,8 +22,9 @@ use cubecl::tile::Monoid;
 ///   result in `f32`), and `2` (optional auxiliary tile element in `f32`, active when
 ///   `has_aux_input`).
 /// - When `has_amax_output` is true, the caller binds a global `Atomic<u32>` buffer initialized
-///   to the bit pattern of a non-negative `f32` (typically `0`) on a device supporting global
-///   `Atomic<u32>` `load` and `fetch_max`, and uses a plain output store.
+///   to the bit pattern of a finite non-negative `f32` with cleared sign bit (`< F32_INF_BITS`,
+///   typically `0`), monotonically non-decreasing throughout the launch, on a device supporting
+///   global `Atomic<u32>` `load` and `fetch_max`, and uses a plain output store.
 ///
 /// # Guarantees
 ///
@@ -71,6 +75,18 @@ impl RowReduceProgram {
             + 1
             + self.epilogue.operation_count()
             + usize::from(self.has_amax_output)
+    }
+
+    /// Returns `true` when `self` requires no `amax` output or `hw` supports global `u32` atomic
+    /// load-store and max.
+    pub fn supports_amax_on(&self, hw: &Hardware) -> bool {
+        if !self.has_amax_output {
+            return true;
+        }
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        hw.properties
+            .atomic_type_usage(u32_atomic)
+            .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax)
     }
 }
 
@@ -145,5 +161,23 @@ mod tests {
             ..RowReduceProgram::max_center_fixture()
         };
         assert_eq!(with_amax.per_element_operation_count(), 3);
+    }
+
+    #[test]
+    fn supports_amax_on_accepts_programs_without_amax_on_any_device() {
+        let no_features = cubek_std::devices::lacking_every_feature(cubek_std::devices::h100());
+        assert!(RowReduceProgram::max_center_fixture().supports_amax_on(&no_features));
+    }
+
+    #[test]
+    fn supports_amax_on_requires_u32_load_store_and_minmax_atomics() {
+        let with_amax = RowReduceProgram {
+            has_amax_output: true,
+            ..RowReduceProgram::max_center_fixture()
+        };
+        let h100 = cubek_std::devices::h100();
+        let no_features = cubek_std::devices::lacking_every_feature(h100.clone());
+        assert!(with_amax.supports_amax_on(&h100));
+        assert!(!with_amax.supports_amax_on(&no_features));
     }
 }

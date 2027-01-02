@@ -52,6 +52,11 @@ pub fn eval_program_f32<N: Size>(
 ///   as the second tuple element, and stores its widened `Vector<f32, N>` into SSA slot `k` so
 ///   downstream steps observe the exact held value.
 /// - When `held_step_index` is `None`, returns `initial_held` unchanged with no extra casts.
+///
+/// # Panics
+///
+/// Panics at kernel expansion if `held_step_index` is `Some(k)` with `usize::from(k) >=
+/// program.step_count`, violating `# Assumptions`.
 #[cube]
 pub fn eval_program_f32_with_hold<E: Float, N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
@@ -60,6 +65,11 @@ pub fn eval_program_f32_with_hold<E: Float, N: Size>(
     #[comptime] program: MapProgram,
     #[comptime] held_step_index: Option<u8>,
 ) -> (Vector<f32, N>, Vector<E, N>) {
+    comptime!(assert!(
+        held_step_index.is_none_or(|k| usize::from(k) < program.step_count),
+        "eval_program_f32_with_hold: held_step_index ({held_step_index:?}) must be < program.step_count ({})",
+        program.step_count,
+    ));
     let mut results = Sequence::<Vector<f32, N>>::new();
     let mut held = initial_held;
     #[allow(

@@ -2,7 +2,7 @@ use crate::map::{eval_program_f32, eval_program_f32_with_hold, finite_max_abs};
 use crate::row_reduce::RowReduceProgram;
 use crate::row_store::{OwnerLines, RunShare, run_holds_line};
 use cubecl::std::tensor::layout::Coords1d;
-use cubecl::tile::kind::Masked;
+use cubecl::tile::kind::{Masked, MaskedMut};
 use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -76,6 +76,15 @@ impl<E: Float, N: Size> HeldRow<E, N> {
 }
 
 /// Windows an optional tile onto `region` at compile time when present.
+///
+/// # Assumptions
+///
+/// - When `tile` is `ComptimeOption::Some(t)`, `region` is a valid window within `t`'s space.
+///
+/// # Guarantees
+///
+/// - Returns `ComptimeOption::Some(t.at(region))` when `tile` is `ComptimeOption::Some(t)`, and
+///   `ComptimeOption::None` when `tile` is `ComptimeOption::None`.
 #[cube]
 pub fn window_optional(tile: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
     tile.as_ref().map(|aux| aux.at(region))
@@ -167,34 +176,28 @@ fn push_optional_line<E: Float, N: Size>(
 
 #[cube]
 fn maybe_write_side_line<E: Float, N: Size>(
-    side_out: &ComptimeOption<Tile>,
+    side_flat: &mut ComptimeOption<MaskedMut<'_, Vector<E, N>, Coords1d>>,
     line: usize,
     held: Vector<E, N>,
     in_run: bool,
 ) {
     #[comptime]
-    match side_out {
-        ComptimeOption::Some(tile) => write_side_line_if::<E, N>(tile, line, held, in_run),
+    match side_flat {
+        ComptimeOption::Some(flat) => write_side_line_if::<E, N>(flat, line, held, in_run),
         ComptimeOption::None => {}
     }
 }
 
 #[cube]
 fn write_side_line_if<E: Float, N: Size>(
-    tile: &Tile,
+    flat: &mut MaskedMut<'_, Vector<E, N>, Coords1d>,
     line: usize,
     held: Vector<E, N>,
     in_run: bool,
 ) {
     if in_run {
-        write_side_line::<E, N>(tile, line, held);
+        flat.write(line, held);
     }
-}
-
-#[cube]
-fn write_side_line<E: Float, N: Size>(tile: &Tile, line: usize, held: Vector<E, N>) {
-    let mut window = tile.clone();
-    window.flat_mut::<E, N>().write(line, held);
 }
 
 #[cube]
@@ -214,6 +217,8 @@ fn load_lines<E: Float, N: Size>(
     let monoid = program.monoid;
     let read = input.flat::<E, N>();
     let read1 = input1.as_ref().map(|tile| tile.flat::<E, N>());
+    let mut side_window = side_out.clone();
+    let mut side_flat = side_window.as_mut().map(|tile| tile.flat_mut::<E, N>());
     let identity = Vector::<f32, N>::new(Monoid::identity::<f32>(monoid));
 
     let mut partial = Monoid::identity::<f32>(monoid);
@@ -234,7 +239,7 @@ fn load_lines<E: Float, N: Size>(
         );
         lines[i] = held;
         let in_run = run_holds_line::<N>(line, shape);
-        maybe_write_side_line::<E, N>(side_out, line, held, in_run);
+        maybe_write_side_line::<E, N>(&mut side_flat, line, held, in_run);
         let masked = select(in_run, mapped, identity);
         partial = monoid.combine::<f32>(partial, Monoid::reduce::<f32, N>(masked, width, monoid));
     }

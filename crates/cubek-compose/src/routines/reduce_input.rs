@@ -38,20 +38,6 @@ pub fn row_reduce_inputs(
     (primary, input1, aux)
 }
 
-/// Gates an optional row-reduce side output tile on `has_side_output` at compile time, returning
-/// `ComptimeOption::None` when the program writes no side output.
-#[cube]
-pub fn optional_row_side_output(
-    side_out: &ComptimeOption<Tile>,
-    #[comptime] has_side_output: bool,
-) -> ComptimeOption<Tile> {
-    if has_side_output {
-        side_out.clone()
-    } else {
-        ComptimeOption::new_None()
-    }
-}
-
 #[cube]
 fn optional_second_input(
     operands: &KernelOperands,
