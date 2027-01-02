@@ -773,11 +773,6 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// Every batch dimension, one per leading dim: what an operand's leading dims bind to.
-    pub fn batch_dimensions(&self) -> Vec<Dimension> {
-        Self::batch_dimensions_of(self.batches.len())
-    }
-
     /// The dimensions `dims` batch dims are labelled with, outermost first: past `M`, `N` and `K`.
     pub fn batch_dimensions_of(dims: usize) -> Vec<Dimension> {
         (0..dims).map(batch_dimension).collect()

@@ -4,7 +4,6 @@ mod binding;
 mod cube_order;
 mod inputs;
 mod output;
-mod partitioning;
 mod problem;
 mod routines;
 mod tensors;
@@ -23,7 +22,6 @@ pub use cubek_compose::{
 };
 pub use inputs::*;
 pub use output::*;
-pub use partitioning::*;
 pub use problem::*;
 pub use routines::*;
 pub use tensors::*;

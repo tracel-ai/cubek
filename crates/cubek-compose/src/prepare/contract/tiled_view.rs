@@ -303,3 +303,142 @@ impl<'a> TiledView<'a> {
         tile
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+    use cubek_microkernel::matmul::MatmulLayout;
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::stored::StoredInput;
+    use cubek_std::matmul_dimensions::{EXPERT, batch_dimension};
+    use cubek_std::operand::InlineDims;
+
+    use super::*;
+    use crate::prepare::contract::specs::TiledSlabRows;
+
+    /// An f16 `m × 48 × 64` product over `batches`, which share its rhs.
+    fn problem(m: usize, batches: &[usize]) -> TiledContractProblem {
+        let elem = ElemType::Float(FloatKind::F16);
+        let count: usize = batches.iter().product();
+        TiledContractProblem {
+            batches: batches
+                .iter()
+                .enumerate()
+                .map(|(index, &extent)| (batch_dimension(index), extent))
+                .collect(),
+            stated_rows: m,
+            n: 48,
+            k: 64,
+            elements: MatmulOperands::all(elem),
+            sum_elem: ElemType::Float(FloatKind::F32),
+            batches_held: MatmulOperands {
+                lhs: count,
+                rhs: 1,
+                out: count,
+            },
+            elem_alignments: MatmulOperands::all(ElemAlignment::ONE),
+            buffer_alignments: MatmulOperands::all(ElemAlignment::ONE),
+            start_bytes: MatmulOperands::all(0),
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            stored_tiles: MatmulOperands::all(None),
+            destination: MatmulDestination::Buffer,
+            inputs: MatmulOperands::all(StoredInput::plain(elem)),
+            index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            static_dims: InlineDims::default(),
+            epilogue: None,
+        }
+    }
+
+    /// `problem` with a table picking one of 4 slabs for each batch's rows.
+    fn routed(problem: TiledContractProblem) -> TiledContractProblem {
+        TiledContractProblem {
+            index: Some(TiledIndex::Slab {
+                slab_dim: EXPERT,
+                slabs: 4,
+                rows: TiledSlabRows::PerBatch,
+            }),
+            ..problem
+        }
+    }
+
+    /// A launch holding every row whole compiles the rows its work item holds in and reads the
+    /// rest at launch; a tiled one reads every extent at launch, its batch included.
+    #[test]
+    fn a_kernel_frees_the_extents_its_rows_kind_leaves_to_the_launch() {
+        let problem = problem(2, &[4]);
+        let kernel = |rows_kind| {
+            TiledView::new(&problem, rows_kind)
+                .expect("a shared rhs merges")
+                .partitioning(
+                    Levels::leaf(&[(M, 2), (N, 16), (K, 16)]),
+                    &[M, N],
+                    CubeOrder::RowMajor,
+                )
+                .kernel_compiling(&[])
+        };
+        let whole = kernel(MatmulRowsKind::Whole);
+        assert!(!whole.space().is_dynamic(M));
+        assert!(whole.space().is_dynamic(N) && whole.space().is_dynamic(K));
+        let tiled = kernel(MatmulRowsKind::Tiled);
+        assert!(
+            [M, N, K, batch_dimension(0)]
+                .into_iter()
+                .all(|dimension| tiled.space().is_dynamic(dimension))
+        );
+    }
+
+    /// Every row count one power of two holds runs one kernel holding its rows whole, and a count
+    /// past it another: the work item holds the power of two, and the kernel compiles it in.
+    #[test]
+    fn whole_rows_of_one_power_of_two_compile_one_kernel() {
+        let kernel = |m| {
+            let problem = problem(m, &[1]);
+            let view = TiledView::new(&problem, MatmulRowsKind::Whole).expect("one batch merges");
+            let MatmulRows::Whole(held) = view.work_item().rows else {
+                unreachable!("a launch holding every row whole holds a count of them")
+            };
+            view.partitioning(
+                Levels::leaf(&[(M, held), (N, 16), (K, 16)]),
+                &[M, N],
+                CubeOrder::RowMajor,
+            )
+            .kernel_compiling(&[])
+        };
+        assert_eq!(kernel(5), kernel(8));
+        assert_ne!(kernel(8), kernel(9));
+    }
+
+    /// A cube's box spans one slab of the stack, the one its entry names, though no level cuts
+    /// the slabs: what its stage is sized for.
+    #[test]
+    fn a_cube_holds_one_slab() {
+        let problem = routed(problem(64, &[5, 3]));
+        let view = TiledView::new(&problem, MatmulRowsKind::Tiled).unwrap();
+        let partitioning = view.partitioning(
+            Levels::leaf(&[(M, 16), (N, 16), (K, 16)]),
+            &[M, N],
+            CubeOrder::RowMajor,
+        );
+        assert_eq!(view.space().extent(EXPERT), 4);
+        assert_eq!(partitioning.cube_space().extent(EXPERT), 1);
+    }
+
+    /// Every batch is handed to the cubes, one of a single batch too, since the table's dims are
+    /// the batches; the stack's slabs are in the space beside the product, for an entry to pick.
+    #[test]
+    fn a_table_puts_every_batch_and_the_stack_in_the_space() {
+        let problem = routed(problem(1, &[5, 1]));
+        for rows_kind in [MatmulRowsKind::Whole, MatmulRowsKind::Tiled] {
+            let space = TiledView::new(&problem, rows_kind).unwrap().space();
+            let [first, second] = [batch_dimension(0), batch_dimension(1)];
+            assert_eq!(
+                [first, second, M, N, K, EXPERT].map(|dimension| space.extent(dimension)),
+                [5, 1, 1, 48, 64, 4],
+                "{rows_kind:?}"
+            );
+        }
+    }
+}
